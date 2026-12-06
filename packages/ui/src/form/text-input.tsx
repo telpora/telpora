@@ -1,0 +1,58 @@
+import * as React from "react";
+import { Input } from "../primitives/input";
+import { Field } from "./field";
+import { useFieldError, useFormContext } from "./form-context";
+
+export interface TextInputProps
+  extends Omit<React.ComponentProps<typeof Input>, "onChange" | "value"> {
+  label?: React.ReactNode;
+  hint?: React.ReactNode;
+  error?: string;
+  optional?: boolean;
+  value: string;
+  onChange: (value: string) => void;
+  wrapperClassName?: string;
+}
+
+export function TextInput({
+  id,
+  name,
+  label,
+  hint,
+  error,
+  required,
+  optional,
+  disabled,
+  value,
+  onChange,
+  wrapperClassName,
+  ...props
+}: TextInputProps) {
+  const autoId = React.useId();
+  const fieldId = id ?? autoId;
+  const resolvedError = useFieldError(name, error);
+  const { processing } = useFormContext();
+
+  return (
+    <Field
+      id={fieldId}
+      label={label}
+      hint={hint}
+      error={resolvedError}
+      required={required}
+      optional={optional}
+      className={wrapperClassName}
+    >
+      <Input
+        id={fieldId}
+        name={name}
+        required={required}
+        disabled={disabled || processing}
+        aria-invalid={Boolean(resolvedError) || undefined}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        {...props}
+      />
+    </Field>
+  );
+}

@@ -10,7 +10,47 @@ name = "telpora-server"
 path = "src/main.rs"
 
 [dependencies]
+argon2 = "0.6.0"
+async-trait = "0.1.92"
+axum = { version = "0.8.9", features = ["ws", "http1", "http2"] }
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+crc32fast = "1.5.6"
+futures-util = "0.3.34"
+hex = "0.4.3"
+hmac = "0.13.0"
+hyper = { version = "1.13.0", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.21", features = ["server", "http1", "http2", "tokio"] }
+ipnet = "2.12.3"
+mime_guess = "2.0.5"
+rand = "0.10.4"
+rust-embed = "8.14.0"
+rustls = "0.23.48"
+rustls-acme = { version = "0.15.4", features = ["tokio", "axum"] }
+rustls-pemfile = "2.2.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "migrate"] }
+subtle = "2.6.1"
 telpora-edge.workspace = true
 telpora-protocol.workspace = true
+thiserror.workspace = true
+time = { version = "0.3.55", features = ["formatting", "parsing", "serde"] }
 tokio.workspace = true
+tokio-rustls = "0.26.6"
+tokio-util = { version = "0.7.20", features = ["compat"] }
+toml = "1.2.3"
+tower = "0.5.3"
+tower-http = { version = "0.7.1", features = ["trace", "cors", "limit"] }
 tracing.workspace = true
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+uuid.workspace = true
+
+[dev-dependencies]
+bytes = "1.12.2"
+http-body-util = "0.1.5"
+rcgen = "0.14.11"
+tempfile = "3.27.0"
+tokio-tungstenite = "0.30.0"
+yamux = "0.14.1"

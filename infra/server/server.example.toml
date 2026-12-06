@@ -1,0 +1,41 @@
+# Telpora Personal Self-Hosted Server Configuration
+# Environment variables override any value set in this file:
+#   TELPORA_TLS_MODE, TELPORA_BASE_DOMAIN, TELPORA_DATA_DIR,
+#   TELPORA_PROXY_CIDRS, TELPORA_INTERNAL_SECRET, TELPORA_TOKEN_PEPPER, TELPORA_BIND
+
+# Public base domain for reserved & ephemeral subdomains (e.g. "tunnel.example.com")
+base_domain = "tunnel.example.com"
+
+# Persistent data directory (SQLite database + ACME certificate cache)
+data_dir = "/var/lib/telpora"
+
+# TLS operating mode: "auto" | "manual" | "proxy"
+tls_mode = "auto"
+
+# Primary bind address (HTTPS in auto/manual mode, plain HTTP in proxy mode)
+bind = "0.0.0.0:443"
+
+# Optional plain HTTP bind address for ACME HTTP-01 challenges in "auto" mode
+http_bind = "0.0.0.0:80"
+
+# Reusable ephemeral subdomain slot pool size (t1..tN) to avoid Let's Encrypt rate limits
+ephemeral_slots = 32
+
+# Optional ACME contact email (used when tls_mode = "auto")
+acme_email = "admin@example.com"
+
+# Set to true to use Let's Encrypt production directory (false = staging)
+acme_production = true
+
+# Static certificate paths (used when tls_mode = "manual")
+# cert_path = "/etc/telpora/tls/cert.pem"
+# key_path = "/etc/telpora/tls/key.pem"
+
+# Trusted reverse-proxy CIDRs for X-Forwarded-For extraction (used when tls_mode = "proxy")
+proxy_cidrs = ["127.0.0.1/32", "::1/128"]
+
+# Shared secret for X-Telpora-Internal-Secret header on /internal/tls (optional if loopback-only)
+# internal_secret = "change-me-to-a-long-random-secret"
+
+# Pepper used for HMAC-SHA256 API token hashing (auto-generated in data_dir if omitted)
+# token_pepper = "change-me-to-a-32-byte-hex-secret"

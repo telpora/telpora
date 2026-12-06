@@ -1,0 +1,91 @@
+/*
+ * Telpora Design Tokens — Single Source of Truth
+ * Swap `--brand-accent` here to re-theme every Telpora app at once.
+ */
+
+:root {
+  /* Single-token brand accent (#c4e58a) */
+  --brand-accent: hsl(82 64% 72%);
+  --brand-accent-foreground: #101010;
+  --brand-accent-soft: hsl(82 64% 72% / 0.16);
+
+  /* Light layered surfaces (Openship / base-luma calm) */
+  --background: #f9f9f9;
+  --foreground: #141414;
+  --card: #ffffff;
+  --card-foreground: #141414;
+  --popover: #ffffff;
+  --popover-foreground: #141414;
+
+  --primary: #141414;
+  --primary-foreground: #f9f9f9;
+  --secondary: #f2f2f2;
+  --secondary-foreground: #141414;
+  --muted: #f2f2f2;
+  --muted-foreground: #666666;
+  --accent: #eeeeee;
+  --accent-foreground: #141414;
+
+  --destructive: #dc2626;
+  --destructive-foreground: #ffffff;
+  --success: #16a34a;
+  --success-foreground: #ffffff;
+  --warning: #d97706;
+  --warning-foreground: #ffffff;
+
+  --border: rgba(0, 0, 0, 0.08);
+  --input: #f2f2f2;
+  --ring: rgba(20, 20, 20, 0.22);
+
+  --sidebar: #ffffff;
+  --sidebar-foreground: #141414;
+  --sidebar-accent: #f2f2f2;
+  --sidebar-accent-foreground: #141414;
+  --sidebar-border: rgba(0, 0, 0, 0.08);
+
+  --radius: 0.75rem;
+
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "Fira Code", "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.dark {
+  /* Single-token brand accent (#c4e58a) */
+  --brand-accent: hsl(82 64% 72%);
+  --brand-accent-foreground: #101010;
+  --brand-accent-soft: hsl(82 64% 72% / 0.14);
+
+  /* Dark layered surfaces */
+  --background: #101010;
+  --foreground: #f4f4f2;
+  --card: #181818;
+  --card-foreground: #f4f4f2;
+  --popover: #222222;
+  --popover-foreground: #f4f4f2;
+
+  --primary: var(--brand-accent);
+  --primary-foreground: var(--brand-accent-foreground);
+  --secondary: #222222;
+  --secondary-foreground: #f4f4f2;
+  --muted: #1e1e1e;
+  --muted-foreground: #9a9a98;
+  --accent: #242424;
+  --accent-foreground: #f4f4f2;
+
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
+  --success: #22c55e;
+  --success-foreground: #052e16;
+  --warning: #f59e0b;
+  --warning-foreground: #101010;
+
+  --border: rgba(255, 255, 255, 0.075);
+  --input: #101010;
+  --ring: hsl(82 64% 72% / 0.35);
+
+  --sidebar: #181818;
+  --sidebar-foreground: #f4f4f2;
+  --sidebar-accent: #222222;
+  --sidebar-accent-foreground: #f4f4f2;
+  --sidebar-border: rgba(255, 255, 255, 0.075);
+}
