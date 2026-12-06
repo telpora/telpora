@@ -1,0 +1,16 @@
+[package]
+name = "telpora-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "telpora-server"
+path = "src/main.rs"
+
+[dependencies]
+telpora-edge.workspace = true
+telpora-protocol.workspace = true
+tokio.workspace = true
+tracing.workspace = true

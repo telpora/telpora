@@ -1,0 +1,8 @@
+{
+  "name": "telpora",
+  "private": true,
+  "packageManager": "pnpm@12.26.0",
+  "scripts": {
+    "check": "./scripts/check.sh"
+  }
+}

@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a bug in telpora CLI, server, inspector, desktop, or protocol crates.
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - cli
+        - server
+        - inspector
+        - desktop
+        - protocol
+        - edge
+        - client
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Reproduction Steps
+      placeholder: Describe what happened and how to reproduce it.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "OS, architecture, telpora version"
+    validations:
+      required: true

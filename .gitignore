@@ -1,0 +1,45 @@
+# Build artifacts
+/target
+**/target/
+**/dist/
+**/node_modules/
+.pnpm-store/
+
+# Local databases & certificates
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.crt
+*.p12
+/certs/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local cargo overrides
+.cargo/config.toml
+.cargo/config
+
+# Internal & AI agent files (never commit)
+.agents/
+AGENTS.md
+CLAUDE.md
+SKILL.md
+skills/
+skills-lock.json
+.internal/
+.local/
+
+# Editor & OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
