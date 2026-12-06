@@ -1,0 +1,595 @@
+//! HTTP/WS/SSE `Proxy` exported as a standard `tower::Service<Request<Body>>` and Axum router
+//! so `selfhosted/apps/server` embeds it directly and `managed/apps/edge` wraps it with private `tower::Layer`s.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{ConnectInfo, State};
+use axum::http::header::{CONNECTION, HOST, UPGRADE, WWW_AUTHENTICATE};
+use axum::http::{Extensions, HeaderMap, Request, Response, StatusCode, Uri};
+use axum::routing::get;
+use http_body_util::BodyExt;
+use hyper_util::rt::TokioIo;
+use telpora_protocol::{
+    AuthRequest, CONNECT_PATH, ControlFrame, Reject, RejectCode, StreamHeader, StreamKind, VERSION,
+    extract_bearer, reject_query_token,
+};
+use tokio::sync::mpsc;
+use tower::Service;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::client::Client;
+use crate::fallback::{Fallback, OfflineReason};
+use crate::policy;
+use crate::pool::{Pool, TunnelStream, server_yamux};
+use crate::store::Store;
+use crate::transport::{WsIo, read_control, write_control};
+
+/// Request extension allowing outer `tower::Layer`s (such as trusted proxy/WireGuard layers)
+/// to pass the verified visitor [`IpAddr`] to [`Proxy`].
+#[derive(Debug, Clone, Copy)]
+pub struct ClientIp(pub IpAddr);
+
+const DEFAULT_MAX_HMAC_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+/// Composable HTTP/WS/SSE visitor proxy implementing [`tower::Service`].
+pub struct Proxy<S: Store, C: Client, F: Fallback> {
+    pool: Pool<S>,
+    client: Arc<C>,
+    fallback: Arc<F>,
+}
+
+impl<S: Store, C: Client, F: Fallback> Clone for Proxy<S, C, F> {
+    fn clone(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            client: Arc::clone(&self.client),
+            fallback: Arc::clone(&self.fallback),
+        }
+    }
+}
+
+impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
+    #[must_use]
+    pub fn new(pool: Pool<S>, client: Arc<C>, fallback: Arc<F>) -> Self {
+        Self {
+            pool,
+            client,
+            fallback,
+        }
+    }
+
+    #[must_use]
+    pub fn pool(&self) -> &Pool<S> {
+        &self.pool
+    }
+
+    /// Returns an Axum [`Router`] mounting the WSS tunnel control endpoint (`/_telpora/connect`)
+    /// and forwarding all other traffic through this [`Proxy`].
+    pub fn into_router(self) -> Router {
+        let state = self.clone();
+        Router::new()
+            .route(CONNECT_PATH, get(handle_ws_connect::<S, C, F>))
+            .with_state(state)
+            .fallback_service(self)
+    }
+
+    /// Handles a single visitor HTTP/WS/SSE request.
+    pub async fn handle_request(&self, req: Request<Body>) -> Response<Body> {
+        let client_ip = extract_client_ip(&req);
+        let Some(host) = extract_host(req.headers(), req.uri()) else {
+            return plain_response(StatusCode::BAD_REQUEST, "missing Host header");
+        };
+
+        let Some(binding) = self.pool.resolve_http(&host).await else {
+            let reason = if self.pool.is_http_grace_hold(&host).await {
+                OfflineReason::GraceHold
+            } else {
+                OfflineReason::NotFound
+            };
+            return self.fallback.handle(&host, req, reason).await;
+        };
+
+        // Enforce per-session RPM rate limit when configured.
+        if let Some(max_rpm) = binding.session.grant.limits.max_requests_per_min {
+            match self
+                .pool
+                .store()
+                .check_rate_limit(binding.session.grant.session_id, max_rpm)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return plain_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+                }
+                Err(err) => {
+                    warn!(error = %err, "store rate limit check failed");
+                }
+            }
+        }
+
+        // Evaluate public header-level policies (IpAllow, BasicAuth).
+        if let Some(pol) = &binding.route.policy
+            && let Err(denied) = policy::evaluate_headers(client_ip, req.headers(), pol)
+        {
+            return policy_denied_response(denied);
+        }
+
+        // Evaluate HMAC policy if configured (buffers body up to payload cap).
+        let (parts, body) = req.into_parts();
+        let (forward_body, body_bytes_in): (Body, u64) =
+            if let Some(hmac_pol) = binding.route.policy.as_ref().and_then(|p| p.hmac.as_ref()) {
+                let max_bytes = binding
+                    .session
+                    .grant
+                    .limits
+                    .max_payload_bytes
+                    .map_or(DEFAULT_MAX_HMAC_BODY_BYTES, |b| {
+                        usize::try_from(b).unwrap_or(DEFAULT_MAX_HMAC_BODY_BYTES)
+                    });
+                match http_body_util::Limited::new(body, max_bytes)
+                    .collect()
+                    .await
+                {
+                    Ok(collected) => {
+                        let bytes = collected.to_bytes();
+                        if let Err(denied) = policy::check_hmac(&parts.headers, &bytes, hmac_pol) {
+                            return policy_denied_response(denied);
+                        }
+                        let len = bytes.len() as u64;
+                        (Body::from(bytes), len)
+                    }
+                    Err(_) => {
+                        return plain_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "request body exceeds limit",
+                        );
+                    }
+                }
+            } else {
+                (body, 0)
+            };
+
+        let mut req = Request::from_parts(parts, forward_body);
+        let is_ws = is_websocket_upgrade(req.headers());
+        let trace_id = Uuid::new_v4();
+        let header = StreamHeader {
+            kind: if is_ws {
+                StreamKind::Ws
+            } else {
+                StreamKind::Http
+            },
+            route_id: binding.route.id.clone(),
+            client_ip: client_ip.to_string(),
+            host: Some(host.clone()),
+            tls_sni: Some(host.clone()),
+            trace_id,
+        };
+
+        let stream = match binding.session.open_stream(&header).await {
+            Ok(s) => s,
+            Err(_) => {
+                return self
+                    .fallback
+                    .handle(&host, req, OfflineReason::UpstreamUnavailable)
+                    .await;
+            }
+        };
+
+        binding.session.meter.inc_requests();
+        if body_bytes_in > 0 {
+            binding.session.meter.add_in(body_bytes_in);
+        }
+
+        // Capture visitor upgrade future before handing the request to Hyper.
+        let visitor_upgrade = if is_ws {
+            Some(hyper::upgrade::on(&mut req))
+        } else {
+            None
+        };
+
+        let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
+            .handshake(TokioIo::new(stream))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                debug!(error = %err, "hyper http1 handshake over yamux failed");
+                return plain_response(StatusCode::BAD_GATEWAY, "upstream handshake failed");
+            }
+        };
+
+        if is_ws {
+            tokio::spawn(async move {
+                if let Err(err) = conn.with_upgrades().await {
+                    debug!(error = %err, "ws yamux http1 upgrade driver ended");
+                }
+            });
+        } else {
+            tokio::spawn(async move {
+                if let Err(err) = conn.await {
+                    debug!(error = %err, "http1 yamux driver ended");
+                }
+            });
+        }
+
+        let mut upstream_resp = match sender.send_request(req).await {
+            Ok(r) => r,
+            Err(err) => {
+                debug!(error = %err, "upstream request over yamux failed");
+                return plain_response(StatusCode::BAD_GATEWAY, "upstream request failed");
+            }
+        };
+
+        // Handle WebSocket 101 Switching Protocols bidirectional tunnel.
+        if is_ws && upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
+            let meter = Arc::clone(&binding.session.meter);
+            let cancel = binding.session.cancel.clone();
+            if let Some(visitor_upgrade) = visitor_upgrade {
+                tokio::spawn(async move {
+                    let Ok(visitor_io) = visitor_upgrade.await else {
+                        return;
+                    };
+                    let Ok(upstream_io) = upstream_upgrade.await else {
+                        return;
+                    };
+                    let mut v = TokioIo::new(visitor_io);
+                    let mut u = TokioIo::new(upstream_io);
+                    tokio::select! {
+                        () = cancel.cancelled() => {}
+                        res = tokio::io::copy_bidirectional(&mut v, &mut u) => {
+                            if let Ok((to_up, to_down)) = res {
+                                meter.add_in(to_up);
+                                meter.add_out(to_down);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        // Convert Hyper `Incoming` directly into Axum `Body` with zero intermediate buffering
+        // so Server-Sent Events (SSE) chunks flush immediately to the visitor.
+        let (resp_parts, incoming) = upstream_resp.into_parts();
+        let metered_body = MeteredBody {
+            inner: incoming,
+            meter: Arc::clone(&binding.session.meter),
+        };
+        Response::from_parts(resp_parts, Body::new(metered_body))
+    }
+}
+
+impl<S, C, F> Service<Request<Body>> for Proxy<S, C, F>
+where
+    S: Store,
+    C: Client,
+    F: Fallback,
+{
+    type Response = Response<Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
+        let proxy = self.clone();
+        Box::pin(async move { Ok(proxy.handle_request(req).await) })
+    }
+}
+
+/// WSS tunnel control-plane upgrade handler (`GET /_telpora/connect`).
+async fn handle_ws_connect<S: Store, C: Client, F: Fallback>(
+    State(proxy): State<Proxy<S, C, F>>,
+    uri: Uri,
+    headers: HeaderMap,
+    extensions: Extensions,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response<Body> {
+    if reject_query_token(uri.query()).is_err() {
+        return plain_response(
+            StatusCode::UNAUTHORIZED,
+            "tokens are forbidden in query strings",
+        );
+    }
+
+    let Some(raw_auth) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return plain_response(
+            StatusCode::UNAUTHORIZED,
+            "missing Authorization Bearer header",
+        );
+    };
+
+    let Ok(token) = extract_bearer(raw_auth) else {
+        return plain_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid Authorization Bearer header",
+        );
+    };
+
+    let Ok(ws) = ws else {
+        return plain_response(StatusCode::UPGRADE_REQUIRED, "websocket upgrade required");
+    };
+
+    let token = token.to_owned();
+    let client_ip = extensions
+        .get::<ClientIp>()
+        .map(|ClientIp(ip)| ip.to_string())
+        .or_else(|| {
+            extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip().to_string())
+        })
+        .unwrap_or_else(|| IpAddr::V4(Ipv4Addr::LOCALHOST).to_string());
+
+    ws.on_upgrade(move |socket| async move {
+        if let Err(err) = run_tunnel_session(proxy, socket, token, client_ip).await {
+            debug!(error = %err, "tunnel session terminated");
+        }
+    })
+}
+
+async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
+    proxy: Proxy<S, C, F>,
+    socket: axum::extract::ws::WebSocket,
+    token: String,
+    client_ip: String,
+) -> Result<(), crate::Error> {
+    let io = WsIo::new(socket);
+    let mut conn = server_yamux(io);
+
+    // Wait for Stream 0 opened by client carrying ControlFrame::Hello.
+    let mut control_stream = std::future::poll_fn(|cx| conn.poll_next_inbound(cx))
+        .await
+        .ok_or(crate::Error::SessionClosed)?
+        .map_err(|e| crate::Error::Yamux(e.to_string()))?;
+
+    let mut control_io = tokio_util::compat::FuturesAsyncReadCompatExt::compat(&mut control_stream);
+    let hello = read_control(&mut control_io).await?;
+
+    let ControlFrame::Hello {
+        protocol_version,
+        client_version,
+        requested_region,
+        resume_session_id,
+        reconnect_token,
+        routes,
+    } = hello
+    else {
+        let _ = write_control(
+            &mut control_io,
+            &ControlFrame::Reject(Reject {
+                code: RejectCode::InvalidRequest,
+                message: "expected Hello frame on stream 0".into(),
+                retry_after_secs: None,
+            }),
+        )
+        .await;
+        return Err(crate::Error::SessionClosed);
+    };
+
+    if protocol_version != VERSION {
+        let _ = write_control(
+            &mut control_io,
+            &ControlFrame::Reject(Reject {
+                code: RejectCode::ClientOutdated,
+                message: format!("unsupported protocol version {protocol_version}"),
+                retry_after_secs: None,
+            }),
+        )
+        .await;
+        return Err(crate::Error::Protocol(
+            telpora_protocol::Error::UnsupportedVersion(protocol_version),
+        ));
+    }
+
+    // Attempt fast in-memory grace-hold resume if reconnect token matches; otherwise authenticate via Client.
+    let grant = if let (Some(sid), Some(rtok)) = (resume_session_id, reconnect_token.as_deref()) {
+        if let Some(resumed) = proxy.pool.validate_reconnect(sid, rtok).await {
+            resumed
+        } else {
+            authenticate_via_client(
+                &proxy,
+                &mut control_io,
+                AuthRequest {
+                    token,
+                    client_version,
+                    edge_id: proxy.pool.edge_id().to_owned(),
+                    requested_region,
+                    resume_session_id,
+                    reconnect_token,
+                    routes,
+                    client_ip,
+                },
+            )
+            .await?
+        }
+    } else {
+        authenticate_via_client(
+            &proxy,
+            &mut control_io,
+            AuthRequest {
+                token,
+                client_version,
+                edge_id: proxy.pool.edge_id().to_owned(),
+                requested_region,
+                resume_session_id,
+                reconnect_token,
+                routes,
+                client_ip,
+            },
+        )
+        .await?
+    };
+
+    let session_id = grant.session_id;
+    let grant_frame = ControlFrame::from_grant(&grant)?;
+    let (inbound_tx, _inbound_rx) = mpsc::channel::<TunnelStream>(8);
+
+    // Register into pool BEFORE sending Grant so visitor traffic can immediately resolve the route.
+    let handle = match proxy.pool.register(grant, conn, Some(inbound_tx)).await {
+        Ok(h) => h,
+        Err(crate::Error::RouteTaken(host)) => {
+            let _ = write_control(
+                &mut control_io,
+                &ControlFrame::Reject(Reject {
+                    code: RejectCode::RouteTaken,
+                    message: format!("route already active: {host}"),
+                    retry_after_secs: None,
+                }),
+            )
+            .await;
+            return Err(crate::Error::RouteTaken(host));
+        }
+        Err(err) => return Err(err),
+    };
+
+    // Now that Yamux driver is running in background, we can safely write Grant and service control frames.
+    write_control(&mut control_io, &grant_frame).await?;
+
+    let mut graceful_shutdown = false;
+    loop {
+        tokio::select! {
+            () = handle.cancel.cancelled() => {
+                let _ = write_control(
+                    &mut control_io,
+                    &ControlFrame::Shutdown { reason: "disconnected_by_server".into() },
+                )
+                .await;
+                break;
+            }
+            frame = read_control(&mut control_io) => {
+                match frame {
+                    Ok(ControlFrame::Ping { nonce }) => {
+                        if write_control(&mut control_io, &ControlFrame::Pong { nonce }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(ControlFrame::Shutdown { .. }) => {
+                        graceful_shutdown = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    proxy
+        .pool
+        .disconnect_with_grace(session_id, graceful_shutdown, Arc::clone(&proxy.client))
+        .await;
+    Ok(())
+}
+
+async fn authenticate_via_client<S: Store, C: Client, F: Fallback, W>(
+    proxy: &Proxy<S, C, F>,
+    control_io: &mut W,
+    req: AuthRequest,
+) -> Result<telpora_protocol::Grant, crate::Error>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    match proxy.client.authenticate(req).await? {
+        Ok(grant) => Ok(grant),
+        Err(reject) => {
+            let _ = write_control(control_io, &ControlFrame::Reject(reject)).await;
+            Err(crate::Error::SessionClosed)
+        }
+    }
+}
+
+/// Streams Hyper response chunks zero-buffered while accounting exact `bytes_out`.
+struct MeteredBody {
+    inner: hyper::body::Incoming,
+    meter: Arc<crate::meter::Meter>,
+}
+
+impl hyper::body::Body for MeteredBody {
+    type Data = bytes::Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.meter.add_out(data.len() as u64);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            other => other,
+        }
+    }
+}
+
+fn extract_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let raw = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.host())?;
+    let host = raw.split(':').next().unwrap_or(raw).trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn extract_client_ip(req: &Request<Body>) -> IpAddr {
+    if let Some(ClientIp(ip)) = req.extensions().get::<ClientIp>() {
+        return *ip;
+    }
+    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        return addr.ip();
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_upgrade = headers
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let has_conn = headers
+        .get(CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
+    has_upgrade && has_conn
+}
+
+fn plain_response(status: StatusCode, body: &'static str) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(Body::from(body))
+        .expect("valid plain response")
+}
+
+fn policy_denied_response(denied: policy::PolicyDenied) -> Response<Body> {
+    let mut builder = Response::builder()
+        .status(denied.status)
+        .header("content-type", "text/plain; charset=utf-8");
+    if let Some(auth) = denied.www_authenticate {
+        builder = builder.header(WWW_AUTHENTICATE, auth);
+    }
+    builder
+        .body(Body::from(denied.message))
+        .expect("valid policy denied response")
+}
