@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Telpora Inspector</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23101010'/%3E%3Cpath d='M18 38 A14 14 0 0 0 46 38' fill='none' stroke='%23f4f4f2' stroke-width='5' opacity='0.38' stroke-linecap='round'/%3E%3Cpath d='M18 38 A14 14 0 0 1 46 38 Z' fill='%23c4e58a'/%3E%3Ccircle cx='32' cy='30.5' r='3.4' fill='%23101010'/%3E%3Crect x='6' y='35.2' width='52' height='6.8' rx='3.4' fill='%23f4f4f2'/%3E%3C/svg%3E"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("telpora-inspector-theme");
+          var prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var dark = saved ? saved === "dark" : prefersDark || true;
+          document.documentElement.classList.toggle("dark", dark);
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-background text-foreground antialiased selection:bg-[var(--brand-accent-soft)]">
+    <div id="app"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
