@@ -1,6 +1,7 @@
 import * as React from "react";
 import type { OwnerProfile, PanelStatus } from "@telpora/shared";
 import {
+  ArrowClockwiseIcon,
   DevicesIcon,
   GearSixIcon,
   GlobeIcon,
@@ -12,9 +13,11 @@ import {
   SignOutIcon,
 } from "@phosphor-icons/react";
 import {
+  AlertBanner,
   AppShell,
   Button,
   type NavSection,
+  TelporaMark,
   Toaster,
   TooltipProvider,
   toast,
@@ -69,6 +72,8 @@ export function App() {
   const [status, setStatus] = React.useState<PanelStatus | null>(null);
   const [owner, setOwner] = React.useState<OwnerProfile | null>(null);
   const [booting, setBooting] = React.useState(true);
+  const [retrying, setRetrying] = React.useState(false);
+  const [statusError, setStatusError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -81,33 +86,43 @@ export function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
-  React.useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const s = await api.status();
-        if (!active) return;
-        setStatus(s);
-        if (s.initialized) {
-          try {
-            const me = await api.me();
-            if (active) setOwner(me);
-          } catch (err) {
-            if (active && (!(err instanceof PanelApiError) || err.status !== 401)) {
-              toast.error("Failed to verify session.");
-            }
+  const loadStatus = React.useCallback(async (isRetry = false) => {
+    if (isRetry) {
+      setRetrying(true);
+    }
+    setStatusError(null);
+    try {
+      const s = await api.status();
+      setStatus(s);
+      if (s.initialized) {
+        try {
+          const me = await api.me();
+          setOwner(me);
+        } catch (err) {
+          if (!(err instanceof PanelApiError) || err.status !== 401) {
+            toast.error("Failed to verify session.");
           }
         }
-      } catch {
-        if (active) toast.error("Cannot reach Telpora server API.");
-      } finally {
-        if (active) setBooting(false);
       }
-    })();
-    return () => {
-      active = false;
-    };
+    } catch (err) {
+      const message =
+        err instanceof PanelApiError
+          ? err.message
+          : "Cannot reach Telpora server API.";
+      setStatus(null);
+      setStatusError(message);
+      if (isRetry) {
+        toast.error(message);
+      }
+    } finally {
+      setBooting(false);
+      setRetrying(false);
+    }
   }, []);
+
+  React.useEffect(() => {
+    void loadStatus(false);
+  }, [loadStatus]);
 
   const navigate = (next: RouteId) => {
     setRoute(next);
@@ -137,7 +152,48 @@ export function App() {
     );
   }
 
-  if (status && !status.initialized) {
+  if (!status) {
+    return (
+      <TooltipProvider>
+        <div className="flex min-h-screen items-center justify-center bg-background p-6">
+          <div className="w-full max-w-md space-y-6 rounded-3xl border border-border bg-card p-8">
+            <div className="flex flex-col items-center gap-3 text-center">
+              <TelporaMark variant="full" className="size-12" />
+              <div className="space-y-1">
+                <h1 className="text-xl font-semibold tracking-tight">
+                  Cannot reach Telpora server
+                </h1>
+                <p className="text-sm text-muted-foreground">
+                  Start <code className="font-mono text-xs text-foreground">telpora-server</code>{" "}
+                  on <code className="font-mono text-xs text-foreground">127.0.0.1:8080</code>{" "}
+                  and retry to load the control panel.
+                </p>
+              </div>
+            </div>
+
+            {statusError ? (
+              <AlertBanner variant="destructive" title={statusError} />
+            ) : null}
+
+            <Button
+              className="w-full"
+              disabled={retrying}
+              onClick={() => void loadStatus(true)}
+            >
+              <ArrowClockwiseIcon
+                size={16}
+                className={retrying ? "animate-spin" : undefined}
+              />
+              {retrying ? "Reconnecting..." : "Retry connection"}
+            </Button>
+          </div>
+        </div>
+        <Toaster theme={theme} richColors position="bottom-right" />
+      </TooltipProvider>
+    );
+  }
+
+  if (!status.initialized) {
     return (
       <TooltipProvider>
         <SetupPage

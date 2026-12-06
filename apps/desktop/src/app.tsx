@@ -17,6 +17,7 @@ import {
   SelectInput,
   StatusBadge,
   Toaster,
+  TooltipProvider,
   toast,
   type NavSection,
 } from "@telpora/ui";
@@ -302,7 +303,7 @@ export function App() {
   );
 
   return (
-    <>
+    <TooltipProvider>
       <Toaster position="bottom-right" theme={theme} />
       <AppShell
         brandName="telpora"
@@ -380,6 +381,6 @@ export function App() {
           <CloudPanelPage section={currentRoute} snapshot={snapshot} />
         )}
       </AppShell>
-    </>
+    </TooltipProvider>
   );
 }
