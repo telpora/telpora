@@ -241,3 +241,30 @@ async fn discovery_capabilities_whoami_regions_and_device_flow() {
         .unwrap();
     assert_eq!(denied, DevicePollStatus::Denied);
 }
+
+#[test]
+fn deserializes_cloud_region_payload_with_edge_url_and_no_probe_url() {
+    let payload = serde_json::json!({
+        "regions": [{
+            "id": "01a25286-7dd5-79be-a1c2-586e90413952",
+            "slug": "sin",
+            "name": "Singapore",
+            "edge_url": "wss://sin.edge.telpora.com/_telpora/connect",
+            "drain_status": "active",
+            "max_pinned_capacity": 500,
+            "active_count": 0,
+            "pinned_count": 0,
+            "accepting_pins": true
+        }]
+    });
+    let regions: Vec<RegionInfo> =
+        serde_json::from_value(payload["regions"].clone()).expect("deserialize cloud regions");
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].slug, "sin");
+    assert_eq!(
+        regions[0].ws_url,
+        "wss://sin.edge.telpora.com/_telpora/connect"
+    );
+    assert!(regions[0].healthy);
+    assert_eq!(regions[0].probe_url, "");
+}

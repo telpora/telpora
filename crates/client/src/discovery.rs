@@ -15,7 +15,9 @@ use crate::{Error, Result};
 pub struct RegionInfo {
     pub slug: String,
     pub name: String,
+    #[serde(alias = "edge_url")]
     pub ws_url: String,
+    #[serde(default)]
     pub probe_url: String,
     #[serde(default = "default_true")]
     pub healthy: bool,
@@ -26,6 +28,22 @@ pub struct RegionInfo {
 
 fn default_true() -> bool {
     true
+}
+
+fn derive_probe_url(ws_url: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(ws_url) {
+        let scheme = match parsed.scheme() {
+            "ws" | "http" => "http",
+            _ => "https",
+        };
+        if parsed.set_scheme(scheme).is_ok() {
+            parsed.set_path("/metrics");
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            return parsed.to_string();
+        }
+    }
+    ws_url.to_owned()
 }
 
 /// Result of probing a single region for `region = "auto"` selection.
@@ -173,9 +191,14 @@ impl DiscoveryClient {
         let probes = healthy.into_iter().map(|region| {
             let client = self.http.clone();
             let timeout = self.probe_timeout;
+            let probe_target = if region.probe_url.trim().is_empty() {
+                derive_probe_url(&region.ws_url)
+            } else {
+                region.probe_url.clone()
+            };
             async move {
                 let started = Instant::now();
-                let res = tokio::time::timeout(timeout, client.get(&region.probe_url).send()).await;
+                let res = tokio::time::timeout(timeout, client.get(&probe_target).send()).await;
                 match res {
                     Ok(Ok(resp)) if resp.status().is_success() => {
                         let rtt = started.elapsed();

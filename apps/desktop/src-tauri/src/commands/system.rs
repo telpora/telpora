@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use telpora_client::cli_installer::{
     CliInstallStatus, check_cli_status, install_bundled_cli, uninstall_bundled_cli,
 };
@@ -152,9 +153,26 @@ pub fn get_desktop_prefs(state: State<'_, AppState>) -> DesktopPrefs {
 
 #[tauri::command]
 pub fn save_desktop_prefs(
+    app: AppHandle,
     state: State<'_, AppState>,
     prefs: DesktopPrefs,
 ) -> Result<DesktopPrefs, String> {
+    let prev_shortcut = state.prefs().global_shortcut;
+    let next_shortcut = prefs.global_shortcut.trim().to_owned();
+
+    if prev_shortcut.trim() != next_shortcut {
+        let gs = app.global_shortcut();
+        let _ = gs.unregister_all();
+        if !next_shortcut.is_empty()
+            && let Err(err) = gs.register(next_shortcut.as_str())
+        {
+            if !prev_shortcut.trim().is_empty() {
+                let _ = gs.register(prev_shortcut.trim());
+            }
+            return Err(format!("invalid global shortcut '{next_shortcut}': {err}"));
+        }
+    }
+
     state.save_prefs(prefs)
 }
 
