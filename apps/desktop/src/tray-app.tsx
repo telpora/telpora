@@ -262,7 +262,8 @@ export function TrayApp() {
             <TextInput
               value={quickTarget}
               onChange={setQuickTarget}
-              placeholder="Port or URL (3000, app.test)"
+              placeholder="Port or URL (e.g. 3000)"
+              className="h-8 text-xs"
               disabled={busyKey !== null}
             />
           </div>
@@ -270,6 +271,7 @@ export function TrayApp() {
             type="submit"
             size="sm"
             variant="secondary"
+            className="h-8 shrink-0"
             disabled={busyKey !== null || !quickTarget.trim()}
           >
             <LightningIcon className="size-3.5" />
@@ -304,7 +306,7 @@ export function TrayApp() {
 
           {tunnels.length === 0 ? (
             <div className="rounded-2xl bg-card px-4 py-5 text-center text-xs text-muted-foreground">
-              No active tunnels. Expose a local service below or drop a folder.
+              No active tunnels. Expose a port above or a local service below.
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -412,7 +414,7 @@ export function TrayApp() {
           )}
         </section>
 
-        {/* Drag-and-Drop Static Folder Strip */}
+        {/* Static Folder Picker */}
         <button
           type="button"
           disabled={busyKey !== null}
@@ -429,7 +431,7 @@ export function TrayApp() {
               ? "Publishing static folder…"
               : draggingFolder
                 ? "Release to publish folder live"
-                : "Drop or pick a static folder"}
+                : "Share a static folder…"}
           </span>
         </button>
       </div>
