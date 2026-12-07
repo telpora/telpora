@@ -1,0 +1,8 @@
+.git
+**/node_modules
+**/target
+apps/desktop
+apps/inspector
+apps/server/web/dist
+*.log
+.env

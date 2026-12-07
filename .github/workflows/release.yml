@@ -1,0 +1,387 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (e.g. v0.1.0-alpha.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run repository hygiene checks
+        run: ./scripts/check.sh
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        id: create
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          cat > /tmp/release-notes.md <<'EOF'
+          ## Telpora Release
+
+          ### Quick Install
+          **CLI (macOS & Linux):**
+          ```bash
+          curl -fsSL https://get.telpora.com | sh
+          ```
+          **Homebrew (Recommended on macOS — automatically clears Gatekeeper quarantine):**
+          ```bash
+          brew install telpora/tap/telpora
+          brew install --cask telpora/tap/telpora
+          ```
+          **Self-Hosted Server (Docker):**
+          ```bash
+          docker pull ghcr.io/telpora/server:__TAG__
+          ```
+
+          > **macOS Direct Download Note (Ad-Hoc Signed Alpha):**
+          > macOS builds are not Apple-notarized yet. If you download the `.dmg` directly instead of using Homebrew Cask, drag `Telpora.app` to `/Applications` and run once:
+          > ```bash
+          > xattr -cr /Applications/Telpora.app
+          > ```
+          EOF
+          sed -i "s/__TAG__/${TAG}/g" /tmp/release-notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file /tmp/release-notes.md
+          else
+            FLAGS=(--title "Telpora ${TAG}" --notes-file /tmp/release-notes.md)
+            if [ "$PRERELEASE" = "true" ]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "${FLAGS[@]}"
+          fi
+          RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .id)
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+
+  build-cli-and-server:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            cli_archive: telpora-darwin-arm64.tar.gz
+            build_server: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            cli_archive: telpora-darwin-amd64.tar.gz
+            build_server: false
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cli_archive: telpora-linux-amd64.tar.gz
+            server_archive: telpora-server-linux-amd64.tar.gz
+            build_server: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            cli_archive: telpora-linux-arm64.tar.gz
+            server_archive: telpora-server-linux-arm64.tar.gz
+            build_server: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cli_archive: telpora-windows-amd64.zip
+            build_server: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-server-${{ matrix.target }}
+
+      - name: Build inspector frontend (embedded into CLI)
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install & build embedded web assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir apps/inspector run build
+          if [ "${{ matrix.build_server }}" = "true" ]; then
+            pnpm --dir apps/server/web run build
+          fi
+        shell: bash
+
+      - name: Build telpora CLI
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin telpora
+
+      - name: Build telpora-server
+        if: matrix.build_server
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin telpora-server
+
+      - name: Package artifacts (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/${{ matrix.cli_archive }}" -C "target/${{ matrix.target }}/release" telpora
+          if [ "${{ matrix.build_server }}" = "true" ]; then
+            tar -czf "dist/${{ matrix.server_archive }}" -C "target/${{ matrix.target }}/release" telpora-server
+          fi
+
+      - name: Package artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "target/${{ matrix.target }}/release/telpora.exe" -DestinationPath "dist/${{ matrix.cli_archive }}"
+
+      - name: Upload artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" dist/* --clobber
+        shell: bash
+
+  build-desktop:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          key: desktop-${{ matrix.target }}
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies & build release sidecar
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          pnpm install --frozen-lockfile
+          ./scripts/build-sidecar.sh release
+
+      - name: Prepare Tauri release config override
+        shell: bash
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if [ "$HAS_UPDATER_KEY" = "true" ]; then
+            printf '{"version":"%s","bundle":{"createUpdaterArtifacts":true}}\n' "$RELEASE_VERSION" > apps/desktop/src-tauri/tauri.release.conf.json
+          else
+            printf '{"version":"%s","bundle":{"createUpdaterArtifacts":false}}\n' "$RELEASE_VERSION" > apps/desktop/src-tauri/tauri.release.conf.json
+          fi
+
+      - name: Build Tauri Desktop bundle (ad-hoc signed on macOS, Ed25519 updater signed when key is set)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: '-'
+        with:
+          projectPath: apps/desktop
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
+
+  server-docker:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ghcr.io/telpora/server
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/telpora/server:${{ needs.prepare.outputs.tag }}
+            ${{ needs.prepare.outputs.prerelease == 'false' && 'ghcr.io/telpora/server:latest' || 'ghcr.io/telpora/server:alpha' }}
+          cache-from: type=registry,ref=ghcr.io/telpora/server:buildcache
+          cache-to: type=registry,ref=ghcr.io/telpora/server:buildcache,mode=max
+
+  checksums-and-homebrew:
+    needs: [prepare, build-cli-and-server, build-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release assets & publish SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p /tmp/release-assets
+          gh release download "$TAG" --dir /tmp/release-assets
+          cd /tmp/release-assets
+          rm -f SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
+
+      - name: Update telpora/homebrew-tap (CLI Formula + Desktop Cask with quarantine postflight)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cd /tmp/release-assets
+          SHA_DARWIN_ARM64=$(grep 'telpora-darwin-arm64.tar.gz' SHA256SUMS.txt | awk '{print $1}')
+          SHA_DARWIN_AMD64=$(grep 'telpora-darwin-amd64.tar.gz' SHA256SUMS.txt | awk '{print $1}')
+          SHA_LINUX_AMD64=$(grep 'telpora-linux-amd64.tar.gz' SHA256SUMS.txt | awk '{print $1}')
+          SHA_LINUX_ARM64=$(grep 'telpora-linux-arm64.tar.gz' SHA256SUMS.txt | awk '{print $1}')
+          DMG_ARM64=$(ls *aarch64*.dmg 2>/dev/null | head -n 1 || true)
+          DMG_AMD64=$(ls *x64*.dmg 2>/dev/null | head -n 1 || true)
+          SHA_DMG_ARM64=$([ -n "$DMG_ARM64" ] && grep "$DMG_ARM64" SHA256SUMS.txt | awk '{print $1}' || echo "")
+          SHA_DMG_AMD64=$([ -n "$DMG_AMD64" ] && grep "$DMG_AMD64" SHA256SUMS.txt | awk '{print $1}' || echo "")
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/telpora/homebrew-tap.git" /tmp/tap
+          mkdir -p /tmp/tap/Formula /tmp/tap/Casks
+
+          cat > /tmp/tap/Formula/telpora.rb <<EOF
+          class Telpora < Formula
+            desc "Secure localhost tunnels, request inspector, and multi-stack workbench"
+            homepage "https://telpora.com"
+            version "${VERSION}"
+            license "AGPL-3.0-only"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/telpora/telpora/releases/download/${TAG}/telpora-darwin-arm64.tar.gz"
+                sha256 "${SHA_DARWIN_ARM64}"
+              else
+                url "https://github.com/telpora/telpora/releases/download/${TAG}/telpora-darwin-amd64.tar.gz"
+                sha256 "${SHA_DARWIN_AMD64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/telpora/telpora/releases/download/${TAG}/telpora-linux-arm64.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              else
+                url "https://github.com/telpora/telpora/releases/download/${TAG}/telpora-linux-amd64.tar.gz"
+                sha256 "${SHA_LINUX_AMD64}"
+              end
+            end
+
+            def install
+              bin.install "telpora"
+            end
+
+            test do
+              system "#{bin}/telpora", "--version"
+            end
+          end
+          EOF
+
+          if [ -n "$DMG_ARM64" ] && [ -n "$DMG_AMD64" ]; then
+            cat > /tmp/tap/Casks/telpora.rb <<EOF
+          cask "telpora" do
+            version "${VERSION}"
+
+            on_arm do
+              sha256 "${SHA_DMG_ARM64}"
+              url "https://github.com/telpora/telpora/releases/download/${TAG}/${DMG_ARM64}"
+            end
+            on_intel do
+              sha256 "${SHA_DMG_AMD64}"
+              url "https://github.com/telpora/telpora/releases/download/${TAG}/${DMG_AMD64}"
+            end
+
+            name "Telpora"
+            desc "Native desktop workbench for localhost tunnels, request inspection, and stacks"
+            homepage "https://telpora.com"
+
+            app "Telpora.app"
+
+            postflight do
+              system_command "/usr/bin/xattr",
+                             args: ["-dr", "com.apple.quarantine", "#{appdir}/Telpora.app"],
+                             sudo: false
+            end
+
+            zap trash: [
+              "~/Library/Application Support/com.telpora.desktop",
+              "~/Library/Caches/com.telpora.desktop",
+              "~/Library/Preferences/com.telpora.desktop.plist",
+            ]
+          end
+          EOF
+          fi
+
+          cd /tmp/tap
+          git config user.name "telpora-release-bot"
+          git config user.email "release@telpora.com"
+          git add Formula/telpora.rb Casks/telpora.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: release telpora ${TAG}"
+            git push origin HEAD
+          fi

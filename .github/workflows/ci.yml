@@ -17,14 +17,47 @@ jobs:
   hygiene:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - name: Run repository hygiene and convention checks
         run: ./scripts/check.sh
 
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**'
+              - 'apps/cli/**'
+              - 'apps/server/Cargo.toml'
+              - 'apps/server/src/**'
+              - 'apps/server/migrations/**'
+              - 'apps/server/tests/**'
+            frontend:
+              - 'package.json'
+              - 'pnpm-workspace.yaml'
+              - 'pnpm-lock.yaml'
+              - 'packages/**'
+              - 'apps/inspector/**'
+              - 'apps/server/web/**'
+              - 'apps/desktop/src/**'
+              - 'apps/desktop/package.json'
+              - 'apps/desktop/vite.config.ts'
+
   rust:
+    needs: [hygiene, changes]
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -35,3 +68,25 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace tests
         run: cargo test --workspace
+
+  frontend:
+    needs: [hygiene, changes]
+    if: needs.changes.outputs.frontend == 'true' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build inspector
+        run: pnpm --dir apps/inspector run build
+      - name: Type-check & build server web panel
+        run: pnpm --dir apps/server/web run types:check && pnpm --dir apps/server/web run build
+      - name: Build desktop frontend
+        run: pnpm --dir apps/desktop exec vite build
