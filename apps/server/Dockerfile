@@ -18,7 +18,7 @@ COPY apps/server/web/package.json ./apps/server/web/
 COPY apps/inspector/package.json ./apps/inspector/
 COPY apps/desktop/package.json ./apps/desktop/
 RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
-    pnpm install --frozen-lockfile --filter @telpora/server-web...
+    pnpm install --frozen-lockfile
 COPY apps/server/web ./apps/server/web
 RUN pnpm --dir apps/server/web run build
 
