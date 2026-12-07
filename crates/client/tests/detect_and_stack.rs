@@ -9,7 +9,7 @@ use telpora_client::cli_installer::{
     uninstall_cli_from_candidates,
 };
 use telpora_client::detect::docker::parse_compose_ports;
-use telpora_client::detect::herd::detect_from_config;
+use telpora_client::detect::herd::{detect_from_config, has_local_tls_cert_in};
 use telpora_client::mcp::client_configs::{
     install_mcp_client_at, install_skill, skill_status, uninstall_mcp_client_at, uninstall_skill,
 };
@@ -244,4 +244,12 @@ services:
     std::fs::write(&bin_target, b"old").unwrap();
     atomic_replace_binary(&bin_target, payload).unwrap();
     assert_eq!(std::fs::read(&bin_target).unwrap(), payload);
+
+    // 6. Local Herd/Valet TLS cert lookup
+    let certs = tmp.path().join("valet-certs");
+    std::fs::create_dir_all(&certs).unwrap();
+    std::fs::write(certs.join("axoraai.test.crt"), "cert").unwrap();
+    assert!(has_local_tls_cert_in(&certs, "AxoraAI.test."));
+    assert!(!has_local_tls_cert_in(&certs, "plain.test"));
+    assert!(!has_local_tls_cert_in(&certs, "../escape"));
 }

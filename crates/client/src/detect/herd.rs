@@ -157,10 +157,33 @@ pub fn list_all_herd_sites() -> Vec<DetectedHerdSite> {
     out
 }
 
+/// Checks whether `host` has a TLS certificate in a specific Herd/Valet `Certificates` directory.
+#[must_use]
+pub fn has_local_tls_cert_in(certs_dir: &Path, host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || clean.contains('/') || clean.contains('\\') {
+        return false;
+    }
+    certs_dir.join(format!("{clean}.crt")).is_file()
+        || certs_dir.join(format!("{clean}.pem")).is_file()
+}
+
+/// Checks whether `host` has a local Herd or Valet TLS certificate configured on this machine.
+#[must_use]
+pub fn has_local_tls_cert(host: &str) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let cert_dirs = [
+        home.join("Library/Application Support/Herd/config/valet/Certificates"),
+        home.join(".config/valet/Certificates"),
+    ];
+    cert_dirs.iter().any(|dir| has_local_tls_cert_in(dir, host))
+}
+
 fn build_site(site_name: &str, tld: &str, certs_dir: &Path, path: PathBuf) -> DetectedHerdSite {
     let domain = format!("{site_name}.{tld}");
-    let tls = certs_dir.join(format!("{domain}.crt")).is_file()
-        || certs_dir.join(format!("{domain}.pem")).is_file();
+    let tls = has_local_tls_cert_in(certs_dir, &domain);
     let scheme = if tls { "https" } else { "http" };
     DetectedHerdSite {
         site_name: site_name.to_owned(),

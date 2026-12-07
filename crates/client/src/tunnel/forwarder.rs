@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -24,8 +24,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use telpora_protocol::{StreamHeader, StreamKind};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::compat::Compat;
 use tracing::debug;
@@ -120,7 +119,14 @@ impl LocalTarget {
         let candidate = if trimmed.contains("://") {
             trimmed.to_owned()
         } else {
-            format!("http://{trimmed}")
+            let host_part = trimmed.split('/').next().unwrap_or(trimmed);
+            let scheme_prefix =
+                if !host_part.contains(':') && crate::detect::herd::has_local_tls_cert(host_part) {
+                    "https"
+                } else {
+                    "http"
+                };
+            format!("{scheme_prefix}://{trimmed}")
         };
 
         let parsed =
@@ -278,6 +284,19 @@ pub fn build_local_http_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
+fn local_ws_http_client() -> &'static reqwest::Client {
+    static WS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    WS_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .http1_only()
+            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(300))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
 /// Handles one incoming multiplexed Yamux data stream (HTTP, WebSocket, or Raw TCP).
 pub async fn handle_stream(
     mut stream: Compat<yamux::Stream>,
@@ -289,20 +308,27 @@ pub async fn handle_stream(
     match header.kind {
         StreamKind::Tcp => {
             let addr = table.default_target.connect_addr();
-            if let Ok(mut local) = TcpStream::connect(&addr).await {
+            if let Ok(mut local) = tokio::net::TcpStream::connect(&addr).await {
                 let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
             }
         }
         StreamKind::Ws => {
-            let addr = table.default_target.connect_addr();
-            if let Ok(local) = TcpStream::connect(&addr).await {
-                if let Some(insp) = inspector {
-                    proxy_websocket_with_tap(stream, local, header, table.scope_key, insp).await;
-                } else {
-                    let mut local = local;
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
+            let io = TokioIo::new(stream);
+            let header = Arc::new(header);
+            let table = Arc::new(table);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let header = Arc::clone(&header);
+                let table = Arc::clone(&table);
+                let inspector = inspector.clone();
+                async move {
+                    Ok::<_, Infallible>(forward_ws_request(req, &header, &table, inspector).await)
                 }
-            }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(io, svc)
+                .with_upgrades()
+                .await;
         }
         StreamKind::Http => {
             let io = TokioIo::new(stream);
@@ -555,19 +581,18 @@ async fn forward_http_request(
         return simple_response(StatusCode::BAD_REQUEST, "invalid HTTP method");
     };
 
-    let mut upstream_req = client.request(req_method, &url);
+    let public_proto = resolve_public_proto(stream_header, &req_headers);
     let effective_host = target.effective_host_header(incoming_host.as_deref());
-    upstream_req = upstream_req.header("host", effective_host);
-
-    for (k, v) in &req_headers {
-        if is_hop_by_hop_or_host(k) {
-            continue;
-        }
-        upstream_req = upstream_req.header(k.as_str(), v.as_str());
-    }
-    for (k, v) in &target.request_headers {
-        upstream_req = upstream_req.header(k.as_str(), v.as_str());
-    }
+    let mut upstream_req = apply_upstream_headers(
+        client.request(req_method, &url),
+        &target,
+        stream_header,
+        incoming_host.as_deref(),
+        &effective_host,
+        public_proto,
+        &req_headers,
+        false,
+    );
     if !req_body.is_empty() {
         upstream_req = upstream_req.body(req_body.clone());
     }
@@ -590,7 +615,7 @@ async fn forward_http_request(
     let mut resp_headers: Vec<(String, String)> = upstream_resp
         .headers()
         .iter()
-        .filter(|(k, _)| !is_hop_by_hop_response(k.as_str()))
+        .filter(|(k, _)| !is_hop_by_hop_response(k.as_str(), false))
         .map(|(k, v)| {
             (
                 k.as_str().to_owned(),
@@ -601,6 +626,13 @@ async fn forward_http_request(
     for (k, v) in &target.response_headers {
         resp_headers.push((k.clone(), v.clone()));
     }
+    rewrite_response_headers(
+        &mut resp_headers,
+        &target,
+        &effective_host,
+        incoming_host.as_deref(),
+        public_proto,
+    );
 
     let is_sse = resp_headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("content-type")
@@ -771,7 +803,228 @@ fn simple_response(status: StatusCode, message: &str) -> Response<RespBody> {
         .expect("valid text response")
 }
 
-fn is_hop_by_hop_or_host(name: &str) -> bool {
+fn has_header(headers: &[(String, String)], name: &str) -> bool {
+    headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn resolve_public_proto(
+    stream_header: &StreamHeader,
+    req_headers: &[(String, String)],
+) -> &'static str {
+    if let Some(xfp) = find_header(req_headers, "x-forwarded-proto") {
+        let lower = xfp
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if lower == "https" {
+            return "https";
+        }
+        if lower == "http" {
+            return "http";
+        }
+    }
+    if stream_header.tls_sni.is_some() {
+        return "https";
+    }
+    if let Some(origin) = find_header(req_headers, "origin")
+        && origin.trim().to_ascii_lowercase().starts_with("https://")
+    {
+        return "https";
+    }
+    "http"
+}
+
+fn extract_host_port(authority: &str, default_port: &str) -> String {
+    if let Some(bracket_end) = authority.rfind("]:") {
+        return authority[bracket_end + 2..].to_owned();
+    }
+    if !authority.starts_with('[')
+        && let Some((_, port)) = authority.rsplit_once(':')
+        && !port.is_empty()
+    {
+        return port.to_owned();
+    }
+    default_port.to_owned()
+}
+
+fn extract_hostname(authority: &str) -> &str {
+    if authority.starts_with('[')
+        && let Some(end) = authority.find(']')
+    {
+        return &authority[1..end];
+    }
+    authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_upstream_headers(
+    mut builder: reqwest::RequestBuilder,
+    target: &LocalTarget,
+    stream_header: &StreamHeader,
+    incoming_host: Option<&str>,
+    effective_host: &str,
+    public_proto: &str,
+    req_headers: &[(String, String)],
+    preserve_ws_upgrade: bool,
+) -> reqwest::RequestBuilder {
+    builder = builder.header("host", effective_host);
+
+    if let Some(pub_host) = incoming_host
+        && !pub_host.eq_ignore_ascii_case(effective_host)
+        && !has_header(req_headers, "x-forwarded-host")
+    {
+        builder = builder.header("x-forwarded-host", pub_host);
+    }
+    if !has_header(req_headers, "x-forwarded-proto") {
+        builder = builder.header("x-forwarded-proto", public_proto);
+    }
+    if let Some(pub_host) = incoming_host
+        && !has_header(req_headers, "x-forwarded-port")
+    {
+        let default_port = if public_proto == "https" { "443" } else { "80" };
+        builder = builder.header(
+            "x-forwarded-port",
+            extract_host_port(pub_host, default_port),
+        );
+    }
+    if !stream_header.client_ip.trim().is_empty() && !has_header(req_headers, "x-forwarded-for") {
+        builder = builder.header("x-forwarded-for", stream_header.client_ip.trim());
+    }
+
+    for (k, v) in req_headers {
+        if is_hop_by_hop_or_host(k, preserve_ws_upgrade) {
+            continue;
+        }
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    for (k, v) in &target.request_headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    builder
+}
+
+fn rewrite_response_headers(
+    resp_headers: &mut [(String, String)],
+    target: &LocalTarget,
+    effective_host: &str,
+    incoming_host: Option<&str>,
+    public_proto: &str,
+) {
+    let Some(pub_host) = incoming_host.filter(|h| !h.eq_ignore_ascii_case(effective_host)) else {
+        return;
+    };
+
+    let target_host = target.host.to_ascii_lowercase();
+    let eff_hostname = extract_hostname(effective_host).to_ascii_lowercase();
+    let matches_local_host = |candidate: &str| -> bool {
+        let lower = candidate
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        lower == target_host || (!eff_hostname.is_empty() && lower == eff_hostname)
+    };
+
+    for (k, v) in resp_headers.iter_mut() {
+        if k.eq_ignore_ascii_case("location") {
+            if let Some(rewritten) =
+                rewrite_location_value(v, &matches_local_host, target.port, public_proto, pub_host)
+            {
+                *v = rewritten;
+            }
+        } else if k.eq_ignore_ascii_case("set-cookie") {
+            *v = strip_local_cookie_domain(v, &matches_local_host);
+        }
+    }
+}
+
+fn rewrite_location_value<F>(
+    raw: &str,
+    matches_local_host: &F,
+    target_port: u16,
+    public_proto: &str,
+    pub_host: &str,
+) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let trimmed = raw.trim();
+    let is_protocol_relative = trimmed.starts_with("//");
+    let parse_input = if is_protocol_relative {
+        format!("{public_proto}:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+
+    let parsed = Url::parse(&parse_input).ok()?;
+    let host = parsed.host_str()?;
+    if !matches_local_host(host) {
+        return None;
+    }
+
+    if let Some(port) = parsed.port() {
+        let default_for_scheme = if parsed.scheme() == "https" { 443 } else { 80 };
+        if port != target_port && port != default_for_scheme {
+            return None;
+        }
+    }
+
+    let mut suffix = parsed.path().to_owned();
+    if let Some(query) = parsed.query() {
+        suffix.push('?');
+        suffix.push_str(query);
+    }
+    if let Some(frag) = parsed.fragment() {
+        suffix.push('#');
+        suffix.push_str(frag);
+    }
+
+    if is_protocol_relative {
+        Some(format!("//{pub_host}{suffix}"))
+    } else {
+        Some(format!("{public_proto}://{pub_host}{suffix}"))
+    }
+}
+
+fn strip_local_cookie_domain<F>(raw: &str, matches_local_host: &F) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    let mut parts = raw.split(';');
+    let Some(first) = parts.next() else {
+        return raw.to_owned();
+    };
+    let mut kept = Vec::new();
+    kept.push(first.trim_end().to_owned());
+    for attr in parts {
+        let trimmed = attr.trim();
+        if let Some((name, val)) = trimmed.split_once('=')
+            && name.trim().eq_ignore_ascii_case("domain")
+            && matches_local_host(val)
+        {
+            continue;
+        }
+        kept.push(trimmed.to_owned());
+    }
+    kept.join("; ")
+}
+
+fn is_hop_by_hop_or_host(name: &str, preserve_ws_upgrade: bool) -> bool {
+    if preserve_ws_upgrade
+        && (name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade"))
+    {
+        return false;
+    }
     matches!(
         name.to_ascii_lowercase().as_str(),
         "host"
@@ -785,7 +1038,12 @@ fn is_hop_by_hop_or_host(name: &str) -> bool {
     )
 }
 
-fn is_hop_by_hop_response(name: &str) -> bool {
+fn is_hop_by_hop_response(name: &str, preserve_ws_upgrade: bool) -> bool {
+    if preserve_ws_upgrade
+        && (name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade"))
+    {
+        return false;
+    }
     matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
@@ -847,14 +1105,148 @@ fn tokio_stream_from_rx(rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>
     RxStream { rx }
 }
 
-/// Proxies a WebSocket (`101`) stream while recording an inspector entry and sniffing RFC 6455 frames.
-async fn proxy_websocket_with_tap(
-    edge_stream: Compat<yamux::Stream>,
-    local_stream: TcpStream,
+/// Forwards an HTTP/1.1 WebSocket Upgrade over plain HTTP or HTTPS (including self-signed local
+/// `.test` certs), preserving Host/X-Forwarded-* rewrites, Set-Cookie normalization, and frame capture.
+async fn forward_ws_request(
+    mut req: Request<Incoming>,
+    stream_header: &StreamHeader,
+    table: &TunnelRouteTable,
+    inspector: Option<Inspector>,
+) -> Response<RespBody> {
+    let downstream_upgrade = hyper::upgrade::on(&mut req);
+    let (parts, _body) = req.into_parts();
+
+    let method = parts.method.as_str().to_owned();
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+    let req_headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_owned(),
+                v.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let incoming_host = stream_header
+        .host
+        .clone()
+        .or_else(|| find_header(&req_headers, "host").map(str::to_owned));
+
+    let target = table.resolve_for_path(&path_and_query);
+    let url = format!("{}{}", target.base_url(), path_and_query);
+    let Ok(req_method) = Method::from_bytes(method.as_bytes()) else {
+        return simple_response(StatusCode::BAD_REQUEST, "invalid HTTP method");
+    };
+
+    let public_proto = resolve_public_proto(stream_header, &req_headers);
+    let effective_host = target.effective_host_header(incoming_host.as_deref());
+    let upstream_req = apply_upstream_headers(
+        local_ws_http_client().request(req_method, &url),
+        &target,
+        stream_header,
+        incoming_host.as_deref(),
+        &effective_host,
+        public_proto,
+        &req_headers,
+        true,
+    );
+
+    let upstream_resp = match upstream_req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            debug!(url = %url, error = %err, "local websocket upstream connection failed");
+            return simple_response(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "failed connecting to local websocket target {}: {err}",
+                    target.base_url()
+                ),
+            );
+        }
+    };
+
+    let status = upstream_resp.status();
+    let mut resp_headers: Vec<(String, String)> = upstream_resp
+        .headers()
+        .iter()
+        .filter(|(k, _)| !is_hop_by_hop_response(k.as_str(), true))
+        .map(|(k, v)| {
+            (
+                k.as_str().to_owned(),
+                v.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    for (k, v) in &target.response_headers {
+        resp_headers.push((k.clone(), v.clone()));
+    }
+    rewrite_response_headers(
+        &mut resp_headers,
+        &target,
+        &effective_host,
+        incoming_host.as_deref(),
+        public_proto,
+    );
+
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        let body = upstream_resp.bytes().await.unwrap_or_default();
+        let mut resp =
+            build_response_headers(status, &resp_headers, target.prevent_cors, &req_headers);
+        *resp.body_mut() = full_body(body);
+        return resp;
+    }
+
+    let resp = build_response_headers(status, &resp_headers, target.prevent_cors, &req_headers);
+    let stream_header_clone = stream_header.clone();
+    let scope_key = table.scope_key.clone();
+    let ws_meta = WsCaptureMeta {
+        path: path_and_query,
+        host: incoming_host,
+        request_headers: req_headers,
+        response_headers: resp_headers,
+    };
+
+    tokio::spawn(async move {
+        let (down_res, up_res) = tokio::join!(downstream_upgrade, upstream_resp.upgrade());
+        let (Ok(down_io), Ok(up_io)) = (down_res, up_res) else {
+            return;
+        };
+        let mut down = TokioIo::new(down_io);
+        let mut up = up_io;
+        if let Some(insp) = inspector {
+            proxy_upgraded_ws_with_tap(down, up, stream_header_clone, scope_key, insp, ws_meta)
+                .await;
+        } else {
+            let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+        }
+    });
+
+    resp
+}
+
+struct WsCaptureMeta {
+    path: String,
+    host: Option<String>,
+    request_headers: Vec<(String, String)>,
+    response_headers: Vec<(String, String)>,
+}
+
+/// Proxies a WebSocket (`101`) upgraded stream while recording an inspector entry and sniffing RFC 6455 frames.
+async fn proxy_upgraded_ws_with_tap<D, U>(
+    edge_stream: D,
+    local_stream: U,
     header: StreamHeader,
     scope_key: String,
     inspector: Inspector,
-) {
+    meta: WsCaptureMeta,
+) where
+    D: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
     let entry_id = Uuid::new_v4();
     let started = Instant::now();
     inspector.record(CapturedExchange {
@@ -867,12 +1259,12 @@ async fn proxy_websocket_with_tap(
         timestamp_unix_ms: now_unix_ms(),
         duration_ms: 0,
         method: "WS".to_owned(),
-        path: "/".to_owned(),
-        host: header.host.clone(),
-        request_headers: Vec::new(),
+        path: meta.path,
+        host: meta.host,
+        request_headers: meta.request_headers,
         request_body: Vec::new(),
         status: 101,
-        response_headers: Vec::new(),
+        response_headers: meta.response_headers,
         response_body: Vec::new(),
         decoded_webhook: None,
         mocked: false,
@@ -888,7 +1280,6 @@ async fn proxy_websocket_with_tap(
     let seq_c2s = Arc::clone(&seq);
     let c2s = async move {
         let mut buf = [0u8; 8192];
-        let mut handshake_done = false;
         while let Ok(n) = edge_read.read(&mut buf).await {
             if n == 0 {
                 let _ = local_write.shutdown().await;
@@ -897,12 +1288,7 @@ async fn proxy_websocket_with_tap(
             if local_write.write_all(&buf[..n]).await.is_err() {
                 break;
             }
-            if !handshake_done {
-                if let Some(path) = extract_ws_request_path(&buf[..n]) {
-                    insp_c2s.update_entry(entry_id, |e| e.path = path);
-                }
-                handshake_done = true;
-            } else if let Some(frame) =
+            if let Some(frame) =
                 decode_ws_frame_preview(&buf[..n], WsDirection::ClientToServer, &seq_c2s)
             {
                 insp_c2s.push_ws_frame(entry_id, frame);
@@ -914,7 +1300,6 @@ async fn proxy_websocket_with_tap(
     let seq_s2c = Arc::clone(&seq);
     let s2c = async move {
         let mut buf = [0u8; 8192];
-        let mut handshake_done = false;
         while let Ok(n) = local_read.read(&mut buf).await {
             if n == 0 {
                 let _ = edge_write.shutdown().await;
@@ -923,9 +1308,7 @@ async fn proxy_websocket_with_tap(
             if edge_write.write_all(&buf[..n]).await.is_err() {
                 break;
             }
-            if !handshake_done {
-                handshake_done = true;
-            } else if let Some(frame) =
+            if let Some(frame) =
                 decode_ws_frame_preview(&buf[..n], WsDirection::ServerToClient, &seq_s2c)
             {
                 insp_s2c.push_ws_frame(entry_id, frame);
@@ -936,15 +1319,6 @@ async fn proxy_websocket_with_tap(
     let _ = tokio::join!(c2s, s2c);
     let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     inspector.update_entry(entry_id, |e| e.duration_ms = dur);
-}
-
-fn extract_ws_request_path(bytes: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let first_line = text.lines().next()?;
-    let mut parts = first_line.split_whitespace();
-    let _method = parts.next()?;
-    let path = parts.next()?;
-    Some(path.to_owned())
 }
 
 fn decode_ws_frame_preview(

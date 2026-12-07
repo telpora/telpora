@@ -12,8 +12,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
+use futures_util::{SinkExt, StreamExt};
 use telpora_client::decoder::DecoderRegistry;
 use telpora_client::inspector::breakpoints::{BreakpointResolution, BreakpointRule};
 use telpora_client::inspector::export::export_entry;
@@ -356,4 +358,253 @@ fn all_16_builtin_decoders_including_ai_protocols_match() {
         )
         .unwrap();
     assert_eq!(a2a.provider, "a2a");
+}
+
+#[tokio::test]
+async fn proxy_forwards_forwarded_headers_rewrites_local_redirects_cookies_and_ws() {
+    // 1. Upstream local app echoing Host/X-Forwarded-* and returning local redirect, external redirect, Set-Cookie, and WS.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_port = upstream_addr.port();
+
+    let upstream_app = Router::new()
+        .route(
+            "/headers",
+            get(|headers: HeaderMap| async move {
+                let get = |k: &str| {
+                    headers
+                        .get(k)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                format!(
+                    "host={};xfh={};xfp={};xfport={}",
+                    get("host"),
+                    get("x-forwarded-host"),
+                    get("x-forwarded-proto"),
+                    get("x-forwarded-port"),
+                )
+            }),
+        )
+        .route(
+            "/login",
+            get(move || async move {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [
+                        (
+                            axum::http::header::LOCATION,
+                            format!("http://127.0.0.1:{upstream_port}/dashboard?tab=1#top"),
+                        ),
+                        (
+                            axum::http::header::SET_COOKIE,
+                            "sid=abc123; Path=/; Domain=127.0.0.1; HttpOnly".to_owned(),
+                        ),
+                    ],
+                )
+            }),
+        )
+        .route(
+            "/oauth",
+            get(|| async {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(
+                        axum::http::header::LOCATION,
+                        "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
+                    )],
+                )
+            }),
+        )
+        .route(
+            "/ws",
+            get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                let xfh = headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                ws.on_upgrade(move |mut socket| async move {
+                    if let Some(Ok(msg)) = socket.recv().await {
+                        let _ = socket
+                            .send(axum::extract::ws::Message::Text(
+                                format!("xfh={xfh};echo={}", msg.into_text().unwrap_or_default())
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                })
+            }),
+        );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app).await;
+    });
+
+    // 2. Spawn telpora-edge Proxy
+    let grant = Grant {
+        session_id: Uuid::new_v4(),
+        edition: Edition::Server,
+        workspace_id: None,
+        reconnect_token: "rc_proxy_rewrite".into(),
+        grace_hold_secs: 15,
+        routes: vec![Route {
+            id: "rt_app".into(),
+            kind: RouteKind::Http,
+            host: Some("app.example.test".into()),
+            region: None,
+            port: None,
+            target: upstream_addr.to_string(),
+            policy: None,
+            extra: None,
+        }],
+        limits: Limits::default(),
+        update_notice: None,
+        extra: None,
+    };
+    let pool = Pool::new("edge-rewrite", Arc::new(Memory::new()));
+    let proxy = Proxy::new(
+        pool,
+        Arc::new(MockControl { grant }),
+        Arc::new(DefaultFallback),
+    );
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            edge_listener,
+            proxy
+                .into_router()
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let inspector = Inspector::new(32);
+    let mut routing = HashMap::new();
+    routing.insert(
+        "rt_app".into(),
+        TunnelRouteTable::single(
+            "local:app",
+            Arc::new(LocalTarget::parse(&upstream_addr.to_string(), false).unwrap()),
+        ),
+    );
+
+    let handle = connect_with_routing(
+        TunnelConfig {
+            edge_ws_url: format!("ws://{edge_addr}{CONNECT_PATH}"),
+            token: "tlp_srv_rewrite".into(),
+            client_version: "0.1.0".into(),
+            requested_region: None,
+            routes: vec![RouteRequest {
+                id: "rt_app".into(),
+                kind: RouteKind::Http,
+                subdomain: Some("app".into()),
+                domain: None,
+                port: None,
+                target: upstream_addr.to_string(),
+                policy: None,
+                extra: None,
+            }],
+            reconnect: ReconnectPolicy {
+                enabled: false,
+                ..ReconnectPolicy::default()
+            },
+            inspector: Some(inspector.clone()),
+        },
+        routing,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Verify Host rewrite + X-Forwarded-* headers arrive at local upstream
+    let hdr_body = http
+        .get(format!("http://{edge_addr}/headers"))
+        .header("host", "app.example.test")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        hdr_body,
+        format!("host={upstream_addr};xfh=app.example.test;xfp=https;xfport=443")
+    );
+
+    // Verify local redirect Location is rewritten to public origin and local Set-Cookie Domain is stripped
+    let login_resp = http
+        .get(format!("http://{edge_addr}/login"))
+        .header("host", "app.example.test")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), 302);
+    assert_eq!(
+        login_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://app.example.test/dashboard?tab=1#top")
+    );
+    let cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(cookie.contains("sid=abc123"));
+    assert!(!cookie.to_ascii_lowercase().contains("domain="));
+
+    // Verify external OAuth redirect stays untouched
+    let oauth_resp = http
+        .get(format!("http://{edge_addr}/oauth"))
+        .header("host", "app.example.test")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        oauth_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://accounts.google.com/o/oauth2/v2/auth")
+    );
+
+    // Verify WebSocket upgrade carries X-Forwarded-Host and proxies frames cleanly
+    let ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{edge_addr}/ws"))
+        .header("Host", "app.example.test")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    ws_stream
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "hello".into(),
+        ))
+        .await
+        .unwrap();
+    let reply = ws_stream
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(reply, "xfh=app.example.test;echo=hello");
+
+    handle.shutdown();
 }
