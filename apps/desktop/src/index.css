@@ -11,6 +11,11 @@
     padding: 0;
   }
 
+  html:has(#tray-root),
+  html:has(#tray-root) body {
+    background: transparent !important;
+  }
+
   body {
     user-select: none;
   }
