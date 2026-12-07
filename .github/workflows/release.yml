@@ -284,11 +284,11 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           mkdir -p /tmp/release-assets
-          gh release download "$TAG" --dir /tmp/release-assets
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --dir /tmp/release-assets
           cd /tmp/release-assets
           rm -f SHA256SUMS.txt
           sha256sum * > SHA256SUMS.txt
-          gh release upload "$TAG" SHA256SUMS.txt --clobber
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" SHA256SUMS.txt --clobber
 
       - name: Update telpora/homebrew-tap (CLI Formula + Desktop Cask with quarantine postflight)
         env:
