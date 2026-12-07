@@ -221,11 +221,20 @@ jobs:
         env:
           HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          IS_WINDOWS: ${{ runner.os == 'Windows' }}
         run: |
           if [ "$HAS_UPDATER_KEY" = "true" ]; then
-            printf '{"version":"%s","bundle":{"createUpdaterArtifacts":true}}\n' "$RELEASE_VERSION" > apps/desktop/src-tauri/tauri.release.conf.json
+            if [ "$IS_WINDOWS" = "true" ]; then
+              printf '{"version":"%s","bundle":{"targets":["nsis"],"createUpdaterArtifacts":true}}\n' "$RELEASE_VERSION" > apps/desktop/src-tauri/tauri.release.conf.json
+            else
+              printf '{"version":"%s","bundle":{"createUpdaterArtifacts":true}}\n' "$RELEASE_VERSION" > apps/desktop/src-tauri/tauri.release.conf.json
+            fi
           else
-            printf '{"version":"%s","bundle":{"createUpdaterArtifacts":false}}\n' "$RELEASE_VERSION" > apps/desktop/src-tauri/tauri.release.conf.json
+            if [ "$IS_WINDOWS" = "true" ]; then
+              printf '{"version":"%s","bundle":{"targets":["nsis"],"createUpdaterArtifacts":false}}\n' "$RELEASE_VERSION" > apps/desktop/src-tauri/tauri.release.conf.json
+            else
+              printf '{"version":"%s","bundle":{"createUpdaterArtifacts":false}}\n' "$RELEASE_VERSION" > apps/desktop/src-tauri/tauri.release.conf.json
+            fi
           fi
 
       - name: Build Tauri Desktop bundle (ad-hoc signed on macOS, Ed25519 updater signed when key is set)
