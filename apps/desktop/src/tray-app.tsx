@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ArrowSquareOutIcon,
+  ArrowsClockwiseIcon,
   FolderSimplePlusIcon,
   LightningIcon,
+  PlusIcon,
   PowerIcon,
   QrCodeIcon,
   RobotIcon,
+  SquaresFourIcon,
   StopIcon,
   TerminalWindowIcon,
   XIcon,
@@ -20,7 +23,6 @@ import {
   Badge,
   Button,
   CopyButton,
-  StatusBadge,
   TelporaMark,
   TextInput,
   Toaster,
@@ -35,7 +37,7 @@ export function TrayApp() {
   const [services, setServices] = useState<DiscoveredService[]>([]);
   const [cliStatus, setCliStatus] = useState<CliInstallStatus | null>(null);
   const [quickTarget, setQuickTarget] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const [draggingFolder, setDraggingFolder] = useState(false);
   const [qrView, setQrView] = useState<{ url: string; svg: string } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -58,7 +60,7 @@ export function TrayApp() {
   }, []);
 
   const handleShareFolder = useCallback(async (folderPath: string) => {
-    setBusy(true);
+    setBusyKey("folder");
     try {
       const started = await ipc.startStaticFolderTunnel({
         folder_path: folderPath,
@@ -68,7 +70,7 @@ export function TrayApp() {
     } catch (err) {
       toast.error((err as Error).message || String(err));
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   }, []);
 
@@ -112,18 +114,20 @@ export function TrayApp() {
     };
   }, [hydrate, handleShareFolder]);
 
-  const handleQuickShare = async (target: string) => {
+  const handleQuickShare = async (target: string, key = "quick") => {
     const trimmed = target.trim();
     if (!trimmed) return;
-    setBusy(true);
+    setBusyKey(key);
     try {
       const started = await ipc.startHttpTunnel({ target: trimmed });
-      setQuickTarget("");
-      toast.success(`Shared ${started.public_urls[0] ?? started.name}`);
+      if (key === "quick") {
+        setQuickTarget("");
+      }
+      toast.success(`Exposed ${started.public_urls[0] ?? started.name}`);
     } catch (err) {
       toast.error((err as Error).message || String(err));
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
@@ -144,7 +148,7 @@ export function TrayApp() {
   };
 
   const handleInstallCli = async () => {
-    setBusy(true);
+    setBusyKey("cli");
     try {
       const next = await ipc.installCliToPath();
       setCliStatus(next);
@@ -152,7 +156,7 @@ export function TrayApp() {
     } catch (err) {
       toast.error((err as Error).message || String(err));
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
@@ -165,7 +169,7 @@ export function TrayApp() {
 
       {/* Drag-and-Drop Static Folder Overlay */}
       {draggingFolder && (
-        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-brand-accent bg-background/90 p-6 text-center backdrop-blur-md">
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-brand-accent bg-background/95 p-6 text-center">
           <FolderSimplePlusIcon size={32} weight="duotone" className="text-brand-accent" />
           <p className="text-sm font-semibold text-foreground">Drop folder to share instantly</p>
           <p className="text-xs text-muted-foreground">
@@ -176,7 +180,7 @@ export function TrayApp() {
 
       {/* Inline QR Overlay */}
       {qrView && (
-        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-card/98 p-5 backdrop-blur-md">
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 rounded-2xl bg-background/98 p-5">
           <button
             type="button"
             aria-label="Close QR"
@@ -196,45 +200,61 @@ export function TrayApp() {
         </div>
       )}
 
-      {/* Header */}
-      <header className="flex items-center justify-between px-3.5 py-3">
-        <div className="flex items-center gap-2">
-          <TelporaMark className="h-4 w-7" />
-          <span className="text-xs font-semibold tracking-tight">telpora</span>
-          <StatusBadge
-            status={health?.ok ? "active" : "inactive"}
-            label={health?.ok ? `PID ${health.pid}` : "Offline"}
-          />
+      {/* Tray Header */}
+      <header className="flex items-center justify-between px-4 py-3">
+        <div className="flex items-center gap-2.5">
+          <TelporaMark className="h-5 w-9" />
+          <span className="text-sm font-semibold tracking-tight">Telpora</span>
+          <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+            <span
+              className={`size-1.5 rounded-full ${health?.ok ? "bg-emerald-500" : "bg-muted-foreground/50"}`}
+            />
+            {health?.ok ? `PID ${health.pid}` : "Offline"}
+          </span>
         </div>
-        <Button size="xs" variant="ghost" onClick={() => void ipc.openMainWindow()}>
-          <ArrowSquareOutIcon className="size-3.5" />
-          Workbench
-        </Button>
-      </header>
-
-      <div className="mx-3 h-px bg-border/60" />
-
-      {/* CLI PATH Install Prompt */}
-      {showCliBanner && (
-        <div className="mx-3 mt-2.5 flex items-center justify-between gap-2 rounded-xl bg-brand-accent-soft px-3 py-2 text-xs">
-          <div className="flex items-center gap-1.5 font-medium">
-            <TerminalWindowIcon className="size-3.5" />
-            <span>
-              {cliStatus.state === "outdated" ? "CLI link outdated" : "Install `telpora` CLI"}
-            </span>
-          </div>
-          <Button size="xs" disabled={busy} onClick={() => void handleInstallCli()}>
-            Install
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => void hydrate()}
+            title="Refresh"
+          >
+            <ArrowsClockwiseIcon className="size-3.5" />
+          </Button>
+          <Button variant="default" size="xs" onClick={() => void ipc.openMainWindow()}>
+            <SquaresFourIcon className="size-3" />
+            Workbench
           </Button>
         </div>
-      )}
+      </header>
 
-      {/* Quick Share Bar + Native Folder Picker */}
-      <div className="space-y-2 p-3">
+      {/* Body */}
+      <div className="flex-1 space-y-3 overflow-y-auto px-3.5 pb-3">
+        {/* CLI PATH Install Prompt */}
+        {showCliBanner && (
+          <div className="flex items-center justify-between gap-2 rounded-2xl bg-card px-3.5 py-2.5 text-xs">
+            <div className="flex items-center gap-2 font-medium">
+              <TerminalWindowIcon className="size-3.5 text-brand-accent" />
+              <span>
+                {cliStatus.state === "outdated" ? "CLI link outdated" : "Install `telpora` CLI"}
+              </span>
+            </div>
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={busyKey !== null}
+              onClick={() => void handleInstallCli()}
+            >
+              {busyKey === "cli" ? "…" : "Install"}
+            </Button>
+          </div>
+        )}
+
+        {/* Quick Share Input */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            void handleQuickShare(quickTarget);
+            void handleQuickShare(quickTarget, "quick");
           }}
           className="flex items-center gap-1.5"
         >
@@ -243,128 +263,179 @@ export function TrayApp() {
               value={quickTarget}
               onChange={setQuickTarget}
               placeholder="Port or URL (3000, app.test)"
-              disabled={busy}
+              disabled={busyKey !== null}
             />
           </div>
           <Button
-            type="button"
-            size="icon-sm"
-            variant="outline"
-            disabled={busy}
-            title="Share a static folder (or drag & drop here)"
-            onClick={() => void handleBrowseFolder()}
+            type="submit"
+            size="sm"
+            variant="secondary"
+            disabled={busyKey !== null || !quickTarget.trim()}
           >
-            <FolderSimplePlusIcon className="size-4" />
-          </Button>
-          <Button type="submit" size="sm" disabled={busy || !quickTarget.trim()}>
             <LightningIcon className="size-3.5" />
-            Share
+            {busyKey === "quick" ? "…" : "Expose"}
           </Button>
         </form>
 
-        {services.length > 0 && (
-          <div className="flex flex-wrap gap-1">
-            {services.map((svc) => (
+        {/* Active Tunnels */}
+        <section className="space-y-1.5">
+          <div className="flex items-center justify-between px-1">
+            <span className="text-[10.5px] font-semibold tracking-widest text-muted-foreground/70 uppercase">
+              Active Tunnels ({tunnels.length})
+            </span>
+            {tunnels.length > 0 ? (
               <button
-                key={svc.id}
                 type="button"
-                disabled={busy}
-                onClick={() => void handleQuickShare(svc.target_url)}
-                className="inline-flex items-center gap-1 rounded-lg bg-foreground/[0.04] px-2 py-0.5 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
+                onClick={() => void ipc.stopAllTunnels()}
+                className="cursor-pointer text-[11px] font-medium text-destructive hover:opacity-80"
               >
-                <span>{svc.name}</span>
-                {svc.port ? <span className="opacity-60">:{svc.port}</span> : null}
+                Stop all
               </button>
-            ))}
+            ) : (
+              <button
+                type="button"
+                onClick={() => void ipc.openMainWindow()}
+                className="flex cursor-pointer items-center gap-0.5 text-[11px] font-medium text-emerald-500 hover:opacity-80"
+              >
+                <PlusIcon className="size-3" /> New
+              </button>
+            )}
           </div>
-        )}
-      </div>
 
-      {/* Live Active Tunnels */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
-        <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
-          <span>Active Tunnels ({tunnels.length})</span>
-          {tunnels.length > 0 && (
-            <button
-              type="button"
-              onClick={() => void ipc.stopAllTunnels()}
-              className="text-[11px] text-destructive hover:underline"
-            >
-              Stop all
-            </button>
-          )}
-        </div>
-
-        {tunnels.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border/70 py-10 text-center">
-            <p className="text-xs font-medium text-foreground">No active tunnels</p>
-            <p className="mt-1 max-w-[240px] text-[11px] text-muted-foreground">
-              Drop any folder here, share a port above, or run `telpora share 3000`.
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {tunnels.map((t) => {
-              const url = t.public_urls[0] ?? "";
-              const ttl = formatCountdown(t.expires_at_unix_ms, nowMs);
-              return (
-                <div
-                  key={t.id}
-                  className="space-y-1.5 rounded-xl bg-background/70 p-2.5 transition-colors hover:bg-background"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="truncate text-xs font-semibold">{t.name}</span>
-                      <Badge variant="outline" className="font-mono text-[9px] uppercase">
-                        {t.profile}
-                      </Badge>
-                      {t.origin === "mcp" && (
-                        <Badge variant="secondary" className="gap-1 text-[9px]">
-                          <RobotIcon className="size-2.5" />
-                          MCP{ttl ? ` ${ttl}` : ""}
+          {tunnels.length === 0 ? (
+            <div className="rounded-2xl bg-card px-4 py-5 text-center text-xs text-muted-foreground">
+              No active tunnels. Expose a local service below or drop a folder.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {tunnels.map((t) => {
+                const url = t.public_urls[0] ?? "";
+                const ttl = formatCountdown(t.expires_at_unix_ms, nowMs);
+                return (
+                  <div
+                    key={t.id}
+                    className="rounded-2xl bg-card px-3.5 py-2.5 transition-colors hover:bg-card/80"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-xs font-semibold">{t.name}</span>
+                        <Badge variant="outline" className="font-mono text-[9px] uppercase">
+                          {t.profile}
                         </Badge>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-0.5">
-                      {url && (
+                        {t.origin === "mcp" && (
+                          <Badge variant="secondary" className="gap-1 text-[9px]">
+                            <RobotIcon className="size-2.5" />
+                            MCP{ttl ? ` ${ttl}` : ""}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-0.5">
+                        {url && (
+                          <>
+                            <CopyButton value={url} />
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title="QR Code"
+                              onClick={() => void handleShowQr(url)}
+                            >
+                              <QrCodeIcon className="size-3.5" />
+                            </Button>
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title="Open URL"
+                              onClick={() => void openExternalUrl(url)}
+                            >
+                              <ArrowSquareOutIcon className="size-3.5" />
+                            </Button>
+                          </>
+                        )}
                         <Button
                           size="icon-xs"
                           variant="ghost"
-                          title="QR Code"
-                          onClick={() => void handleShowQr(url)}
+                          className="text-destructive hover:bg-destructive/10"
+                          title="Stop tunnel"
+                          onClick={() => void ipc.stopTunnel(t.id)}
                         >
-                          <QrCodeIcon className="size-3.5" />
+                          <StopIcon className="size-3" />
                         </Button>
-                      )}
-                      <Button
-                        size="icon-xs"
-                        variant="ghost"
-                        title="Stop tunnel"
-                        onClick={() => void ipc.stopTunnel(t.id)}
-                      >
-                        <StopIcon className="size-3.5 text-destructive" />
-                      </Button>
+                      </div>
                     </div>
-                  </div>
-                  <div className="flex items-center justify-between gap-1.5 font-mono text-[11px] text-muted-foreground">
-                    <button
-                      type="button"
-                      onClick={() => url && void openExternalUrl(url)}
-                      className="truncate text-left text-foreground hover:underline"
-                    >
+                    <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
                       {url || t.local_target}
-                    </button>
-                    {url && <CopyButton value={url} />}
+                    </p>
                   </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Detected Local Services */}
+        <section className="space-y-1.5">
+          <span className="px-1 text-[10.5px] font-semibold tracking-widest text-muted-foreground/70 uppercase">
+            Local Services
+          </span>
+          {services.length === 0 ? (
+            <p className="px-1 text-[11px] text-muted-foreground">
+              No listening dev servers detected yet.
+            </p>
+          ) : (
+            <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card">
+              {services.map((svc) => (
+                <div
+                  key={svc.id}
+                  className="flex items-center justify-between gap-2 px-3.5 py-2.5"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <LightningIcon className="size-3 shrink-0 text-muted-foreground" />
+                      <span className="truncate text-xs font-medium">{svc.name}</span>
+                    </div>
+                    <p className="truncate font-mono text-[10px] text-muted-foreground">
+                      {svc.target_url}
+                      {svc.port ? ` · :${svc.port}` : ""}
+                    </p>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={busyKey !== null}
+                    onClick={() => void handleQuickShare(svc.target_url, svc.id)}
+                  >
+                    {busyKey === svc.id ? "…" : "Expose"}
+                  </Button>
                 </div>
-              );
-            })}
-          </div>
-        )}
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Drag-and-Drop Static Folder Strip */}
+        <button
+          type="button"
+          disabled={busyKey !== null}
+          onClick={() => void handleBrowseFolder()}
+          className={`flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl px-3.5 py-3 text-xs transition-colors disabled:opacity-60 ${
+            draggingFolder
+              ? "bg-emerald-500/15 text-foreground ring-1 ring-emerald-500"
+              : "bg-card text-muted-foreground hover:text-foreground"
+          }`}
+        >
+          <FolderSimplePlusIcon className="size-4 text-emerald-500" />
+          <span>
+            {busyKey === "folder"
+              ? "Publishing static folder…"
+              : draggingFolder
+                ? "Release to publish folder live"
+                : "Drop or pick a static folder"}
+          </span>
+        </button>
       </div>
 
-      {/* Footer */}
-      <footer className="flex items-center justify-between gap-2 border-t border-border/60 bg-background/50 px-3 py-2">
+      {/* Footer Strip */}
+      <footer className="flex items-center justify-between gap-2 border-t border-border/50 bg-card px-4 py-2.5">
         <Button
           size="xs"
           variant="ghost"
