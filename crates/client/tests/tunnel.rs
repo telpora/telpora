@@ -83,6 +83,7 @@ async fn real_wss_yamux_tunnel_forwards_http_and_captures_in_inspector() {
             extra: None,
         }],
         limits: Limits::default(),
+        update_notice: None,
         extra: None,
     };
 
@@ -136,6 +137,8 @@ async fn real_wss_yamux_tunnel_forwards_http_and_captures_in_inspector() {
             domain: Some("local.test".into()),
             port: None,
             target: upstream_addr.to_string(),
+            policy: None,
+            extra: None,
         }],
         reconnect: ReconnectPolicy {
             enabled: true,

@@ -168,7 +168,7 @@ export function TokensPage() {
     <div className="space-y-6">
       <PageHeader
         title="API Tokens"
-        description="Scoped `tlp_srv_` personal tokens for CLI, CI, and desktop clients."
+        description="Personal API tokens for CLI, CI, and desktop clients."
         actions={
           <Button size="sm" onClick={() => setCreateOpen(true)}>
             <PlusIcon size={15} />
@@ -182,7 +182,7 @@ export function TokensPage() {
           <AlertBanner
             variant="warning"
             title="Copy your token now"
-            description="This plaintext secret is shown only once. We store only its HMAC-SHA256 digest."
+            description="Copy this secret now — it won't be shown again."
           />
           <SecretInput
             label="Plaintext token"
@@ -212,7 +212,7 @@ export function TokensPage() {
           <EmptyState
             icon={<KeyIcon size={22} weight="duotone" />}
             title="No API tokens yet"
-            description="Mint a scoped `tlp_srv_` token or authenticate via `telpora login`."
+            description="Create a token or sign in via `telpora login`."
             action={
               <Button size="sm" onClick={() => setCreateOpen(true)}>
                 <PlusIcon size={15} />
@@ -227,7 +227,7 @@ export function TokensPage() {
         open={createOpen}
         onOpenChange={setCreateOpen}
         title="Create API Token"
-        description="Mint a named `tlp_srv_` Bearer token."
+        description="Create a named Bearer token for CLI or CI access."
       >
         <Form onSubmit={handleCreate} processing={submitting}>
           <TextInput

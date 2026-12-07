@@ -17,6 +17,8 @@ fn make_exchange(path: &str, headers: Vec<(&str, &str)>, body: &str) -> Captured
         id: Uuid::new_v4(),
         trace_id: Some(Uuid::new_v4()),
         route_id: "rt_1".into(),
+        scope_key: "rt_1".into(),
+        kind: telpora_client::inspector::TrafficKind::Http,
         client_ip: "203.0.113.10".into(),
         timestamp_unix_ms: 1_700_000_000_000,
         duration_ms: 12,
@@ -35,6 +37,9 @@ fn make_exchange(path: &str, headers: Vec<(&str, &str)>, body: &str) -> Captured
         ],
         response_body: br#"{"received":true}"#.to_vec(),
         decoded_webhook: None,
+        mocked: false,
+        ws_frames: Vec::new(),
+        sse_events: Vec::new(),
     }
 }
 

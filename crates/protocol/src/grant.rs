@@ -47,9 +47,34 @@ pub struct Policy {
     #[serde(default)]
     pub basic_auth: Option<BasicAuth>,
     #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
     pub ip_allow: Vec<String>,
     #[serde(default)]
+    pub ip_deny: Vec<String>,
+    #[serde(default)]
     pub hmac: Option<Hmac>,
+}
+
+impl Policy {
+    /// Returns `true` when no policy rules are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.basic_auth.is_none()
+            && self.bearer_token.is_none()
+            && self.ip_allow.is_empty()
+            && self.ip_deny.is_empty()
+            && self.hmac.is_none()
+    }
+}
+
+/// Optional non-blocking client version advisory returned on session grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateNotice {
+    pub latest_version: String,
+    pub download_url: String,
+    #[serde(default)]
+    pub mandatory: bool,
 }
 
 /// Route granted to a tunnel session.
@@ -103,6 +128,8 @@ pub struct Grant {
     pub routes: Vec<Route>,
     pub limits: Limits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_notice: Option<UpdateNotice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Value>,
 }
 
@@ -142,6 +169,22 @@ pub struct RouteRequest {
     #[serde(default)]
     pub port: Option<u16>,
     pub target: String,
+    #[serde(default)]
+    pub policy: Option<Policy>,
+    /// Opaque JSON-encoded string reserved for cloud-only per-route requests
+    /// (stored as `String` so binary `postcard` framing roundtrips losslessly).
+    #[serde(default)]
+    pub extra: Option<String>,
+}
+
+impl RouteRequest {
+    /// Parses the opaque JSON `extra` payload when present.
+    pub fn parse_extra(&self) -> Result<Option<Value>, serde_json::Error> {
+        match &self.extra {
+            Some(raw) => Ok(Some(serde_json::from_str(raw)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Session authentication request passed from edge to control plane `Client`.

@@ -78,7 +78,7 @@ export function SetupPage({ baseDomain, onComplete }: SetupPageProps) {
             name="password"
             label="Password"
             autoComplete="new-password"
-            hint="At least 12 characters. Stored with Argon2id."
+            hint="At least 12 characters."
             value={password}
             onChange={setPassword}
             required

@@ -1,33 +1,41 @@
-//! `telpora` CLI command definitions and execution (`clap` derive).
+//! `telpora` CLI command definitions and execution (`clap` derive) backed by `telporad` (`D19`).
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use serde::{Deserialize, Serialize};
-use telpora_client::detect::detect_local_servers;
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
+use serde_json::json;
+use telpora_client::daemon::client::DaemonClient;
+use telpora_client::daemon::protocol::{DaemonEvent, SaveProfileRequest};
+use telpora_client::detect::{detect_cwd_target, detect_local_servers};
 use telpora_client::discovery::DiscoveryClient;
-use telpora_client::inspector::{DEFAULT_INSPECTOR_CAPACITY, Inspector};
+use telpora_client::inspector::{DEFAULT_INSPECTOR_CAPACITY, Inspector, InspectorEvent};
 use telpora_client::keychain::{FileFallback, Keychain, TokenSlot};
-use telpora_client::mcp::{HARD_BLOCKED_PORTS, McpPortPolicy, PortAllowlistEntry};
 use telpora_client::profile::{Profile, ProfileStore};
+use telpora_client::tunnel::config::{ProjectConfig, TunnelPolicyConfig};
+use telpora_client::tunnel::manager::{
+    ManagedTunnelSnapshot, StartHttpTunnelRequest, StartStackRequest, StartStaticFolderRequest,
+    StartTcpTunnelRequest, TunnelOrigin, render_qr_terminal,
+};
 use telpora_client::tunnel::{ReconnectPolicy, TunnelConfig, TunnelEvent, connect};
+use telpora_client::updater::{apply_update, check_for_update};
 use telpora_protocol::{Edition, RouteKind, RouteRequest};
-use time::OffsetDateTime;
 use tokio::net::TcpListener;
-use uuid::Uuid;
 
+use crate::ai_cmd::{
+    AiAction, DecodersAction, McpArgs, McpExposeArgs, run_ai_action, run_decoders_action, run_mcp,
+    run_mcp_expose,
+};
+use crate::daemon_cmd::{DaemonAction, run_daemon_action, run_inspect, run_logs, run_ls, run_stop};
 use crate::embed::inspector_router;
-use crate::mcp::{McpServerConfig, serve_stdio};
+use crate::stack_cmd::{
+    InitArgs, PresetAction, StackAction, run_init, run_preset_action, run_stack_action,
+};
 
-const MCP_SECRET_FILE_NAME: &str = "mcp-oob.secret";
-
-/// Telpora CLI — secure tunnels, local HTTP inspector, and MCP server.
+/// Telpora CLI — secure tunnels, live local Inspector, and Local MCP server.
 #[derive(Debug, Parser)]
 #[command(name = "telpora", version, about)]
 pub struct Cli {
@@ -35,9 +43,13 @@ pub struct Cli {
     #[arg(short, long, global = true)]
     pub profile: Option<String>,
 
-    /// Optional override for the Telpora user config directory.
+    /// Optional override for the Telpora user config & daemon directory.
     #[arg(long, global = true, env = "TELPORA_CONFIG_DIR")]
     pub config_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output where supported.
+    #[arg(long, global = true)]
+    pub json: bool,
 
     #[command(subcommand)]
     pub command: Command,
@@ -45,24 +57,291 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Authenticate against a Telpora server or cloud workspace via RFC 8628 Device Flow.
+    /// Expose a local HTTP server, Herd/Valet site, Docker Compose app, or static folder.
+    #[command(visible_alias = "http")]
+    Share(Box<ShareArgs>),
+
+    /// Expose a local raw TCP port over a Telpora tunnel.
+    #[command(visible_alias = "share-tcp")]
+    Tcp(TcpArgs),
+
+    /// Start all tunnels defined in a `telpora.toml` multi-stack project file.
+    Up(UpArgs),
+
+    /// Manage multiple saved & file-linked project stacks in `telporad`.
+    Stack {
+        #[command(subcommand)]
+        action: StackAction,
+    },
+
+    /// Browse, save, or delete Official, Workspace, and Local stack presets.
+    Preset {
+        #[command(subcommand)]
+        action: PresetAction,
+    },
+
+    /// Scaffold a `telpora.toml` file from a preset or auto-detect the current folder.
+    Init(InitArgs),
+
+    /// List active tunnels managed by `telporad`.
+    #[command(visible_alias = "list")]
+    Ls,
+
+    /// Stop one tunnel (by ID, name, subdomain, or URL) or `--all`.
+    Stop {
+        /// Tunnel ID, name, subdomain, or URL fragment.
+        target: Option<String>,
+        /// Stop all active tunnels.
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Show daemon status, active profile, server capabilities, and authenticated identity.
+    Status,
+
+    /// Open (or print) the Local Web Inspector URL.
+    Inspect {
+        /// Print the Inspector URL without opening a browser.
+        #[arg(long)]
+        print_only: bool,
+    },
+
+    /// View or tail rotating `telporad` logs.
+    Logs {
+        /// Stream new log lines as they arrive.
+        #[arg(short, long)]
+        follow: bool,
+        /// Number of recent lines to display.
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
+
+    /// Authenticate against a Telpora server or cloud workspace via RFC 8628 Device Flow or token.
     Login(LoginArgs),
+
+    /// Clear stored credentials for the active profile (or `--all`).
+    Logout {
+        /// Clear credentials for every configured profile.
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Print authenticated identity (`GET /api/v1/whoami`) for the active profile.
+    Whoami,
+
     /// Manage named server/cloud profiles.
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
     },
-    /// Expose a local HTTP port over a Telpora tunnel with live local Inspector.
-    Http(HttpArgs),
-    /// Expose a local raw TCP port over a Telpora tunnel.
-    Tcp(TcpArgs),
-    /// Show active profile, server capabilities, and authenticated identity.
-    Status,
-    /// Run the local `stdio` MCP server or manage out-of-band MCP port overrides.
-    Mcp {
+
+    /// Manage interactive (`tlp_usr_`/`tlp_srv_`) or isolated MCP (`tlp_mcp_`) Keychain tokens.
+    Token {
         #[command(subcommand)]
-        action: Option<McpAction>,
+        action: TokenAction,
     },
+
+    /// Manage the always-external `telporad` background daemon & OS background service.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+
+    /// Run the daemon-backed MCP server, expose a stdio MCP server, or manage OOB port overrides.
+    Mcp(McpArgs),
+
+    /// Alias for `telpora mcp expose` — wrap a local stdio MCP server and expose it over HTTPS.
+    #[command(name = "mcp-expose")]
+    McpExpose(McpExposeArgs),
+
+    /// Configure AI coding clients (Antigravity, Claude, Cursor, Windsurf, VS Code) and Agent Skill.
+    Ai {
+        #[command(subcommand)]
+        action: AiAction,
+    },
+
+    /// List dynamic edge regions and measure live RTT latency.
+    Regions,
+
+    /// Inspect, validate, or hot-reload built-in and custom TOML webhook/AI decoders.
+    Decoders {
+        #[command(subcommand)]
+        action: DecodersAction,
+    },
+
+    /// Inspect local Telpora configuration paths.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
+    Completion {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+
+    /// Check for or install a verified `telpora` CLI update.
+    Update {
+        /// Check for updates without installing.
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ShareArgs {
+    /// Local port, URL, hostname, or static directory path (auto-detected if omitted).
+    pub target: Option<String>,
+
+    /// Optional subdomain to request.
+    #[arg(long)]
+    pub subdomain: Option<String>,
+
+    /// Optional custom domain to bind.
+    #[arg(long)]
+    pub domain: Option<String>,
+
+    /// Optional edge region slug (or `auto`).
+    #[arg(long)]
+    pub region: Option<String>,
+
+    /// Path-prefix route override (`PREFIX=TARGET`, repeatable).
+    #[arg(long = "route")]
+    pub routes: Vec<String>,
+
+    /// Rewrite Host header (`rewrite`, `preserve`, or custom hostname).
+    #[arg(long)]
+    pub host_header: Option<String>,
+
+    /// Inject custom request header (`Name: Value`, repeatable).
+    #[arg(long = "request-header")]
+    pub request_headers: Vec<String>,
+
+    /// Inject custom response header (`Name: Value`, repeatable).
+    #[arg(long = "response-header")]
+    pub response_headers: Vec<String>,
+
+    /// Print a terminal QR code for the public HTTPS URL.
+    #[arg(long)]
+    pub qr: bool,
+
+    /// Inject permissive CORS headers and handle OPTIONS preflight locally.
+    #[arg(long)]
+    pub prevent_cors: bool,
+
+    /// Enable Single-Page App fallback (`index.html`) when sharing a static folder.
+    #[arg(long)]
+    pub spa: bool,
+
+    /// Enable directory listing when sharing a static folder without `index.html`.
+    #[arg(long)]
+    pub dir_listing: bool,
+
+    /// Disable automatic Vite `public/hot` HMR rewriting.
+    #[arg(long)]
+    pub no_vite: bool,
+
+    /// Skip automatic Cloud Offline Inbox replay on connect.
+    #[arg(long)]
+    pub no_inbox_replay: bool,
+
+    /// Start the tunnel in `telporad` and return immediately.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
+
+    /// Run an isolated in-process tunnel without connecting to `telporad` (CI/ephemeral mode).
+    #[arg(long)]
+    pub standalone: bool,
+
+    /// Disable local Inspector when running in `--standalone` mode.
+    #[arg(long, alias = "no-inspect")]
+    pub no_inspector: bool,
+
+    /// Local Inspector port when running in `--standalone` mode.
+    #[arg(long, alias = "inspect-port", default_value_t = 4040)]
+    pub inspector_port: u16,
+
+    /// Edge HTTP Basic Auth (`user:pass`).
+    #[arg(long)]
+    pub basic_auth: Option<String>,
+
+    /// Edge Bearer token requirement (`Authorization: Bearer <secret>`).
+    #[arg(long)]
+    pub bearer_token: Option<String>,
+
+    /// Cloud-only Email OTP / domain gate (`user@domain.com` or `@domain.com`, repeatable).
+    #[arg(long = "email-auth")]
+    pub email_auth: Vec<String>,
+
+    /// Edge IP allow CIDR (`1.2.3.4/32`, repeatable).
+    #[arg(long = "allow-ip")]
+    pub allow_ip: Vec<String>,
+
+    /// Edge IP deny CIDR (evaluated before allow, repeatable).
+    #[arg(long = "deny-ip")]
+    pub deny_ip: Vec<String>,
+
+    /// Cloud-only IP preset name (`stripe`, `github`, etc., repeatable).
+    #[arg(long = "allow-preset")]
+    pub allow_preset: Vec<String>,
+
+    /// Edge HMAC webhook verification (`stripe:whsec_...` or `github:secret`).
+    #[arg(long)]
+    pub verify_webhook: Option<String>,
+
+    /// Edge per-IP rate limit (requests per minute).
+    #[arg(long)]
+    pub rate_limit: Option<u32>,
+
+    /// Edge maximum request payload size in bytes.
+    #[arg(long)]
+    pub max_body: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct TcpArgs {
+    /// Local TCP port or `host:port` to forward.
+    pub target: String,
+
+    /// Optional remote TCP port to request.
+    #[arg(long)]
+    pub remote_port: Option<u16>,
+
+    /// Optional edge region slug (or `auto`).
+    #[arg(long)]
+    pub region: Option<String>,
+
+    /// Edge IP allow CIDR (repeatable).
+    #[arg(long = "allow-ip")]
+    pub allow_ip: Vec<String>,
+
+    /// Edge IP deny CIDR (repeatable).
+    #[arg(long = "deny-ip")]
+    pub deny_ip: Vec<String>,
+
+    /// Start the TCP tunnel in `telporad` and return immediately.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
+
+    /// Run an isolated in-process TCP tunnel without connecting to `telporad`.
+    #[arg(long)]
+    pub standalone: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpArgs {
+    /// Path to `telpora.toml` project config.
+    #[arg(short, long, default_value = "telpora.toml")]
+    pub config: PathBuf,
+
+    /// Start the stack in `telporad` and return immediately.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
+
+    /// Skip automatic Cloud Offline Inbox replay on connect.
+    #[arg(long)]
+    pub no_inbox_replay: bool,
 }
 
 #[derive(Debug, Args)]
@@ -70,15 +349,22 @@ pub struct LoginArgs {
     /// Base URL of the Telpora server or cloud control plane (e.g. `https://cloud.telpora.com`).
     #[arg(long)]
     pub server: Option<String>,
+
     /// Profile name to create or update (defaults to `default` or `--profile`).
     #[arg(long)]
     pub name: Option<String>,
+
     /// Store the minted token in the dedicated isolated MCP Keychain slot (`tlp_mcp_`).
     #[arg(long)]
     pub mcp: bool,
+
     /// Supply an API token directly instead of running interactive RFC 8628 Device Flow.
     #[arg(long)]
     pub token: Option<String>,
+
+    /// Read the API token from stdin (avoids exposing tokens in shell history).
+    #[arg(long)]
+    pub stdin: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -117,209 +403,927 @@ pub enum ProfileAction {
     Status,
 }
 
-#[derive(Debug, Args)]
-pub struct HttpArgs {
-    /// Local port to forward (optional when `--detect` is enabled).
-    pub port: Option<u16>,
-    /// Optional subdomain to request (reserved or custom).
-    #[arg(long)]
-    pub subdomain: Option<String>,
-    /// Optional custom domain to bind.
-    #[arg(long)]
-    pub domain: Option<String>,
-    /// Optional edge region slug (or `auto`).
-    #[arg(long)]
-    pub region: Option<String>,
-    /// Local port for the embedded HTTP Inspector UI & JSON API.
-    #[arg(long, default_value_t = 4040)]
-    pub inspect_port: u16,
-    /// Disable the local HTTP Inspector server.
-    #[arg(long)]
-    pub no_inspect: bool,
-    /// Auto-detect a running local dev server port on 127.0.0.1.
-    #[arg(long)]
-    pub detect: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct TcpArgs {
-    /// Local TCP port to forward.
-    pub port: u16,
-    /// Optional remote TCP port to request.
-    #[arg(long)]
-    pub remote_port: Option<u16>,
-    /// Optional edge region slug (or `auto`).
-    #[arg(long)]
-    pub region: Option<String>,
+#[derive(Debug, Subcommand)]
+pub enum TokenAction {
+    /// Store an API token in OS Keychain for the selected profile.
+    Set {
+        /// Token value (or omit and pass `--stdin`).
+        token: Option<String>,
+        /// Read token from stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Store in the isolated MCP slot (`tlp_mcp_`).
+        #[arg(long)]
+        mcp: bool,
+    },
+    /// Show the masked token currently stored for the selected profile.
+    Show {
+        /// Inspect the isolated MCP slot (`tlp_mcp_`).
+        #[arg(long)]
+        mcp: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
-pub enum McpAction {
-    /// Out-of-band human confirmation to allow a sensitive local port for MCP tunnels.
-    AllowPort {
-        port: u16,
-        #[arg(long)]
-        reason: String,
-    },
-    /// Revoke a previously confirmed MCP port override.
-    RevokePort { port: u16 },
-    /// List hard-blocked sensitive ports and active human-confirmed MCP port overrides.
-    ListPorts,
+pub enum ConfigAction {
+    /// Print configuration, daemon socket, credentials, and log file paths.
+    Path,
 }
 
-/// Parses CLI arguments from the process environment and executes the requested command.
-pub async fn run() -> telpora_client::Result<()> {
+/// Parses CLI arguments from the process environment and executes the chosen command.
+pub async fn run() -> Result<(), String> {
     let cli = Cli::parse();
-    execute(cli).await
+    run_with_cli(cli).await
 }
 
-/// Executes a parsed [`Cli`] command.
-pub async fn execute(cli: Cli) -> telpora_client::Result<()> {
-    let (profiles_path, creds_path, allowlist_path, secret_path) =
-        resolve_paths(cli.config_dir.as_deref())?;
-
-    let mut store = ProfileStore::load(&profiles_path)?;
-    let keychain = if cli.config_dir.is_some() {
-        Keychain::file_only(&creds_path)
-    } else {
-        Keychain::default_system().unwrap_or_else(|_| Keychain::file_only(&creds_path))
-    };
+/// Executes a parsed [`Cli`] struct (callable directly from integration tests).
+pub async fn run_with_cli(cli: Cli) -> Result<(), String> {
+    let config_dir = resolve_config_dir(cli.config_dir.as_deref())?;
+    let json_out = cli.json;
 
     match cli.command {
-        Command::Login(args) => {
-            cmd_login(args, cli.profile.as_deref(), &mut store, &keychain).await
+        Command::Share(args) => {
+            run_share(*args, cli.profile.as_deref(), &config_dir, json_out).await
         }
-        Command::Profile { action } => cmd_profile(action, cli.profile.as_deref(), &mut store),
-        Command::Http(args) => cmd_http(args, cli.profile.as_deref(), &store, &keychain).await,
-        Command::Tcp(args) => cmd_tcp(args, cli.profile.as_deref(), &store, &keychain).await,
-        Command::Status => cmd_status(cli.profile.as_deref(), &store, &keychain).await,
-        Command::Mcp { action } => match action {
-            None => {
-                let profile = store.resolve(cli.profile.as_deref())?.clone();
-                let secret = load_or_create_oob_secret(&secret_path)?;
-                let cfg = McpServerConfig::new(profile, Arc::new(keychain), allowlist_path, secret);
-                serve_stdio(cfg).await
-            }
-            Some(McpAction::AllowPort { port, reason }) => {
-                cmd_mcp_allow_port(port, &reason, &allowlist_path, &secret_path)
-            }
-            Some(McpAction::RevokePort { port }) => cmd_mcp_revoke_port(port, &allowlist_path),
-            Some(McpAction::ListPorts) => cmd_mcp_list_ports(&allowlist_path, &secret_path),
-        },
+        Command::Tcp(args) => run_tcp(args, cli.profile.as_deref(), &config_dir, json_out).await,
+        Command::Up(args) => run_up(args, cli.profile.as_deref(), &config_dir, json_out).await,
+        Command::Stack { action } => run_stack_action(action, &config_dir, json_out).await,
+        Command::Preset { action } => {
+            run_preset_action(action, cli.profile.as_deref(), &config_dir, json_out).await
+        }
+        Command::Init(args) => run_init(args, cli.profile.as_deref(), &config_dir, json_out).await,
+        Command::Ls => run_ls(&config_dir, json_out).await,
+        Command::Stop { target, all } => run_stop(&config_dir, target, all, json_out).await,
+        Command::Status => run_status(cli.profile.as_deref(), &config_dir, json_out).await,
+        Command::Inspect { print_only } => run_inspect(&config_dir, print_only, json_out).await,
+        Command::Logs { follow, lines } => run_logs(&config_dir, follow, lines).await,
+        Command::Login(args) => {
+            run_login(args, cli.profile.as_deref(), &config_dir, json_out).await
+        }
+        Command::Logout { all } => run_logout(cli.profile.as_deref(), all, &config_dir, json_out),
+        Command::Whoami => run_whoami(cli.profile.as_deref(), &config_dir, json_out).await,
+        Command::Profile { action } => {
+            run_profile_action(action, cli.profile.as_deref(), &config_dir, json_out).await
+        }
+        Command::Token { action } => {
+            run_token_action(action, cli.profile.as_deref(), &config_dir, json_out)
+        }
+        Command::Daemon { action } => run_daemon_action(action, &config_dir, json_out).await,
+        Command::Mcp(args) => run_mcp(args, cli.profile.as_deref(), &config_dir, json_out).await,
+        Command::McpExpose(args) => {
+            run_mcp_expose(args, cli.profile.as_deref(), &config_dir, json_out).await
+        }
+        Command::Ai { action } => run_ai_action(action, json_out),
+        Command::Regions => run_regions(cli.profile.as_deref(), &config_dir, json_out).await,
+        Command::Decoders { action } => run_decoders_action(action, &config_dir, json_out).await,
+        Command::Config { action } => run_config_action(action, &config_dir, json_out),
+        Command::Completion { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "telpora", &mut io::stdout());
+            Ok(())
+        }
+        Command::Update { check } => run_update(check, json_out).await,
     }
 }
 
-fn resolve_paths(
-    config_dir: Option<&Path>,
-) -> telpora_client::Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
-    if let Some(dir) = config_dir {
-        return Ok((
-            dir.join("profiles.toml"),
-            dir.join("credentials.toml"),
-            dir.join("mcp-allowlist.toml"),
-            dir.join(MCP_SECRET_FILE_NAME),
-        ));
+fn resolve_config_dir(override_dir: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(dir) = override_dir {
+        return Ok(dir.to_path_buf());
     }
-    let profiles = ProfileStore::default_path()?;
-    let creds = FileFallback::default_path()?;
-    let allowlist = McpPortPolicy::default_path()?;
-    let secret = allowlist.parent().map_or_else(
-        || PathBuf::from(MCP_SECRET_FILE_NAME),
-        |p| p.join(MCP_SECRET_FILE_NAME),
-    );
-    Ok((profiles, creds, allowlist, secret))
+    if let Ok(env_dir) = std::env::var("TELPORA_DAEMON_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        return Ok(PathBuf::from(env_dir));
+    }
+    let profiles_path = ProfileStore::default_path().map_err(|e| e.to_string())?;
+    Ok(profiles_path
+        .parent()
+        .map_or_else(|| PathBuf::from(".telpora"), Path::to_path_buf))
 }
 
-async fn cmd_login(
-    args: LoginArgs,
-    profile_flag: Option<&str>,
-    store: &mut ProfileStore,
-    keychain: &Keychain,
-) -> telpora_client::Result<()> {
-    let discovery = DiscoveryClient::new()?;
-    let server_url = match args.server {
-        Some(url) => url,
-        None => store.resolve(profile_flag)?.server_url.clone(),
+fn open_keychain(config_dir: &Path) -> Keychain {
+    let fallback = config_dir.join("credentials.toml");
+    if std::env::var("TELPORA_CONFIG_DIR").is_ok() {
+        Keychain::file_only(fallback)
+    } else {
+        Keychain::default_system().unwrap_or_else(|_| Keychain::file_only(fallback))
+    }
+}
+
+fn load_store(config_dir: &Path) -> Result<ProfileStore, String> {
+    ProfileStore::load(config_dir.join("profiles.toml")).map_err(|e| e.to_string())
+}
+
+fn save_store(store: &ProfileStore) -> Result<(), String> {
+    store.save().map_err(|e| e.to_string())
+}
+
+fn resolve_profile<'a>(
+    store: &'a ProfileStore,
+    profile_override: Option<&str>,
+) -> Result<&'a Profile, String> {
+    match profile_override {
+        Some(name) => store
+            .get(name)
+            .ok_or_else(|| format!("profile '{name}' not found")),
+        None => store.active().ok_or_else(|| {
+            "no active profile configured — run `telpora login --server <url>` first".to_owned()
+        }),
+    }
+}
+
+fn read_stdin_token() -> Result<String, String> {
+    let mut buf = String::new();
+    io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("failed reading token from stdin: {e}"))?;
+    let trimmed = buf.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("stdin token was empty".to_owned());
+    }
+    Ok(trimmed)
+}
+
+async fn run_share(
+    args: ShareArgs,
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+
+    let resolved_target = match args.target.clone() {
+        Some(t) => t,
+        None => {
+            if let Some(detected) = detect_cwd_target(&cwd) {
+                if !json_out {
+                    eprintln!("Auto-detected {}", detected.summary());
+                }
+                detected.target_str()
+            } else {
+                let servers = detect_local_servers(Duration::from_millis(250)).await;
+                if let Some(first) = servers.first() {
+                    if !json_out {
+                        eprintln!(
+                            "Auto-detected local server on port {} ({})",
+                            first.port,
+                            first.hint.as_deref().unwrap_or("http")
+                        );
+                    }
+                    first.port.to_string()
+                } else {
+                    return Err(
+                        "no local server or project detected — pass a port, URL, or folder (e.g. `telpora share 3000`)"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
     };
 
-    let caps = discovery.capabilities(&server_url).await?;
+    let policy = TunnelPolicyConfig {
+        allow_cidrs: args.allow_ip.clone(),
+        deny_cidrs: args.deny_ip.clone(),
+        allow_presets: args.allow_preset.clone(),
+        basic_auth: args.basic_auth.clone(),
+        bearer_token: args.bearer_token.clone(),
+        email_auth: args.email_auth.clone(),
+        verify_webhook: args.verify_webhook.clone(),
+        rate_limit_rpm: args.rate_limit,
+        max_payload_bytes: args.max_body,
+    };
+
+    if args.standalone {
+        return run_standalone_http(
+            &resolved_target,
+            &args,
+            &policy,
+            profile_override,
+            config_dir,
+        )
+        .await;
+    }
+
+    let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
+    let maybe_dir = PathBuf::from(&resolved_target);
+    let snap = if maybe_dir.is_dir() {
+        let abs = maybe_dir.canonicalize().unwrap_or(maybe_dir);
+        daemon
+            .tunnels_start_static(&StartStaticFolderRequest {
+                profile: profile_override.map(str::to_owned),
+                name: None,
+                folder_path: abs.display().to_string(),
+                subdomain: args.subdomain.clone(),
+                domain: args.domain.clone(),
+                region: args.region.clone(),
+                edge_url: None,
+                spa: args.spa,
+                dir_listing: args.dir_listing,
+                prevent_cors: args.prevent_cors,
+                policy,
+                origin: TunnelOrigin::User,
+                ttl_secs: None,
+            })
+            .await?
+    } else {
+        daemon
+            .tunnels_start_http(&StartHttpTunnelRequest {
+                profile: profile_override.map(str::to_owned),
+                name: None,
+                target: resolved_target,
+                subdomain: args.subdomain.clone(),
+                domain: args.domain.clone(),
+                region: args.region.clone(),
+                edge_url: None,
+                routes: args.routes.clone(),
+                host_header: args.host_header.clone(),
+                request_headers: args.request_headers.clone(),
+                response_headers: args.response_headers.clone(),
+                prevent_cors: args.prevent_cors,
+                no_vite: args.no_vite,
+                cwd: Some(cwd.display().to_string()),
+                no_inbox_replay: args.no_inbox_replay,
+                policy,
+                origin: TunnelOrigin::User,
+                ttl_secs: None,
+            })
+            .await?
+    };
+
+    print_tunnel_started(&daemon, &snap, args.qr, args.detach, json_out).await?;
+    if !args.detach {
+        stream_foreground_tunnel(&daemon, &snap).await;
+    }
+    Ok(())
+}
+
+async fn run_tcp(
+    args: TcpArgs,
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    if args.standalone {
+        return run_standalone_tcp(&args, profile_override, config_dir).await;
+    }
+
+    let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
+    let snap = daemon
+        .tunnels_start_tcp(&StartTcpTunnelRequest {
+            profile: profile_override.map(str::to_owned),
+            name: None,
+            target: args.target,
+            remote_port: args.remote_port,
+            region: args.region,
+            edge_url: None,
+            allow_cidrs: args.allow_ip,
+            deny_cidrs: args.deny_ip,
+            origin: TunnelOrigin::User,
+            ttl_secs: None,
+        })
+        .await?;
+
+    print_tunnel_started(&daemon, &snap, false, args.detach, json_out).await?;
+    if !args.detach {
+        stream_foreground_tunnel(&daemon, &snap).await;
+    }
+    Ok(())
+}
+
+async fn run_up(
+    args: UpArgs,
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let config = ProjectConfig::load(&args.config).map_err(|e| e.to_string())?;
+    let base_dir = args
+        .config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.display().to_string())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|d| d.display().to_string())
+        });
+    let name = config.name.clone().unwrap_or_else(|| {
+        args.config
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("stack")
+            .to_owned()
+    });
+
+    let canonical_file = std::fs::canonicalize(&args.config)
+        .unwrap_or_else(|_| args.config.clone())
+        .display()
+        .to_string();
+
+    let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
+    let snap = daemon
+        .tunnels_start_stack(&StartStackRequest {
+            name,
+            stack_id: None,
+            profile: profile_override
+                .map(str::to_owned)
+                .or(config.profile.clone()),
+            config,
+            base_dir,
+            file_path: Some(canonical_file),
+            edge_url: None,
+            no_inbox_replay: args.no_inbox_replay,
+        })
+        .await?;
+
+    print_tunnel_started(&daemon, &snap, false, args.detach, json_out).await?;
+    if !args.detach {
+        stream_foreground_tunnel(&daemon, &snap).await;
+    }
+    Ok(())
+}
+
+async fn print_tunnel_started(
+    daemon: &DaemonClient,
+    snap: &ManagedTunnelSnapshot,
+    show_qr: bool,
+    detached: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let inspector_url = daemon.health().await.ok().and_then(|h| h.inspector_url);
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "tunnel": snap,
+                "inspector_url": inspector_url,
+                "detached": detached,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    println!("Tunnel started ({}, profile: {}):", snap.id, snap.profile);
+    for url in &snap.public_urls {
+        println!("  Forwarding  {url}  ->  {}", snap.local_target);
+    }
+    if let Some(ref insp) = inspector_url {
+        println!("  Inspector   {insp}");
+    }
+    if show_qr
+        && let Some(url) = snap.public_urls.first()
+        && let Ok(qr) = render_qr_terminal(url)
+    {
+        println!("\n{qr}");
+    }
+    if detached {
+        println!(
+            "Running in background via telporad. Run `telpora stop {}` to close.",
+            snap.id
+        );
+    } else {
+        println!("Streaming live traffic (Ctrl+C to stop this tunnel)...");
+    }
+    Ok(())
+}
+
+async fn stream_foreground_tunnel(daemon: &DaemonClient, snap: &ManagedTunnelSnapshot) {
+    let scope = snap.scope_key.clone();
+    let tunnel_id = snap.id.clone();
+
+    if let Ok(mut rx) = daemon.subscribe_events().await {
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                maybe_evt = rx.recv() => {
+                    let Some(evt) = maybe_evt else {
+                        break;
+                    };
+                    if let DaemonEvent::Inspector(InspectorEvent::EntryRecorded { entry }) = evt
+                        && (entry.effective_scope() == scope || entry.route_id == tunnel_id)
+                    {
+                        let provider = entry
+                            .decoded_webhook
+                            .as_ref()
+                            .map(|w| format!(" [{}]", w.provider))
+                            .unwrap_or_default();
+                        println!(
+                            "  {:>3}  {:<6} {}  ({}ms){}",
+                            entry.status, entry.method, entry.path, entry.duration_ms, provider
+                        );
+                    }
+                }
+            }
+        }
+    } else {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    let _ = daemon.tunnels_stop(&tunnel_id).await;
+    println!("\nStopped tunnel {tunnel_id}.");
+}
+
+async fn run_standalone_http(
+    target: &str,
+    args: &ShareArgs,
+    policy_cfg: &TunnelPolicyConfig,
+    profile_override: Option<&str>,
+    config_dir: &Path,
+) -> Result<(), String> {
+    let store = load_store(config_dir)?;
+    let profile = resolve_profile(&store, profile_override)?;
+    let kc = open_keychain(config_dir);
+    let token = kc
+        .resolve_token(profile, TokenSlot::Interactive, &profile.server_url)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no interactive token stored for profile '{}'", profile.name))?;
+
+    let edge_ws_url = profile.websocket_connect_url().map_err(|e| e.to_string())?;
+    let target_addr = if let Ok(port) = target.parse::<u16>() {
+        format!("127.0.0.1:{port}")
+    } else {
+        target
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .to_owned()
+    };
+
+    let inspector = if args.no_inspector {
+        None
+    } else {
+        let insp = Inspector::new(DEFAULT_INSPECTOR_CAPACITY);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.inspector_port);
+        if let Ok(listener) = TcpListener::bind(addr).await {
+            let bound = listener.local_addr().map_err(|e| e.to_string())?;
+            let router = inspector_router(&insp, Some(format!("http://{target_addr}")));
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            println!("Standalone Inspector: http://{bound}");
+        }
+        Some(insp)
+    };
+
+    let route_policy = policy_cfg.to_public_policy().map_err(|e| e.to_string())?;
+    let handle = connect(TunnelConfig {
+        edge_ws_url,
+        token,
+        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        requested_region: args
+            .region
+            .clone()
+            .or_else(|| profile.default_region.clone()),
+        routes: vec![RouteRequest {
+            id: "http_0".to_owned(),
+            kind: RouteKind::Http,
+            subdomain: args.subdomain.clone(),
+            domain: args.domain.clone(),
+            port: None,
+            target: target_addr.clone(),
+            policy: route_policy,
+            extra: None,
+        }],
+        reconnect: ReconnectPolicy::default(),
+        inspector,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut events = handle.subscribe();
+    let mut printed_qr = false;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            Ok(ev) = events.recv() => {
+                if let TunnelEvent::Connected(grant) = ev {
+                    for route in &grant.routes {
+                        if let Some(ref host) = route.host {
+                            let url = format!("https://{host}");
+                            println!("Forwarding  {url}  ->  http://{target_addr}");
+                            if args.qr && !printed_qr && let Ok(qr) = render_qr_terminal(&url) {
+                                printed_qr = true;
+                                println!("\n{qr}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    handle.shutdown();
+    Ok(())
+}
+
+async fn run_standalone_tcp(
+    args: &TcpArgs,
+    profile_override: Option<&str>,
+    config_dir: &Path,
+) -> Result<(), String> {
+    let store = load_store(config_dir)?;
+    let profile = resolve_profile(&store, profile_override)?;
+    let kc = open_keychain(config_dir);
+    let token = kc
+        .resolve_token(profile, TokenSlot::Interactive, &profile.server_url)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no interactive token stored for profile '{}'", profile.name))?;
+
+    let edge_ws_url = profile.websocket_connect_url().map_err(|e| e.to_string())?;
+    let target_addr = if let Ok(port) = args.target.parse::<u16>() {
+        format!("127.0.0.1:{port}")
+    } else {
+        args.target.clone()
+    };
+
+    let policy_cfg = TunnelPolicyConfig {
+        allow_cidrs: args.allow_ip.clone(),
+        deny_cidrs: args.deny_ip.clone(),
+        ..Default::default()
+    };
+    let route_policy = policy_cfg.to_public_policy().map_err(|e| e.to_string())?;
+
+    let handle = connect(TunnelConfig {
+        edge_ws_url,
+        token,
+        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        requested_region: args
+            .region
+            .clone()
+            .or_else(|| profile.default_region.clone()),
+        routes: vec![RouteRequest {
+            id: "tcp_0".to_owned(),
+            kind: RouteKind::Tcp,
+            subdomain: None,
+            domain: None,
+            port: args.remote_port,
+            target: target_addr.clone(),
+            policy: route_policy,
+            extra: None,
+        }],
+        reconnect: ReconnectPolicy::default(),
+        inspector: None,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut events = handle.subscribe();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            Ok(ev) = events.recv() => {
+                if let TunnelEvent::Connected(grant) = ev {
+                    for route in &grant.routes {
+                        if let Some(port) = route.port {
+                            println!("Forwarding  tcp://{}:{port}  ->  {target_addr}", route.host.as_deref().unwrap_or("edge"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    handle.shutdown();
+    Ok(())
+}
+
+async fn run_login(
+    args: LoginArgs,
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let mut store = load_store(config_dir)?;
     let profile_name = args
         .name
-        .or_else(|| profile_flag.map(str::to_owned))
-        .unwrap_or_else(|| "default".into());
+        .as_deref()
+        .or(profile_override)
+        .or_else(|| store.active_name())
+        .unwrap_or("default")
+        .to_owned();
 
-    let default_region = (caps.edition == Edition::Cloud).then(|| "auto".into());
+    let server_url = match args.server {
+        Some(url) => url,
+        None => store
+            .get(&profile_name)
+            .map(|p| p.server_url.clone())
+            .unwrap_or_else(|| "https://cloud.telpora.com".to_owned()),
+    };
+
+    let client = DiscoveryClient::new().map_err(|e| e.to_string())?;
+    let caps = client.capabilities(&server_url).await.ok();
+    let edition = caps.as_ref().map_or(Edition::Cloud, |c| c.edition);
+
+    let direct_token = if args.stdin {
+        Some(read_stdin_token()?)
+    } else {
+        args.token
+    };
+
+    let token = match direct_token {
+        Some(tok) => tok,
+        None => {
+            let scopes = if args.mcp {
+                Some(vec![
+                    "tunnel:http".to_owned(),
+                    "inspector:read".to_owned(),
+                    "inspector:replay".to_owned(),
+                    "tunnels:read".to_owned(),
+                ])
+            } else {
+                None
+            };
+            let code = client
+                .start_device_flow(&server_url, Some("telpora-cli"), scopes)
+                .await
+                .map_err(|e| format!("device login failed: {e}"))?;
+
+            eprintln!("Open this URL in your browser to authorize Telpora:");
+            eprintln!(
+                "  {}",
+                code.verification_uri_complete
+                    .as_deref()
+                    .unwrap_or(&code.verification_uri)
+            );
+            eprintln!("  Code: {}", code.user_code);
+            let approved = client
+                .poll_device_flow(
+                    &server_url,
+                    &code.device_code,
+                    Duration::from_secs(code.interval.max(2)),
+                    Duration::from_secs(u64::try_from(code.expires_in.max(60)).unwrap_or(300)),
+                )
+                .await
+                .map_err(|e| format!("device authorization did not complete: {e}"))?;
+            approved.access_token
+        }
+    };
+
     let profile = Profile::new(
-        profile_name.clone(),
+        &profile_name,
         &server_url,
-        caps.edition,
+        edition,
         None,
-        default_region,
-    )?;
+        if edition == Edition::Cloud {
+            Some("auto".to_owned())
+        } else {
+            None
+        },
+    )
+    .map_err(|e| e.to_string())?;
 
+    let kc = open_keychain(config_dir);
     let slot = if args.mcp {
         TokenSlot::Mcp
     } else {
         TokenSlot::Interactive
     };
+    kc.store_token(&profile, slot, &token)
+        .map_err(|e| e.to_string())?;
 
-    let token = if let Some(raw) = args.token {
-        raw
-    } else {
-        let scopes = if args.mcp {
-            Some(vec!["tunnel:http".into(), "inspector:read".into()])
-        } else {
-            None
-        };
-        let code = discovery
-            .start_device_flow(&profile.server_url, Some("telpora-cli"), scopes)
-            .await?;
+    store.upsert(profile.clone()).map_err(|e| e.to_string())?;
+    store.set_active(&profile.name).map_err(|e| e.to_string())?;
+    save_store(&store)?;
+
+    if json_out {
         println!(
-            "Open {} and enter code: {}",
-            code.verification_uri, code.user_code
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "profile": profile.name,
+                "server_url": profile.server_url,
+                "edition": profile.edition,
+                "slot": if args.mcp { "mcp" } else { "interactive" },
+            }))
+            .map_err(|e| e.to_string())?
         );
-        let interval = Duration::from_secs(code.interval.max(1));
-        let timeout = Duration::from_secs(u64::try_from(code.expires_in.max(30)).unwrap_or(600));
-        let approved = discovery
-            .poll_device_flow(&profile.server_url, &code.device_code, interval, timeout)
-            .await?;
-        approved.access_token
-    };
-
-    keychain.store_token(&profile, slot, &token)?;
-    store.upsert(profile.clone())?;
-    store.set_active(&profile_name)?;
-    store.save()?;
-
-    let slot_label = if args.mcp { "MCP" } else { "interactive" };
-    println!(
-        "Logged in to '{}' ({:?}) — stored token in {} Keychain slot.",
-        profile.name, profile.edition, slot_label
-    );
+    } else {
+        println!(
+            "Logged in to '{}' ({}) [slot: {}].",
+            profile.name,
+            profile.server_url,
+            if args.mcp { "mcp" } else { "interactive" }
+        );
+    }
     Ok(())
 }
 
-fn cmd_profile(
+fn run_logout(
+    profile_override: Option<&str>,
+    all: bool,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let store = load_store(config_dir)?;
+    let kc = open_keychain(config_dir);
+
+    if all {
+        for p in store.list() {
+            let _ = kc.delete_token(p, TokenSlot::Interactive);
+            let _ = kc.delete_token(p, TokenSlot::Mcp);
+        }
+        if json_out {
+            println!("{}", json!({ "logged_out_all": true }));
+        } else {
+            println!("Cleared stored credentials for all profiles.");
+        }
+        return Ok(());
+    }
+
+    let profile = resolve_profile(&store, profile_override)?;
+    let _ = kc.delete_token(profile, TokenSlot::Interactive);
+    let _ = kc.delete_token(profile, TokenSlot::Mcp);
+    if json_out {
+        println!("{}", json!({ "logged_out": profile.name }));
+    } else {
+        println!("Cleared stored credentials for profile '{}'.", profile.name);
+    }
+    Ok(())
+}
+
+async fn run_whoami(
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let store = load_store(config_dir)?;
+    let profile = resolve_profile(&store, profile_override)?;
+    let kc = open_keychain(config_dir);
+    let token = kc
+        .resolve_token(profile, TokenSlot::Interactive, &profile.server_url)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no interactive token stored for profile '{}'", profile.name))?;
+
+    let client = DiscoveryClient::new().map_err(|e| e.to_string())?;
+    let whoami = client
+        .whoami(profile, &token)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&whoami).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Profile:     {}", profile.name);
+        println!("Server:      {}", profile.server_url);
+        println!("Edition:     {:?}", whoami.edition);
+        println!("Token kind:  {:?}", whoami.token_prefix);
+        if !whoami.email.is_empty() {
+            println!("User:        {}", whoami.email);
+        }
+        if let Some(ref ws) = whoami.workspace_slug {
+            println!("Workspace:   {ws}");
+        }
+        if let Some(ref plan) = whoami.plan {
+            println!("Plan:        {plan}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_status(
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let daemon_health = match DaemonClient::try_connect_in(config_dir).await? {
+        Some(client) => client.health().await.ok(),
+        None => None,
+    };
+
+    let store = load_store(config_dir)?;
+    let profile = resolve_profile(&store, profile_override).ok().cloned();
+
+    let (caps, whoami) = if let Some(ref p) = profile {
+        let client = DiscoveryClient::new().ok();
+        let caps = match &client {
+            Some(c) => c.capabilities(&p.server_url).await.ok(),
+            None => None,
+        };
+        let kc = open_keychain(config_dir);
+        let whoami = match (
+            &client,
+            kc.resolve_token(p, TokenSlot::Interactive, &p.server_url)
+                .ok()
+                .flatten(),
+        ) {
+            (Some(c), Some(tok)) => c.whoami(p, &tok).await.ok(),
+            _ => None,
+        };
+        (caps, whoami)
+    } else {
+        (None, None)
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "daemon": daemon_health,
+                "profile": profile,
+                "capabilities": caps,
+                "whoami": whoami,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    match daemon_health {
+        Some(h) => println!(
+            "Daemon:      running (pid {}, {} active tunnel(s), inspector: {})",
+            h.pid,
+            h.active_tunnels,
+            h.inspector_url.as_deref().unwrap_or("disabled")
+        ),
+        None => println!("Daemon:      stopped (run `telpora daemon start`)"),
+    }
+
+    if let Some(p) = profile {
+        println!("Profile:     {} ({:?})", p.name, p.edition);
+        println!("Server:      {}", p.server_url);
+        if let Some(c) = caps {
+            println!(
+                "Protocol:    v{} (reachable, min CLI {})",
+                c.protocol_version, c.min_cli_version
+            );
+        } else {
+            println!("Server:      unreachable");
+        }
+        if let Some(w) = whoami {
+            println!(
+                "Identity:    {}",
+                if !w.email.is_empty() {
+                    w.email
+                } else {
+                    w.workspace_slug
+                        .unwrap_or_else(|| format!("{:?}", w.token_prefix))
+                }
+            );
+        }
+    } else {
+        println!("Profile:     (none configured)");
+    }
+    Ok(())
+}
+
+async fn run_profile_action(
     action: ProfileAction,
-    profile_flag: Option<&str>,
-    store: &mut ProfileStore,
-) -> telpora_client::Result<()> {
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
     match action {
         ProfileAction::List => {
+            let store = load_store(config_dir)?;
             let active = store.active_name().map(str::to_owned);
-            for p in store.list() {
+            let list = store.list();
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "active": active,
+                        "profiles": list,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            if list.is_empty() {
+                println!("No profiles configured.");
+                return Ok(());
+            }
+            for p in list {
                 let marker = if active.as_deref() == Some(p.name.as_str()) {
                     "*"
                 } else {
                     " "
                 };
-                println!("{marker} {:<16} {:?}  {}", p.name, p.edition, p.server_url);
+                println!("{marker} {:<16} {:<8?} {}", p.name, p.edition, p.server_url);
             }
+            Ok(())
         }
         ProfileAction::Use { name } => {
-            store.set_active(&name)?;
-            store.save()?;
-            println!("Active profile set to '{name}'.");
+            if let Some(client) = DaemonClient::try_connect_in(config_dir).await? {
+                let snap = client.profiles_select(&name).await?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("Switched active profile to '{name}'.");
+                }
+                return Ok(());
+            }
+            let mut store = load_store(config_dir)?;
+            store.set_active(&name).map_err(|e| e.to_string())?;
+            save_store(&store)?;
+            if json_out {
+                println!("{}", json!({ "active": name }));
+            } else {
+                println!("Switched active profile to '{name}'.");
+            }
+            Ok(())
         }
         ProfileAction::Add {
             name,
@@ -327,344 +1331,282 @@ fn cmd_profile(
             edition,
             region,
         } => {
-            let profile = Profile::new(name.clone(), &server_url, edition.into(), None, region)?;
-            store.upsert(profile)?;
-            store.save()?;
-            println!("Saved profile '{name}'.");
+            let ed: Edition = edition.into();
+            if let Some(client) = DaemonClient::try_connect_in(config_dir).await? {
+                let rec = client
+                    .profiles_save(&SaveProfileRequest {
+                        name: name.clone(),
+                        server_url,
+                        edition: ed,
+                        workspace_id: None,
+                        default_region: region,
+                    })
+                    .await?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("Saved profile '{}'.", rec.name);
+                }
+                return Ok(());
+            }
+            let mut store = load_store(config_dir)?;
+            let profile =
+                Profile::new(&name, &server_url, ed, None, region).map_err(|e| e.to_string())?;
+            let make_active = store.active_name().is_none();
+            store.upsert(profile.clone()).map_err(|e| e.to_string())?;
+            if make_active {
+                store.set_active(&profile.name).map_err(|e| e.to_string())?;
+            }
+            save_store(&store)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Saved profile '{}' ({}).", profile.name, profile.server_url);
+            }
+            Ok(())
         }
         ProfileAction::Remove { name } => {
-            if store.remove(&name).is_some() {
-                store.save()?;
-                println!("Removed profile '{name}'.");
-            } else {
-                return Err(telpora_client::Error::ProfileNotFound(name));
+            if let Some(client) = DaemonClient::try_connect_in(config_dir).await? {
+                client.profiles_delete(&name).await?;
+                if json_out {
+                    println!("{}", json!({ "removed": name }));
+                } else {
+                    println!("Removed profile '{name}'.");
+                }
+                return Ok(());
             }
+            let mut store = load_store(config_dir)?;
+            let removed = store.remove(&name).is_some();
+            save_store(&store)?;
+            if !removed {
+                return Err(format!("profile '{name}' not found"));
+            }
+            if json_out {
+                println!("{}", json!({ "removed": name }));
+            } else {
+                println!("Removed profile '{name}'.");
+            }
+            Ok(())
         }
         ProfileAction::Status => {
-            let p = store.resolve(profile_flag)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(p).unwrap_or_else(|_| p.name.clone())
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn cmd_http(
-    args: HttpArgs,
-    profile_flag: Option<&str>,
-    store: &ProfileStore,
-    keychain: &Keychain,
-) -> telpora_client::Result<()> {
-    let port = match args.port {
-        Some(p) => p,
-        None if args.detect => {
-            let found = detect_local_servers(Duration::from_millis(250)).await;
-            let first = found.first().ok_or_else(|| {
-                telpora_client::Error::Tunnel(
-                    "no running local dev server detected on common ports".into(),
-                )
-            })?;
-            println!("Auto-detected local server on {}", first.addr);
-            first.port
-        }
-        None => {
-            return Err(telpora_client::Error::Tunnel(
-                "specify a local port (e.g. `telpora http 3000`) or pass `--detect`".into(),
-            ));
-        }
-    };
-
-    let profile = store.resolve(profile_flag)?;
-    let (ws_url, selected_region) =
-        resolve_ws_endpoint(profile, args.region.as_deref(), keychain).await?;
-    let token = keychain
-        .resolve_token(profile, TokenSlot::Interactive, &ws_url)?
-        .ok_or_else(|| {
-            telpora_client::Error::Keychain(
-                "no interactive token found for profile; run `telpora login`".into(),
-            )
-        })?;
-
-    let target = format!("127.0.0.1:{port}");
-    let inspector = if args.no_inspect {
-        None
-    } else {
-        let insp = Inspector::new(DEFAULT_INSPECTOR_CAPACITY);
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.inspect_port);
-        let listener = TcpListener::bind(addr).await?;
-        let bound = listener.local_addr()?;
-        let router = inspector_router(&insp, Some(format!("http://{target}")));
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        println!("Inspector UI: http://{bound}");
-        Some(insp)
-    };
-
-    let handle = connect(TunnelConfig {
-        edge_ws_url: ws_url,
-        token,
-        client_version: env!("CARGO_PKG_VERSION").to_owned(),
-        requested_region: selected_region,
-        routes: vec![RouteRequest {
-            id: format!("http_{}", Uuid::new_v4().simple()),
-            kind: RouteKind::Http,
-            subdomain: args.subdomain,
-            domain: args.domain,
-            port: None,
-            target: target.clone(),
-        }],
-        reconnect: ReconnectPolicy::default(),
-        inspector,
-    })
-    .await?;
-
-    if let Some(grant) = handle.current_grant() {
-        for route in &grant.routes {
-            if let Some(host) = &route.host {
-                println!("Forwarding https://{host} -> http://{target}");
+            let store = load_store(config_dir)?;
+            let p = resolve_profile(&store, profile_override)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(p).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Name:       {}", p.name);
+                println!("Server URL: {}", p.server_url);
+                println!("Edition:    {:?}", p.edition);
+                if let Some(ref reg) = p.default_region {
+                    println!("Region:     {reg}");
+                }
+                println!("Token ref:  {}", p.token_ref);
             }
+            Ok(())
         }
     }
-
-    wait_for_tunnel_or_ctrl_c(handle).await;
-    Ok(())
 }
 
-async fn cmd_tcp(
-    args: TcpArgs,
-    profile_flag: Option<&str>,
-    store: &ProfileStore,
-    keychain: &Keychain,
-) -> telpora_client::Result<()> {
-    let profile = store.resolve(profile_flag)?;
-    let (ws_url, selected_region) =
-        resolve_ws_endpoint(profile, args.region.as_deref(), keychain).await?;
-    let token = keychain
-        .resolve_token(profile, TokenSlot::Interactive, &ws_url)?
-        .ok_or_else(|| {
-            telpora_client::Error::Keychain(
-                "no interactive token found for profile; run `telpora login`".into(),
-            )
-        })?;
+fn run_token_action(
+    action: TokenAction,
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let store = load_store(config_dir)?;
+    let profile = resolve_profile(&store, profile_override)?;
+    let kc = open_keychain(config_dir);
 
-    let target = format!("127.0.0.1:{}", args.port);
-    let handle = connect(TunnelConfig {
-        edge_ws_url: ws_url,
-        token,
-        client_version: env!("CARGO_PKG_VERSION").to_owned(),
-        requested_region: selected_region,
-        routes: vec![RouteRequest {
-            id: format!("tcp_{}", Uuid::new_v4().simple()),
-            kind: RouteKind::Tcp,
-            subdomain: None,
-            domain: None,
-            port: args.remote_port,
-            target: target.clone(),
-        }],
-        reconnect: ReconnectPolicy::default(),
-        inspector: None,
-    })
-    .await?;
-
-    if let Some(grant) = handle.current_grant() {
-        for route in &grant.routes {
-            if let Some(remote_port) = route.port {
-                println!("Forwarding tcp :{remote_port} -> {target}");
+    match action {
+        TokenAction::Set { token, stdin, mcp } => {
+            let raw = if stdin {
+                read_stdin_token()?
+            } else {
+                token.ok_or_else(|| "provide a token argument or pass `--stdin`".to_owned())?
+            };
+            let slot = if mcp {
+                TokenSlot::Mcp
+            } else {
+                TokenSlot::Interactive
+            };
+            kc.store_token(profile, slot, &raw)
+                .map_err(|e| e.to_string())?;
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "profile": profile.name,
+                        "slot": if mcp { "mcp" } else { "interactive" },
+                        "masked": Keychain::mask_token(&raw),
+                    })
+                );
+            } else {
+                println!(
+                    "Stored {} token ({}) for profile '{}'.",
+                    if mcp { "MCP" } else { "interactive" },
+                    Keychain::mask_token(&raw),
+                    profile.name
+                );
             }
+            Ok(())
         }
-    }
-
-    wait_for_tunnel_or_ctrl_c(handle).await;
-    Ok(())
-}
-
-async fn cmd_status(
-    profile_flag: Option<&str>,
-    store: &ProfileStore,
-    keychain: &Keychain,
-) -> telpora_client::Result<()> {
-    let profile = store.resolve(profile_flag)?;
-    let discovery = DiscoveryClient::new()?;
-    let caps = discovery.capabilities(&profile.server_url).await?;
-    let token = keychain.resolve_token(profile, TokenSlot::Interactive, &profile.server_url)?;
-    let whoami = match token {
-        Some(ref tok) => Some(discovery.whoami(profile, tok).await?),
-        None => None,
-    };
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "profile": profile,
-            "capabilities": caps,
-            "whoami": whoami
-        }))?
-    );
-    Ok(())
-}
-
-async fn resolve_ws_endpoint(
-    profile: &Profile,
-    requested_region: Option<&str>,
-    keychain: &Keychain,
-) -> telpora_client::Result<(String, Option<String>)> {
-    let region = requested_region
-        .map(str::to_owned)
-        .or_else(|| profile.default_region.clone());
-
-    if profile.edition == Edition::Cloud && region.as_deref() == Some("auto") {
-        let discovery = DiscoveryClient::new()?;
-        let token = keychain.resolve_token(profile, TokenSlot::Interactive, &profile.server_url)?;
-        if let Ok(regions) = discovery
-            .regions(&profile.server_url, token.as_deref())
-            .await
-            && let Some(best) = discovery.select_best_region(&regions).await
-        {
-            return Ok((best.region.ws_url, Some(best.region.slug)));
-        }
-    }
-
-    Ok((profile.websocket_connect_url()?, region))
-}
-
-async fn wait_for_tunnel_or_ctrl_c(handle: telpora_client::tunnel::TunnelHandle) {
-    let mut events = handle.subscribe();
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-
-    loop {
-        tokio::select! {
-            _ = &mut ctrl_c => {
-                handle.shutdown();
-                break;
-            }
-            ev = events.recv() => {
-                match ev {
-                    Ok(TunnelEvent::Reconnecting { attempt, delay, .. }) => {
-                        eprintln!("Reconnecting (attempt {attempt}, backoff {delay:?})...");
-                    }
-                    Ok(TunnelEvent::Warning(msg)) => {
-                        eprintln!("Warning: {msg}");
-                    }
-                    Ok(TunnelEvent::Shutdown(reason)) => {
-                        eprintln!("Tunnel closed by server: {reason}");
-                        break;
-                    }
-                    Ok(TunnelEvent::Rejected(rej)) => {
-                        eprintln!("Tunnel rejected ({:?}): {}", rej.code, rej.message);
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
+        TokenAction::Show { mcp } => {
+            let slot = if mcp {
+                TokenSlot::Mcp
+            } else {
+                TokenSlot::Interactive
+            };
+            let tok = kc
+                .resolve_token(profile, slot, &profile.server_url)
+                .map_err(|e| e.to_string())?;
+            let masked = tok.as_deref().map(Keychain::mask_token);
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "profile": profile.name,
+                        "slot": if mcp { "mcp" } else { "interactive" },
+                        "configured": masked.is_some(),
+                        "masked": masked,
+                    })
+                );
+            } else {
+                match masked {
+                    Some(m) => println!("{m}"),
+                    None => println!("(no token configured)"),
                 }
             }
+            Ok(())
         }
     }
 }
 
-fn cmd_mcp_allow_port(
-    port: u16,
-    reason: &str,
-    allowlist_path: &Path,
-    secret_path: &Path,
-) -> telpora_client::Result<()> {
-    McpPortPolicy::reject_project_config(allowlist_path)?;
+async fn run_regions(
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let store = load_store(config_dir)?;
+    let profile = resolve_profile(&store, profile_override)?;
+    let kc = open_keychain(config_dir);
+    let token = kc
+        .resolve_token(profile, TokenSlot::Interactive, &profile.server_url)
+        .ok()
+        .flatten();
 
-    let phrase = format!("ALLOW PORT {port}");
-    print!("Out-of-band human confirmation required. Type '{phrase}' to confirm: ");
-    io::stdout().flush()?;
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    if input.trim() != phrase {
-        return Err(telpora_client::Error::McpPolicy(
-            "confirmation phrase did not match; port override cancelled".into(),
-        ));
-    }
+    let client = DiscoveryClient::new().map_err(|e| e.to_string())?;
+    let regions = client
+        .regions(&profile.server_url, token.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let secret = load_or_create_oob_secret(secret_path)?;
-    let confirmed_by = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "local-user".into());
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-
-    let mut policy = McpPortPolicy::load(allowlist_path)?;
-    policy.add_confirmed_override(PortAllowlistEntry::confirm(
-        port,
-        reason,
-        confirmed_by,
-        now,
-        &secret,
-    ));
-    policy.save()?;
-    println!("Confirmed out-of-band MCP override for port {port}.");
-    Ok(())
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct RawAllowlistFile {
-    #[serde(default)]
-    overrides: BTreeMap<String, PortAllowlistEntry>,
-}
-
-fn cmd_mcp_revoke_port(port: u16, allowlist_path: &Path) -> telpora_client::Result<()> {
-    if !allowlist_path.exists() {
-        println!("No override found for port {port}.");
-        return Ok(());
-    }
-    let raw = fs::read_to_string(allowlist_path)?;
-    let mut file: RawAllowlistFile = toml::from_str(&raw)?;
-    if file.overrides.remove(&port.to_string()).is_some() {
-        fs::write(allowlist_path, toml::to_string_pretty(&file)?)?;
-        println!("Revoked MCP port override for port {port}.");
-    } else {
-        println!("No override found for port {port}.");
-    }
-    Ok(())
-}
-
-fn cmd_mcp_list_ports(allowlist_path: &Path, secret_path: &Path) -> telpora_client::Result<()> {
-    println!("Hard-blocked sensitive ports: {HARD_BLOCKED_PORTS:?}");
-    if !allowlist_path.exists() {
-        println!("Confirmed overrides: (none)");
-        return Ok(());
-    }
-    let raw = fs::read_to_string(allowlist_path)?;
-    let file: RawAllowlistFile = toml::from_str(&raw)?;
-    let secret = fs::read(secret_path).unwrap_or_default();
-    if file.overrides.is_empty() {
-        println!("Confirmed overrides: (none)");
-        return Ok(());
-    }
-    for entry in file.overrides.values() {
-        let status = if entry.verify(&secret) {
-            "VERIFIED"
-        } else {
-            "INVALID/UNCONFIRMED"
-        };
+    if json_out {
         println!(
-            "  port {:<5} [{}] by {} — {}",
-            entry.port, status, entry.confirmed_by, entry.reason
+            "{}",
+            serde_json::to_string_pretty(&regions).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    if regions.is_empty() {
+        println!("No regions advertised by {}.", profile.server_url);
+        return Ok(());
+    }
+    println!("{:<12} {:<24} {:<10} WS URL", "SLUG", "NAME", "HEALTHY");
+    for r in regions {
+        println!(
+            "{:<12} {:<24} {:<10} {}",
+            r.slug, r.name, r.healthy, r.ws_url
         );
     }
     Ok(())
 }
 
-fn load_or_create_oob_secret(path: &Path) -> telpora_client::Result<Vec<u8>> {
-    if path.exists() {
-        return Ok(fs::read(path)?);
+fn run_config_action(
+    action: ConfigAction,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    match action {
+        ConfigAction::Path => {
+            let paths = json!({
+                "config_dir": config_dir.display().to_string(),
+                "profiles": config_dir.join("profiles.toml").display().to_string(),
+                "credentials": config_dir.join("credentials.toml").display().to_string(),
+                "mcp_allowlist": config_dir.join("mcp-allowlist.toml").display().to_string(),
+                "decoders_dir": config_dir.join("decoders").display().to_string(),
+                "daemon_meta": config_dir.join("telporad.json").display().to_string(),
+                "daemon_log": config_dir.join("logs").join("telporad.log").display().to_string(),
+                "default_credentials_fallback": FileFallback::default_path().ok().map(|p| p.display().to_string()),
+            });
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&paths).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Config dir:   {}", config_dir.display());
+                println!(
+                    "Profiles:     {}",
+                    config_dir.join("profiles.toml").display()
+                );
+                println!("Decoders dir: {}", config_dir.join("decoders").display());
+                println!(
+                    "Daemon meta:  {}",
+                    config_dir.join("telporad.json").display()
+                );
+                println!(
+                    "Daemon log:   {}",
+                    config_dir.join("logs").join("telporad.log").display()
+                );
+            }
+            Ok(())
+        }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+}
+
+async fn run_update(check_only: bool, json_out: bool) -> Result<(), String> {
+    let check = check_for_update(env!("CARGO_PKG_VERSION")).await?;
+    if check_only || !check.update_available {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&check).map_err(|e| e.to_string())?
+            );
+        } else if check.update_available {
+            println!(
+                "Update available: {} -> {} (run `telpora update` to install)",
+                check.current_version, check.latest_version
+            );
+        } else {
+            println!("telpora {} is up to date.", check.current_version);
+        }
+        return Ok(());
     }
-    let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()).into_bytes();
-    fs::write(path, &secret)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+
+    let pubkey = std::env::var("TELPORA_UPDATE_PUBKEY").ok();
+    let msg = apply_update(&check, pubkey.as_deref()).await?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "updated": true,
+                "message": msg,
+                "version": check.latest_version,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{msg}");
     }
-    Ok(secret)
+    Ok(())
 }

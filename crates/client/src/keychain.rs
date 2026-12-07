@@ -19,18 +19,22 @@ pub const ENV_TELPORA_MCP_TOKEN: &str = "TELPORA_MCP_TOKEN";
 
 const KEYRING_SERVICE_INTERACTIVE: &str = "telpora";
 const KEYRING_SERVICE_MCP: &str = "telpora-mcp";
+const KEYRING_SERVICE_AI: &str = "telpora-ai";
 const FALLBACK_FILE_NAME: &str = "credentials.toml";
 
 /// Isolated credential storage slot.
 ///
-/// `Mcp` is stored under a completely separate OS Keychain service & fallback section so
-/// `telpora mcp` can NEVER read or touch the user's interactive `tlp_usr_` entry.
+/// `Mcp` and `AiCopilot` are stored under completely separate OS Keychain services & fallback
+/// sections so `telpora mcp` can NEVER read or touch interactive `tlp_usr_` entries, and BYOK
+/// LLM API keys stay isolated from tunnel tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenSlot {
     /// Interactive CLI / Desktop user credentials (`tlp_usr_`, `tlp_srv_`, `tlp_ci_`).
     Interactive,
     /// Dedicated isolated MCP credentials (`tlp_mcp_` on Cloud; `tlp_mcp_`/`tlp_srv_` on Server).
     Mcp,
+    /// Dedicated BYOK Local AI Copilot provider API keys (OpenAI, Anthropic, Gemini, etc.).
+    AiCopilot,
 }
 
 impl TokenSlot {
@@ -39,6 +43,7 @@ impl TokenSlot {
         match self {
             Self::Interactive => KEYRING_SERVICE_INTERACTIVE,
             Self::Mcp => KEYRING_SERVICE_MCP,
+            Self::AiCopilot => KEYRING_SERVICE_AI,
         }
     }
 
@@ -47,6 +52,7 @@ impl TokenSlot {
         match self {
             Self::Interactive => format!("interactive:{token_ref}"),
             Self::Mcp => format!("mcp:{token_ref}"),
+            Self::AiCopilot => format!("ai:{token_ref}"),
         }
     }
 }
@@ -98,6 +104,8 @@ struct CredentialsFile {
     interactive: BTreeMap<String, String>,
     #[serde(default)]
     mcp: BTreeMap<String, String>,
+    #[serde(default)]
+    ai_copilot: BTreeMap<String, String>,
 }
 
 /// `0600` protected file fallback strictly for headless Linux environments without a keychain daemon.
@@ -164,6 +172,7 @@ impl SecretBackend for FileFallback {
         let map = match slot {
             TokenSlot::Interactive => &data.interactive,
             TokenSlot::Mcp => &data.mcp,
+            TokenSlot::AiCopilot => &data.ai_copilot,
         };
         Ok(map.get(token_ref).cloned())
     }
@@ -173,6 +182,7 @@ impl SecretBackend for FileFallback {
         let map = match slot {
             TokenSlot::Interactive => &mut data.interactive,
             TokenSlot::Mcp => &mut data.mcp,
+            TokenSlot::AiCopilot => &mut data.ai_copilot,
         };
         map.insert(token_ref.to_owned(), token.to_owned());
         self.write_file(&data)
@@ -183,6 +193,7 @@ impl SecretBackend for FileFallback {
         let map = match slot {
             TokenSlot::Interactive => &mut data.interactive,
             TokenSlot::Mcp => &mut data.mcp,
+            TokenSlot::AiCopilot => &mut data.ai_copilot,
         };
         map.remove(token_ref);
         self.write_file(&data)
@@ -220,6 +231,7 @@ pub fn validate_token_for_slot(edition: Edition, slot: TokenSlot, token: &str) -
         (TokenSlot::Interactive, _, None) => Err(Error::TokenPolicy(
             "unrecognized token prefix (expected tlp_usr_, tlp_ci_, or tlp_srv_)".into(),
         )),
+        (TokenSlot::AiCopilot, _, _) => Ok(()),
     }
 }
 
@@ -336,6 +348,7 @@ impl Keychain {
         let env_var = match slot {
             TokenSlot::Interactive => ENV_TELPORA_TOKEN,
             TokenSlot::Mcp => ENV_TELPORA_MCP_TOKEN,
+            TokenSlot::AiCopilot => return Ok(None),
         };
         if let Some(raw) = env_lookup(env_var) {
             let trimmed = raw.trim().to_owned();
@@ -346,5 +359,49 @@ impl Keychain {
         }
 
         Ok(None)
+    }
+
+    /// Stores a BYOK AI Copilot API key strictly inside the isolated `AiCopilot` slot.
+    pub fn store_ai_secret(&self, key_name: &str, secret: &str) -> Result<()> {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return self.delete_ai_secret(key_name);
+        }
+        if let Some(primary) = &self.primary
+            && primary.set(TokenSlot::AiCopilot, key_name, trimmed).is_ok()
+        {
+            return Ok(());
+        }
+        self.fallback.set(TokenSlot::AiCopilot, key_name, trimmed)
+    }
+
+    /// Loads a BYOK AI Copilot API key from the isolated `AiCopilot` slot.
+    pub fn get_ai_secret(&self, key_name: &str) -> Result<Option<String>> {
+        if let Some(primary) = &self.primary
+            && let Ok(Some(secret)) = primary.get(TokenSlot::AiCopilot, key_name)
+        {
+            return Ok(Some(secret));
+        }
+        self.fallback.get(TokenSlot::AiCopilot, key_name)
+    }
+
+    /// Deletes a BYOK AI Copilot API key from the isolated `AiCopilot` slot.
+    pub fn delete_ai_secret(&self, key_name: &str) -> Result<()> {
+        if let Some(primary) = &self.primary {
+            let _ = primary.delete(TokenSlot::AiCopilot, key_name);
+        }
+        self.fallback.delete(TokenSlot::AiCopilot, key_name)
+    }
+
+    /// Masks a secret token for safe CLI/UI display (`tlp_usr_****abcd`).
+    #[must_use]
+    pub fn mask_token(token: &str) -> String {
+        let trimmed = token.trim();
+        if trimmed.len() <= 12 {
+            return "****".to_owned();
+        }
+        let head = &trimmed[..8];
+        let tail = &trimmed[trimmed.len() - 4..];
+        format!("{head}****{tail}")
     }
 }

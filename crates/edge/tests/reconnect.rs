@@ -35,6 +35,7 @@ async fn grace_hold_preserves_route_during_disconnect_and_resumes_on_valid_token
             extra: None,
         }],
         limits: Limits::default(),
+        update_notice: None,
         extra: None,
     };
 
@@ -48,6 +49,8 @@ async fn grace_hold_preserves_route_during_disconnect_and_resumes_on_valid_token
         domain: None,
         port: None,
         target: upstream.to_string(),
+        policy: None,
+        extra: None,
     }];
 
     // 1. Connect initial session and verify 200 OK.
@@ -164,6 +167,7 @@ async fn grace_hold_expiry_releases_route_and_reports_close() {
             extra: None,
         }],
         limits: Limits::default(),
+        update_notice: None,
         extra: None,
     };
 
@@ -181,6 +185,8 @@ async fn grace_hold_expiry_releases_route_and_reports_close() {
             domain: None,
             port: None,
             target: upstream.to_string(),
+            policy: None,
+            extra: None,
         }],
         None,
     )

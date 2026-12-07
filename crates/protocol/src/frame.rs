@@ -166,6 +166,7 @@ mod tests {
                 extra: Some(serde_json::json!({ "cors": true })),
             }],
             limits: Limits::default(),
+            update_notice: None,
             extra: Some(
                 serde_json::json!({ "trust_tier": "trusted_paid", "fanout": { "max": 5 } }),
             ),
@@ -176,6 +177,38 @@ mod tests {
         let (decoded, consumed) = decode_control(&encoded).unwrap();
         assert_eq!(consumed, encoded.len());
         assert_eq!(decoded.parse_grant().unwrap(), Some(grant));
+    }
+
+    #[test]
+    fn control_hello_frame_roundtrips_policy_and_opaque_extra() {
+        let frame = ControlFrame::Hello {
+            protocol_version: crate::VERSION,
+            client_version: "0.2.0".into(),
+            requested_region: Some("auto".into()),
+            resume_session_id: None,
+            reconnect_token: None,
+            routes: vec![RouteRequest {
+                id: "rt_1".into(),
+                kind: RouteKind::Http,
+                subdomain: Some("demo".into()),
+                domain: None,
+                port: None,
+                target: "127.0.0.1:3000".into(),
+                policy: Some(crate::Policy {
+                    basic_auth: None,
+                    bearer_token: Some("tok_secret".into()),
+                    ip_allow: vec!["10.0.0.0/8".into()],
+                    ip_deny: vec!["10.0.0.9/32".into()],
+                    hmac: None,
+                }),
+                extra: Some(r#"{"email_auth":["@acme.com"]}"#.into()),
+            }],
+        };
+
+        let encoded = encode_control(&frame).unwrap();
+        let (decoded, consumed) = decode_control(&encoded).unwrap();
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded, frame);
     }
 
     #[test]

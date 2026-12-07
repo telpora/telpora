@@ -69,6 +69,11 @@
     @apply bg-background text-foreground;
   }
 
+  ::selection {
+    background-color: var(--brand-accent);
+    color: var(--brand-accent-foreground);
+  }
+
   code,
   pre,
   kbd,

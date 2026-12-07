@@ -63,6 +63,7 @@ async fn streams_sse_chunks_immediately_with_zero_buffering() {
             extra: None,
         }],
         limits: Limits::default(),
+        update_notice: None,
         extra: None,
     };
 
@@ -80,6 +81,8 @@ async fn streams_sse_chunks_immediately_with_zero_buffering() {
             domain: None,
             port: None,
             target: upstream.to_string(),
+            policy: None,
+            extra: None,
         }],
         None,
     )

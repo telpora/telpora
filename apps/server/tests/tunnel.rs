@@ -93,6 +93,8 @@ async fn http_tunnel_e2e_enforces_policies_and_supports_panel_live_list_and_disc
             domain: None,
             port: None,
             target: upstream_addr.to_string(),
+            policy: None,
+            extra: None,
         }],
         upstream_addr,
     )
@@ -280,6 +282,8 @@ async fn tcp_tunnel_e2e_forwards_raw_bytes_over_yamux() {
             domain: None,
             port: Some(static_port),
             target: upstream_addr.to_string(),
+            policy: None,
+            extra: None,
         }],
         upstream_addr,
     )

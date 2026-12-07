@@ -11,7 +11,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::Error;
-use crate::policy::check_ip_allow;
+use crate::policy::check_ip_filter;
 use crate::pool::Pool;
 use crate::store::Store;
 
@@ -54,7 +54,7 @@ impl TcpGuard for DefaultTcpGuard {
             return Err("smtp target port blocked");
         }
         if let Some(pol) = &route.policy
-            && check_ip_allow(client_ip, &pol.ip_allow).is_err()
+            && check_ip_filter(client_ip, &pol.ip_allow, &pol.ip_deny).is_err()
         {
             return Err("client IP not allowed");
         }

@@ -1,0 +1,218 @@
+use clap::Parser;
+use telpora_cli::cli::{Cli, run_with_cli};
+use telpora_cli::embed::inspector_spa_router;
+use telpora_client::daemon::client::DaemonClient;
+use telpora_client::daemon::server::{DaemonServerHandle, DaemonStartOptions};
+
+#[test]
+fn cli_locked_command_tree_parses_all_groups_and_aliases() {
+    let valid_invocations: &[&[&str]] = &[
+        &["telpora", "share", "3000", "--qr", "--prevent-cors", "-d"],
+        &[
+            "telpora",
+            "http",
+            "8080",
+            "--route",
+            "/api=127.0.0.1:4000",
+            "--host-header",
+            "preserve",
+        ],
+        &[
+            "telpora",
+            "share",
+            "--basic-auth",
+            "u:p",
+            "--bearer-token",
+            "tok",
+            "--allow-ip",
+            "127.0.0.1/32",
+            "--deny-ip",
+            "10.0.0.0/8",
+        ],
+        &["telpora", "tcp", "5432", "--remote-port", "15432", "-d"],
+        &["telpora", "share-tcp", "127.0.0.1:6379"],
+        &["telpora", "up", "--config", "telpora.toml", "-d"],
+        &["telpora", "ls", "--json"],
+        &["telpora", "list"],
+        &["telpora", "stop", "--all"],
+        &["telpora", "stop", "tun_123"],
+        &["telpora", "status", "--json"],
+        &["telpora", "inspect", "--print-only"],
+        &["telpora", "logs", "-n", "25"],
+        &[
+            "telpora",
+            "login",
+            "--server",
+            "http://127.0.0.1:8080",
+            "--token",
+            "tlp_srv_abc",
+        ],
+        &["telpora", "logout", "--all"],
+        &["telpora", "whoami"],
+        &["telpora", "profile", "list"],
+        &["telpora", "profile", "use", "local"],
+        &[
+            "telpora",
+            "profile",
+            "add",
+            "local",
+            "http://127.0.0.1:8080",
+            "--edition",
+            "server",
+        ],
+        &["telpora", "profile", "remove", "local"],
+        &["telpora", "profile", "status"],
+        &["telpora", "token", "set", "--stdin", "--mcp"],
+        &["telpora", "token", "show", "--mcp"],
+        &["telpora", "daemon", "run", "--inspector-port", "4040"],
+        &["telpora", "daemon", "start"],
+        &["telpora", "daemon", "stop"],
+        &["telpora", "daemon", "restart"],
+        &["telpora", "daemon", "status"],
+        &["telpora", "daemon", "install"],
+        &["telpora", "daemon", "uninstall"],
+        &["telpora", "mcp", "--read-only"],
+        &["telpora", "mcp", "--http", "127.0.0.1:4041", "--read-only"],
+        &["telpora", "mcp", "serve", "--read-only"],
+        &[
+            "telpora",
+            "mcp",
+            "expose",
+            "--subdomain",
+            "agent",
+            "--",
+            "node",
+            "server.js",
+        ],
+        &["telpora", "mcp-expose", "--", "node", "server.js"],
+        &[
+            "telpora",
+            "mcp",
+            "allow-port",
+            "5432",
+            "--reason",
+            "local db",
+            "--yes",
+        ],
+        &["telpora", "mcp", "revoke-port", "5432"],
+        &["telpora", "mcp", "list-ports"],
+        &["telpora", "ai", "status"],
+        &["telpora", "ai", "install-mcp", "cursor", "--read-only"],
+        &["telpora", "ai", "uninstall-mcp", "cursor"],
+        &["telpora", "ai", "install-skill", "--global"],
+        &["telpora", "regions"],
+        &["telpora", "decoders", "list"],
+        &["telpora", "decoders", "validate"],
+        &["telpora", "decoders", "reload"],
+        &["telpora", "config", "path"],
+        &["telpora", "completion", "zsh"],
+        &["telpora", "update", "--check"],
+    ];
+
+    for argv in valid_invocations {
+        let parsed = Cli::try_parse_from(*argv);
+        assert!(
+            parsed.is_ok(),
+            "expected CLI args {:?} to parse, got error: {:?}",
+            argv,
+            parsed.err()
+        );
+    }
+
+    // Security invariant (D19 #5): `--include-secrets` must NEVER exist on `telpora mcp`.
+    let forbidden = Cli::try_parse_from(["telpora", "mcp", "--include-secrets"]);
+    assert!(
+        forbidden.is_err(),
+        "`telpora mcp --include-secrets` must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn cli_commands_drive_live_daemon_profiles_policy_inspector_and_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().to_path_buf();
+
+    let handle = DaemonServerHandle::start(DaemonStartOptions {
+        daemon_dir: Some(cfg.clone()),
+        profiles_path: Some(cfg.join("profiles.toml")),
+        credentials_path: Some(cfg.join("credentials.toml")),
+        allowlist_path: Some(cfg.join("mcp-allowlist.toml")),
+        custom_decoders_dir: Some(cfg.join("decoders")),
+        use_os_keychain: false,
+        enable_inspector: true,
+        inspector_port: 0,
+        inspector_spa_router: Some(inspector_spa_router()),
+    })
+    .await
+    .unwrap();
+
+    // Verify embedded Inspector SPA is served by telporad on its inspector_url
+    let insp_url = handle.metadata.inspector_url.clone().unwrap();
+    let html = reqwest::get(&insp_url).await.unwrap().text().await.unwrap();
+    assert!(html.contains("<!doctype html>") || html.contains("<!DOCTYPE html>"));
+
+    let cfg_str = cfg.display().to_string();
+
+    // Profile add via CLI -> routed through running daemon
+    let cli = Cli::try_parse_from([
+        "telpora",
+        "--config-dir",
+        &cfg_str,
+        "profile",
+        "add",
+        "local",
+        "http://127.0.0.1:8080",
+        "--edition",
+        "server",
+    ])
+    .unwrap();
+    run_with_cli(cli).await.unwrap();
+
+    let daemon = DaemonClient::try_connect_in(&cfg).await.unwrap().unwrap();
+    let profiles = daemon.profiles_list().await.unwrap();
+    assert!(profiles.iter().any(|p| p.name == "local"));
+
+    // MCP out-of-band port override & revoke via CLI -> live daemon policy
+    let allow = Cli::try_parse_from([
+        "telpora",
+        "--config-dir",
+        &cfg_str,
+        "mcp",
+        "allow-port",
+        "5432",
+        "--reason",
+        "integration test",
+        "--yes",
+    ])
+    .unwrap();
+    run_with_cli(allow).await.unwrap();
+
+    let policy = daemon.mcp_policy_get().await.unwrap();
+    assert!(policy.overrides.iter().any(|o| o.port == 5432));
+
+    let revoke = Cli::try_parse_from([
+        "telpora",
+        "--config-dir",
+        &cfg_str,
+        "mcp",
+        "revoke-port",
+        "5432",
+    ])
+    .unwrap();
+    run_with_cli(revoke).await.unwrap();
+
+    let policy_after = daemon.mcp_policy_get().await.unwrap();
+    assert!(policy_after.overrides.is_empty());
+
+    // Decoders list via CLI
+    let decoders =
+        Cli::try_parse_from(["telpora", "--config-dir", &cfg_str, "decoders", "list"]).unwrap();
+    run_with_cli(decoders).await.unwrap();
+
+    // Daemon stop via CLI triggers graceful shutdown
+    let stop =
+        Cli::try_parse_from(["telpora", "--config-dir", &cfg_str, "daemon", "stop"]).unwrap();
+    run_with_cli(stop).await.unwrap();
+
+    handle.shutdown().await;
+}

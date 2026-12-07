@@ -229,7 +229,7 @@ export function PoliciesPage({ baseDomain }: PoliciesPageProps) {
           if (!open) setEditing(null);
         }}
         title={editing ? `Policy · ${editing.label}` : "Edit Policy"}
-        description="Enforced directly by telpora-edge before traffic reaches your local machine."
+        description="Protect this route before traffic reaches your local machine."
         size="md"
       >
         <Form onSubmit={handleSave} processing={saving} className="pb-6">

@@ -1,6 +1,6 @@
-import { useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
+import { exportRequest, type ReplayModifiedInput } from "../api";
 import {
-  buildCurl,
   formatBytes,
   formatDuration,
   formatTime,
@@ -8,18 +8,43 @@ import {
   statusBadgeClass,
   tryFormatJson,
 } from "../format";
-import { BoltIcon, CheckIcon, CopyIcon, ReplayIcon } from "../icons";
-import type { CapturedRequest, HeaderEntry } from "../types";
+import {
+  BoltIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  CopyIcon,
+  DiffIcon,
+  EditIcon,
+  ReplayIcon,
+  SparklesIcon,
+} from "../icons";
+import type { CapturedRequest, ExportFormat, HeaderEntry } from "../types";
+import { ReplayEditor } from "./replay-editor";
+import { SseViewer } from "./sse-viewer";
+import { isAiDecoder } from "./webhook-badge";
+import { WsTimeline } from "./ws-timeline";
 
 interface RequestDetailProps {
   request: CapturedRequest | null;
   replaying: boolean;
   replayMessage: string | null;
   onReplay: (id: string) => void;
+  onReplayModified: (payload: ReplayModifiedInput) => Promise<void>;
+  onCompare: (id: string) => void;
 }
 
-type DirectionTab = "request" | "response";
+type DetailTab = "request" | "response" | "ws" | "sse";
 type BodyMode = "pretty" | "raw";
+
+const EXPORT_OPTIONS: Array<{ format: ExportFormat; label: string; hint?: string }> = [
+  { format: "curl", label: "cURL" },
+  { format: "httpie", label: "HTTPie" },
+  { format: "fetch", label: "JavaScript fetch()" },
+  { format: "har", label: "HAR (JSON)" },
+  { format: "pest", label: "Laravel Pest test" },
+  { format: "reqwest", label: "Rust reqwest" },
+  { format: "ai_markdown", label: "Copy for AI", hint: "Redacted" },
+];
 
 function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
@@ -37,7 +62,11 @@ function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) 
       onClick={handleCopy}
       class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-secondary/70 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
     >
-      {copied ? <CheckIcon class="size-3.5 text-success" /> : <CopyIcon class="size-3.5 text-muted-foreground" />}
+      {copied ? (
+        <CheckIcon class="size-3.5 text-success" />
+      ) : (
+        <CopyIcon class="size-3.5 text-muted-foreground" />
+      )}
       <span>{copied ? "Copied" : label}</span>
     </button>
   );
@@ -132,15 +161,33 @@ export function RequestDetail({
   replaying,
   replayMessage,
   onReplay,
+  onReplayModified,
+  onCompare,
 }: RequestDetailProps) {
-  const [tab, setTab] = useState<DirectionTab>("request");
+  const [tab, setTab] = useState<DetailTab>("request");
+  const [editing, setEditing] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportFeedback, setExportFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditing(false);
+    setExportOpen(false);
+    if (request?.kind === "web_socket" && request.wsFrames.length > 0) {
+      setTab("ws");
+    } else if (request?.kind === "sse" && request.sseEvents.length > 0) {
+      setTab("sse");
+    } else {
+      setTab("request");
+    }
+  }, [request?.id]);
 
   if (!request) {
     return (
       <div class="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
         <p class="text-sm font-medium text-foreground">Select a request to inspect</p>
         <p class="max-w-xs text-xs text-muted-foreground">
-          Inspect decoded webhook metadata, headers, pretty-printed JSON payloads, and replay requests to localhost in one click.
+          Inspect decoded webhook &amp; AI metadata, WebSocket frames, SSE streams, diff responses,
+          export in 7 formats, and edit or replay requests to localhost.
         </p>
       </div>
     );
@@ -150,6 +197,21 @@ export function RequestDetail({
   const headers = tab === "request" ? request.requestHeaders : request.responseHeaders;
   const body = tab === "request" ? request.requestBody : request.responseBody;
   const size = tab === "request" ? request.requestSize : request.responseSize;
+  const hasWs = request.kind === "web_socket" || request.wsFrames.length > 0;
+  const hasSse = request.kind === "sse" || request.sseEvents.length > 0;
+
+  const handleExport = async (format: ExportFormat, label: string) => {
+    setExportOpen(false);
+    try {
+      const res = await exportRequest(request.id, format);
+      await navigator.clipboard?.writeText(res.body);
+      setExportFeedback(`Copied ${label} to clipboard`);
+      window.setTimeout(() => setExportFeedback(null), 2200);
+    } catch (err) {
+      setExportFeedback((err as Error).message || "Export failed");
+      window.setTimeout(() => setExportFeedback(null), 3000);
+    }
+  };
 
   return (
     <div class="flex h-full flex-col overflow-hidden">
@@ -176,13 +238,70 @@ export function RequestDetail({
             <span class="font-mono tabular-nums">{formatDuration(request.durationMs)}</span>
             <span class="opacity-50">·</span>
             <span class="font-mono tabular-nums">{formatTime(request.timestamp)}</span>
-            <span class="opacity-50">·</span>
-            <span class="font-mono text-[11px] opacity-80">{request.id}</span>
+            {request.scopeKey && (
+              <>
+                <span class="opacity-50">·</span>
+                <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
+                  {request.scopeKey}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
-        <div class="flex shrink-0 items-center gap-2">
-          <CopyButton text={buildCurl(request)} label="cURL" />
+        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+          {/* 7-Format Export Menu */}
+          <div class="relative">
+            <button
+              type="button"
+              onClick={() => setExportOpen((v) => !v)}
+              class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-secondary/70 px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+            >
+              <CopyIcon class="size-3.5 text-muted-foreground" />
+              <span>Export</span>
+              <ChevronDownIcon class="size-3 text-muted-foreground" />
+            </button>
+
+            {exportOpen && (
+              <div class="absolute right-0 z-20 mt-1.5 w-52 overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-lg">
+                {EXPORT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.format}
+                    type="button"
+                    onClick={() => void handleExport(opt.format, opt.label)}
+                    class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-popover-foreground hover:bg-accent"
+                  >
+                    <span>{opt.label}</span>
+                    {opt.hint && (
+                      <span class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                        {opt.hint}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onCompare(request.id)}
+            title="Compare with another request"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            <DiffIcon class="size-3.5 text-muted-foreground" />
+            <span>Diff</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setEditing((v) => !v)}
+            class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            <EditIcon class="size-3.5 text-muted-foreground" />
+            <span>Edit</span>
+          </button>
+
           <button
             type="button"
             disabled={replaying}
@@ -195,26 +314,54 @@ export function RequestDetail({
         </div>
       </div>
 
-      {replayMessage && (
+      {(replayMessage || exportFeedback) && (
         <div class="border-b border-border bg-[var(--brand-accent-soft)] px-5 py-2 text-xs font-medium text-foreground">
-          {replayMessage}
+          {exportFeedback ?? replayMessage}
         </div>
       )}
 
       {/* Scrollable detail body */}
       <div class="flex-1 space-y-5 overflow-y-auto px-5 py-4">
-        {/* Decoded webhook card */}
+        {editing && (
+          <ReplayEditor
+            request={request}
+            submitting={replaying}
+            onCancel={() => setEditing(false)}
+            onSubmit={(payload) => {
+              void onReplayModified(payload).then(() => setEditing(false));
+            }}
+          />
+        )}
+
+        {/* Decoded webhook / AI protocol card */}
         {request.webhook && (
-          <section class="rounded-xl border border-[var(--brand-accent)]/35 bg-[var(--brand-accent-soft)] p-3.5">
+          <section
+            class={`rounded-xl border p-3.5 ${
+              isAiDecoder(request.webhook)
+                ? "border-violet-500/35 bg-violet-500/8"
+                : "border-[var(--brand-accent)]/35 bg-[var(--brand-accent-soft)]"
+            }`}
+          >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
-                <span class="inline-flex size-6 items-center justify-center rounded-lg bg-[var(--brand-accent)] text-[var(--brand-accent-foreground)]">
-                  <BoltIcon class="size-3.5" />
+                <span
+                  class={`inline-flex size-6 items-center justify-center rounded-lg ${
+                    isAiDecoder(request.webhook)
+                      ? "bg-violet-500 text-white"
+                      : "bg-[var(--brand-accent)] text-[var(--brand-accent-foreground)]"
+                  }`}
+                >
+                  {isAiDecoder(request.webhook) ? (
+                    <SparklesIcon class="size-3.5" />
+                  ) : (
+                    <BoltIcon class="size-3.5" />
+                  )}
                 </span>
                 <div>
                   <div class="flex items-center gap-2">
                     <span class="text-xs font-semibold text-foreground">
-                      {request.webhook.provider} Webhook
+                      {request.webhook.provider}{" "}
+                      {isAiDecoder(request.webhook) ? "AI / Agent Protocol" : "Webhook"}
                     </span>
                     {request.webhook.eventType && (
                       <span class="rounded-md bg-card/80 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
@@ -253,47 +400,62 @@ export function RequestDetail({
           </section>
         )}
 
-        {/* Request / Response tabs */}
+        {/* Request / Response / WS / SSE tabs */}
         <div class="flex items-center justify-between border-b border-border pb-2">
           <div class="inline-flex rounded-xl bg-muted p-1" role="tablist">
-            {(["request", "response"] as const).map((t) => (
+            {(
+              [
+                { id: "request", label: "Request" },
+                { id: "response", label: "Response" },
+                ...(hasWs ? [{ id: "ws", label: `WS Frames (${request.wsFrames.length})` }] : []),
+                ...(hasSse ? [{ id: "sse", label: `SSE (${request.sseEvents.length})` }] : []),
+              ] as Array<{ id: DetailTab; label: string }>
+            ).map((t) => (
               <button
-                key={t}
+                key={t.id}
                 type="button"
                 role="tab"
-                aria-selected={tab === t}
-                onClick={() => setTab(t)}
-                class={`rounded-lg px-3 py-1 text-xs font-medium capitalize transition-colors ${
-                  tab === t
+                aria-selected={tab === t.id}
+                onClick={() => setTab(t.id)}
+                class={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
+                  tab === t.id
                     ? "bg-card text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
-                {t}
+                {t.label}
               </button>
             ))}
           </div>
 
-          <span class="font-mono text-[11px] text-muted-foreground">
-            {headers.length} {headers.length === 1 ? "header" : "headers"} · {formatBytes(size)}
-          </span>
+          {(tab === "request" || tab === "response") && (
+            <span class="font-mono text-[11px] text-muted-foreground">
+              {headers.length} {headers.length === 1 ? "header" : "headers"} · {formatBytes(size)}
+            </span>
+          )}
         </div>
 
-        {/* Headers */}
-        <section class="space-y-2">
-          <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            {tab === "request" ? "Request Headers" : "Response Headers"}
-          </h3>
-          <HeadersTable headers={headers} />
-        </section>
+        {tab === "ws" ? (
+          <WsTimeline frames={request.wsFrames} />
+        ) : tab === "sse" ? (
+          <SseViewer events={request.sseEvents} />
+        ) : (
+          <>
+            <section class="space-y-2">
+              <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                {tab === "request" ? "Request Headers" : "Response Headers"}
+              </h3>
+              <HeadersTable headers={headers} />
+            </section>
 
-        {/* Body */}
-        <section class="space-y-2">
-          <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            {tab === "request" ? "Request Body" : "Response Body"}
-          </h3>
-          <BodyViewer body={body} size={size} />
-        </section>
+            <section class="space-y-2">
+              <h3 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                {tab === "request" ? "Request Body" : "Response Body"}
+              </h3>
+              <BodyViewer body={body} size={size} />
+            </section>
+          </>
+        )}
       </div>
     </div>
   );

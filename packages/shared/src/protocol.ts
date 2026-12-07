@@ -52,8 +52,16 @@ export interface Hmac {
 
 export interface Policy {
   basic_auth?: BasicAuth | null;
+  bearer_token?: string | null;
   ip_allow: string[];
+  ip_deny?: string[];
   hmac?: Hmac | null;
+}
+
+export interface UpdateNotice {
+  latest_version: string;
+  download_url: string;
+  mandatory: boolean;
 }
 
 export interface Route {
@@ -82,6 +90,7 @@ export interface Grant {
   grace_hold_secs: number;
   routes: Route[];
   limits: Limits;
+  update_notice?: UpdateNotice | null;
   extra?: Record<string, unknown> | null;
 }
 
@@ -109,6 +118,8 @@ export interface RouteRequest {
   domain?: string | null;
   port?: number | null;
   target: string;
+  policy?: Policy | null;
+  extra?: Record<string, unknown> | null;
 }
 
 export type RouteState = "active" | "grace_hold";

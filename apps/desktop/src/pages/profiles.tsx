@@ -1,11 +1,14 @@
-import * as React from "react";
+import { useState } from "react";
 import {
   CheckCircleIcon,
+  KeyIcon,
   PlusIcon,
+  SignInIcon,
   TrashIcon,
-  UserSwitchIcon,
 } from "@phosphor-icons/react";
+import type { Edition, ProfileRecord, ProfileSnapshot } from "@telpora/shared";
 import {
+  AlertBanner,
   Badge,
   Button,
   Card,
@@ -13,308 +16,342 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
-  ConfirmDialog,
-  DataTable,
-  EmptyState,
-  Form,
-  KeyValueList,
+  CopyButton,
   Modal,
   PageHeader,
+  PasswordInput,
   SelectInput,
   StatusBadge,
-  SubmitButton,
   TextInput,
   toast,
-  type DataTableColumn,
 } from "@telpora/ui";
-import {
-  deleteProfile,
-  saveProfile,
-  type Edition,
-  type ProfileRecord,
-  type ProfileSnapshot,
-} from "../lib/ipc";
+import { ipc, openExternalUrl, type DeviceCodeResponse } from "../lib/ipc";
 
 interface ProfilesPageProps {
   profiles: ProfileRecord[];
-  snapshot: ProfileSnapshot;
-  onSelectProfile: (name: string) => Promise<void>;
-  onRefresh: () => Promise<void>;
+  activeSnapshot: ProfileSnapshot | null;
+  onRefresh: () => void;
 }
-
-const EDITION_OPTIONS = [
-  { value: "cloud", label: "Telpora Cloud (SaaS)" },
-  { value: "server", label: "Self-Hosted Server (AGPL)" },
-];
 
 export function ProfilesPage({
   profiles,
-  snapshot,
-  onSelectProfile,
+  activeSnapshot,
   onRefresh,
 }: ProfilesPageProps) {
-  const [createOpen, setCreateOpen] = React.useState(false);
-  const [deleting, setDeleting] = React.useState<ProfileRecord | null>(null);
-  const [saving, setSaving] = React.useState(false);
+  const [name, setName] = useState("");
+  const [serverUrl, setServerUrl] = useState("http://127.0.0.1:8080");
+  const [edition, setEdition] = useState<string>("server");
+  const [region, setRegion] = useState("");
 
-  const [name, setName] = React.useState("");
-  const [serverUrl, setServerUrl] = React.useState("");
-  const [edition, setEdition] = React.useState<Edition>("server");
-  const [workspaceId, setWorkspaceId] = React.useState("");
-  const [errors, setErrors] = React.useState<Record<string, string | undefined>>({});
+  // Token modal
+  const [tokenModal, setTokenModal] = useState<{
+    profile: string;
+    slot: "interactive" | "mcp";
+  } | null>(null);
+  const [tokenInput, setTokenInput] = useState("");
+
+  // RFC 8628 Device Flow modal
+  const [deviceProfile, setDeviceProfile] = useState<ProfileRecord | null>(null);
+  const [deviceSlotMcp, setDeviceSlotMcp] = useState(false);
+  const [deviceCode, setDeviceCode] = useState<DeviceCodeResponse | null>(null);
+  const [deviceStatus, setDeviceStatus] = useState<string>("");
 
   const handleCreate = async () => {
-    const nextErrors: Record<string, string | undefined> = {};
-    if (!name.trim()) nextErrors.name = "Profile name is required.";
-    if (!serverUrl.trim().startsWith("http")) {
-      nextErrors.server_url = "Enter a valid https:// or http:// server URL.";
-    }
-    if (Object.keys(nextErrors).length > 0) {
-      setErrors(nextErrors);
-      return;
-    }
-
-    setErrors({});
-    setSaving(true);
+    if (!name.trim() || !serverUrl.trim()) return;
     try {
-      await saveProfile({
+      await ipc.saveProfile({
         name: name.trim(),
         server_url: serverUrl.trim(),
-        edition,
-        workspace_id: edition === "cloud" ? workspaceId.trim() || null : null,
-        default_region: edition === "cloud" ? "auto" : null,
+        edition: edition as Edition,
+        default_region: region.trim() || null,
       });
-      toast.success(`Saved profile "${name.trim().toLowerCase()}"`);
-      setCreateOpen(false);
       setName("");
-      setServerUrl("");
-      setWorkspaceId("");
-      await onRefresh();
+      setRegion("");
+      toast.success("Profile saved");
+      onRefresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save profile");
-    } finally {
-      setSaving(false);
+      toast.error(String(err));
     }
   };
 
-  const handleDelete = async () => {
-    if (!deleting) return;
-    setSaving(true);
+  const handleSaveToken = async () => {
+    if (!tokenModal || !tokenInput.trim()) return;
     try {
-      await deleteProfile(deleting.name);
-      toast.success(`Removed profile "${deleting.name}"`);
-      setDeleting(null);
-      await onRefresh();
+      await ipc.storeProfileToken(tokenModal.profile, tokenModal.slot, tokenInput.trim());
+      toast.success(`Stored ${tokenModal.slot} token in OS Keychain`);
+      setTokenInput("");
+      setTokenModal(null);
+      onRefresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to delete profile");
-    } finally {
-      setSaving(false);
+      toast.error(String(err));
     }
   };
 
-  const columns: DataTableColumn<ProfileRecord>[] = [
-    {
-      accessorKey: "name",
-      header: "Profile",
-      cell: ({ row }) => {
-        const active = row.original.name === snapshot.profile.name;
-        return (
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-xs font-semibold text-foreground">
-              {row.original.name}
-            </span>
-            {active ? <StatusBadge status="active" label="Active" /> : null}
-          </div>
-        );
-      },
-    },
-    {
-      accessorKey: "edition",
-      header: "Edition",
-      cell: ({ row }) => (
-        <Badge variant="secondary" className="capitalize">
-          {row.original.edition}
-        </Badge>
-      ),
-    },
-    {
-      accessorKey: "server_url",
-      header: "Bound Server URL",
-      cell: ({ row }) => (
-        <span className="font-mono text-xs text-muted-foreground">
-          {row.original.server_url}
-        </span>
-      ),
-    },
-    {
-      accessorKey: "token_ref",
-      header: "Keychain Slot",
-      cell: ({ row }) => (
-        <span className="font-mono text-xs text-muted-foreground">
-          {row.original.token_ref}
-        </span>
-      ),
-    },
-    {
-      id: "actions",
-      header: "",
-      cell: ({ row }) => {
-        const active = row.original.name === snapshot.profile.name;
-        return (
-          <div className="flex justify-end gap-1.5">
-            {!active ? (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void onSelectProfile(row.original.name)}
-              >
-                <CheckCircleIcon size={15} />
-                Switch
-              </Button>
-            ) : null}
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={profiles.length <= 1}
-              onClick={() => setDeleting(row.original)}
-            >
-              <TrashIcon size={15} />
-            </Button>
-          </div>
-        );
-      },
-    },
-  ];
+  const startDeviceFlow = async (p: ProfileRecord, mcp: boolean) => {
+    setDeviceProfile(p);
+    setDeviceSlotMcp(mcp);
+    setDeviceCode(null);
+    setDeviceStatus("Requesting device code…");
+    try {
+      const code = await ipc.startDeviceLogin(p.server_url, mcp);
+      setDeviceCode(code);
+      setDeviceStatus("Waiting for browser approval…");
+      const url = code.verification_uri_complete || code.verification_uri;
+      await openExternalUrl(url);
+    } catch (err) {
+      setDeviceStatus(String(err));
+    }
+  };
+
+  const pollDeviceOnce = async () => {
+    if (!deviceProfile || !deviceCode) return;
+    try {
+      const res = await ipc.pollDeviceLogin(
+        deviceProfile.name,
+        deviceCode.device_code,
+        deviceSlotMcp,
+      );
+      if (res.status === "approved") {
+        toast.success(`Signed in (${deviceSlotMcp ? "MCP" : "Interactive"} slot)`);
+        setDeviceProfile(null);
+        setDeviceCode(null);
+        onRefresh();
+      } else {
+        setDeviceStatus(`Status: ${res.status}`);
+      }
+    } catch (err) {
+      setDeviceStatus(String(err));
+    }
+  };
 
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="~/.config/telpora/profiles.toml"
-        title="Profiles & Discovery"
-        description="Tokens are strictly bound to their profile's server URL and stored in your OS Keychain. Switching profiles dynamically adapts Desktop capabilities."
-        actions={
-          <Button onClick={() => setCreateOpen(true)}>
-            <PlusIcon size={16} />
-            Add Profile
-          </Button>
-        }
+        title="Profiles & Credentials"
+        description="Connect to self-hosted Telpora servers and Telpora Cloud workspaces."
       />
 
-      <DataTable
-        data={profiles}
-        columns={columns}
-        emptyState={
-          <EmptyState
-            icon={<UserSwitchIcon size={22} weight="duotone" />}
-            title="No profiles configured"
-            description="Add a Telpora Cloud or self-hosted server profile."
-          />
-        }
-      />
+      {activeSnapshot && (
+        <AlertBanner
+          variant={activeSnapshot.reachable ? "success" : "warning"}
+          title={`Active Profile: ${activeSnapshot.profile.name} (${activeSnapshot.profile.edition})`}
+          description={
+            activeSnapshot.reachable
+              ? `${activeSnapshot.profile.server_url} · ${
+                  activeSnapshot.whoami?.email || "Reachable (unauthenticated)"
+                }`
+              : `${activeSnapshot.profile.server_url} · ${activeSnapshot.error || "Unreachable"}`
+          }
+        />
+      )}
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm">
-            Active Profile Capabilities ({snapshot.profile.name})
-          </CardTitle>
-          <CardDescription>
-            Resolved from GET /api/v1/capabilities and GET /api/v1/whoami. Cloud-only tabs are hidden automatically on self-hosted server profiles.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <KeyValueList
-            items={[
-              { label: "Edition", value: snapshot.capabilities.edition },
-              { label: "Plan", value: snapshot.whoami.plan },
-              { label: "Workspace", value: snapshot.whoami.workspace_name },
-              { label: "Token Prefix", value: snapshot.whoami.token_prefix, mono: true },
-              {
-                label: "Features",
-                value: snapshot.capabilities.features.join(", "),
-                mono: true,
-              },
-              {
-                label: "Scopes",
-                value: snapshot.whoami.scopes.join(", "),
-                mono: true,
-              },
-            ]}
-          />
-        </CardContent>
-      </Card>
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_360px]">
+        {/* Configured Profiles */}
+        <div className="space-y-3">
+          {profiles.map((p) => (
+            <Card key={p.name}>
+              <CardContent className="space-y-3 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-base font-semibold">{p.name}</span>
+                    {p.active && <StatusBadge status="active" label="Active" />}
+                    <Badge variant="outline" className="font-mono text-[10px] uppercase">
+                      {p.edition}
+                    </Badge>
+                    {p.default_region && (
+                      <Badge variant="secondary" className="font-mono text-[10px]">
+                        region: {p.default_region}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {!p.active && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => void ipc.selectProfile(p.name).then(onRefresh)}
+                      >
+                        <CheckCircleIcon className="size-3.5" />
+                        Set Active
+                      </Button>
+                    )}
+                    <Button
+                      size="icon-xs"
+                      variant="ghost"
+                      onClick={() =>
+                        void ipc
+                          .deleteProfile(p.name)
+                          .then(() => {
+                            toast.success(`Removed profile '${p.name}'`);
+                            onRefresh();
+                          })
+                          .catch((e) => toast.error(String(e)))
+                      }
+                    >
+                      <TrashIcon className="size-3.5 text-destructive" />
+                    </Button>
+                  </div>
+                </div>
 
-      <Modal
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        title="Add Profile"
-        description="Bind a new Telpora Cloud workspace or self-hosted server instance."
-      >
-        <Form onSubmit={() => void handleCreate()} errors={errors} processing={saving}>
-          <TextInput
-            name="name"
-            label="Profile Name"
-            placeholder="staging"
-            value={name}
-            onChange={setName}
-            required
-          />
-          <SelectInput
-            name="edition"
-            label="Server Edition"
-            value={edition}
-            onChange={(v) => setEdition(v as Edition)}
-            options={EDITION_OPTIONS}
-          />
-          <TextInput
-            name="server_url"
-            label="Server URL"
-            placeholder={
-              edition === "cloud"
-                ? "https://api.telpora.com"
-                : "https://tunnel.yourdomain.com"
-            }
-            value={serverUrl}
-            onChange={setServerUrl}
-            required
-          />
-          {edition === "cloud" ? (
+                <p className="font-mono text-xs text-muted-foreground">{p.server_url}</p>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <StatusBadge
+                    status={p.interactive_token_configured ? "active" : "inactive"}
+                    label={
+                      p.interactive_token_configured
+                        ? "Interactive Token Set"
+                        : "No Interactive Token"
+                    }
+                  />
+                  <StatusBadge
+                    status={p.mcp_token_configured ? "info" : "inactive"}
+                    label={p.mcp_token_configured ? "MCP Slot Set" : "No MCP Token"}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => setTokenModal({ profile: p.name, slot: "interactive" })}
+                  >
+                    <KeyIcon className="size-3.5" />
+                    Set Token
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => setTokenModal({ profile: p.name, slot: "mcp" })}
+                  >
+                    <KeyIcon className="size-3.5" />
+                    Set MCP Token
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => void startDeviceFlow(p, false)}
+                  >
+                    <SignInIcon className="size-3.5" />
+                    Browser Login
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void startDeviceFlow(p, true)}
+                  >
+                    Browser MCP Login
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+
+        {/* Add Profile Form */}
+        <Card className="h-fit">
+          <CardHeader>
+            <CardTitle className="text-base">Add / Update Profile</CardTitle>
+            <CardDescription>
+              Zero hardcoded URLs — point to localhost, self-hosted VPS, or Telpora Cloud.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
             <TextInput
-              name="workspace_id"
-              label="Workspace ID"
-              optional
-              placeholder="ws_team_acme"
-              value={workspaceId}
-              onChange={setWorkspaceId}
+              label="Profile Name"
+              value={name}
+              onChange={setName}
+              placeholder="local-server or cloud-prod"
             />
-          ) : null}
-          <div className="flex justify-end gap-2 pt-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setCreateOpen(false)}
-            >
+            <TextInput
+              label="Server Base URL"
+              value={serverUrl}
+              onChange={setServerUrl}
+              placeholder="https://cloud.telpora.com"
+            />
+            <SelectInput
+              label="Edition"
+              value={edition}
+              onChange={setEdition}
+              options={[
+                { value: "server", label: "Self-Hosted Server" },
+                { value: "cloud", label: "Telpora Cloud" },
+              ]}
+            />
+            <TextInput
+              label="Default Region"
+              optional
+              value={region}
+              onChange={setRegion}
+              placeholder="auto"
+            />
+            <Button className="w-full" onClick={() => void handleCreate()}>
+              <PlusIcon className="size-4" />
+              Save Profile
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Store Keychain Token Modal */}
+      <Modal
+        open={Boolean(tokenModal)}
+        onOpenChange={(open) => {
+          if (!open) setTokenModal(null);
+        }}
+        title={`Store ${tokenModal?.slot === "mcp" ? "MCP (`tlp_mcp_`)" : "Interactive"} Token`}
+        description={`Stored securely in your OS Keychain for '${tokenModal?.profile ?? ""}'.`}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setTokenModal(null)}>
               Cancel
             </Button>
-            <SubmitButton>Save Profile</SubmitButton>
+            <Button onClick={() => void handleSaveToken()}>Save to Keychain</Button>
           </div>
-        </Form>
+        }
+      >
+        <PasswordInput
+          label="API Token"
+          value={tokenInput}
+          onChange={setTokenInput}
+          placeholder={tokenModal?.slot === "mcp" ? "tlp_mcp_..." : "tlp_usr_... or tlp_srv_..."}
+        />
       </Modal>
 
-      <ConfirmDialog
-        open={Boolean(deleting)}
+      {/* RFC 8628 Device Flow Modal */}
+      <Modal
+        open={Boolean(deviceProfile)}
         onOpenChange={(open) => {
-          if (!open) setDeleting(null);
+          if (!open) setDeviceProfile(null);
         }}
-        title="Delete profile?"
-        description={
-          deleting
-            ? `Remove "${deleting.name}" (${deleting.server_url}) from profiles.toml.`
-            : undefined
+        title="Browser Device Authorization"
+        description={deviceProfile ? `Signing in to ${deviceProfile.server_url}` : ""}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setDeviceProfile(null)}>
+              Close
+            </Button>
+            {deviceCode && (
+              <Button onClick={() => void pollDeviceOnce()}>Check Approval</Button>
+            )}
+          </div>
         }
-        confirmLabel="Delete Profile"
-        loading={saving}
-        onConfirm={handleDelete}
-      />
+      >
+        <div className="space-y-3">
+          {deviceCode && (
+            <div className="flex items-center justify-between rounded-xl border border-border bg-background p-4">
+              <div>
+                <p className="text-xs text-muted-foreground">Verification Code</p>
+                <p className="font-mono text-2xl font-bold tracking-widest">
+                  {deviceCode.user_code}
+                </p>
+              </div>
+              <CopyButton value={deviceCode.user_code} />
+            </div>
+          )}
+          <p className="text-xs text-muted-foreground">{deviceStatus}</p>
+        </div>
+      </Modal>
     </div>
   );
 }

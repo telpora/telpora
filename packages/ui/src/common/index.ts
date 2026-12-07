@@ -13,3 +13,8 @@ export {
   type AlertBannerProps,
   type AlertVariant,
 } from "./alert-banner";
+export {
+  FilterGroup,
+  type FilterGroupItem,
+  type FilterGroupProps,
+} from "./filter-group";

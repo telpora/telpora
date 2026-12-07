@@ -1,0 +1,1808 @@
+//! Authenticated `telporad` IPC server (`0o600` Unix socket on Unix / `127.0.0.1:0` on Windows)
+//! with zero-polling `/v1/events` WebSocket push bus, multi-profile `TunnelManager`, full
+//! Inspector/Intercept/Decoder engine, and optional embedded Local Web Inspector HTTP server.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::api_client::{ControlPlaneApi, PresetCatalogFetch};
+use crate::daemon::client::DaemonClient;
+use crate::daemon::protocol::{
+    CaptureToggleRequest, ConfirmMcpPortRequest, DaemonEvent, DaemonHealthResponse, DaemonMetadata,
+    DecoderSaveRequest, DecoderTestRequest, DeletePresetQuery, DetectFolderStackRequest,
+    DiffRequest, ExportResponse, HEADER_DAEMON_TOKEN, LinkStackFileRequest, ListPresetsQuery,
+    McpPolicySnapshot, McpPortOverrideView, OkResponse, PausedCapturesResponse, ProfileRecord,
+    ProfileSnapshot, ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest,
+    SaveStackRequest, StackEnvResponse, StopByQueryRequest, StopByQueryResponse,
+};
+use crate::daemon::store::DaemonStateStore;
+use crate::daemon::{
+    append_log_to, daemon_dir, ensure_private_dir, generate_hex_secret, load_or_create_oob_secret,
+    socket_path_in, write_private_file_atomic,
+};
+use crate::decoder::{DecoderRegistry, DecoderSummary};
+use crate::detect::services::{DiscoveredService, discover_local_services};
+use crate::detect::vite::recover_vite_hot_journal;
+use crate::discovery::DiscoveryClient;
+use crate::inspector::breakpoints::{BreakpointRule, PausedRequest};
+use crate::inspector::diff::EntryDiffResult;
+use crate::inspector::export::export_entry;
+use crate::inspector::mocks::MockRule;
+use crate::inspector::{
+    CapturedExchange, DEFAULT_INSPECTOR_CAPACITY, EntryFilter, Inspector, ReplayModifiedPayload,
+    TrafficStats, now_unix_ms,
+};
+use crate::keychain::{FileFallback, Keychain, TokenSlot};
+use crate::mcp::{
+    DEFAULT_MCP_TUNNEL_TTL_SECS, HARD_BLOCKED_PORTS, McpPortPolicy, PortAllowlistEntry,
+    is_hard_blocked_port,
+};
+use crate::profile::{Profile, ProfileStore};
+use crate::stacks::{
+    CachedPresetCatalog, PresetScope, SavedStack, StackPresetRecord, detect_project_stack,
+    format_stack_env_exports, merge_presets, normalize_preset_slug, probe_stack_targets,
+};
+use crate::tunnel::config::ProjectConfig;
+use crate::tunnel::manager::{
+    ManagedTunnelSnapshot, StartHttpTunnelRequest, StartStackRequest, StartStaticFolderRequest,
+    StartTcpTunnelRequest, TunnelManager, TunnelManagerEvent, TunnelManagerPaths,
+};
+
+/// Default loopback port for the embedded Local Web Inspector.
+pub const DEFAULT_INSPECTOR_PORT: u16 = 4040;
+
+/// Options controlling `telporad` startup (paths are customizable for isolated tests).
+pub struct DaemonStartOptions {
+    pub daemon_dir: Option<PathBuf>,
+    pub profiles_path: Option<PathBuf>,
+    pub credentials_path: Option<PathBuf>,
+    pub allowlist_path: Option<PathBuf>,
+    pub custom_decoders_dir: Option<PathBuf>,
+    pub use_os_keychain: bool,
+    pub enable_inspector: bool,
+    pub inspector_port: u16,
+    /// Optional SPA router merged onto the Local Web Inspector HTTP listener (used by `apps/cli`).
+    pub inspector_spa_router: Option<Router>,
+}
+
+impl Default for DaemonStartOptions {
+    fn default() -> Self {
+        Self {
+            daemon_dir: None,
+            profiles_path: None,
+            credentials_path: None,
+            allowlist_path: None,
+            custom_decoders_dir: None,
+            use_os_keychain: true,
+            enable_inspector: true,
+            inspector_port: DEFAULT_INSPECTOR_PORT,
+            inspector_spa_router: None,
+        }
+    }
+}
+
+/// Shared runtime state held by the running `telporad` server.
+pub struct DaemonRuntime {
+    pub inspector: Inspector,
+    pub tunnels: TunnelManager,
+    pub store: Arc<DaemonStateStore>,
+    pub auth_token: String,
+    pub inspector_url: Option<String>,
+    pub log_path: PathBuf,
+    pub meta_path: PathBuf,
+    pub profiles_path: PathBuf,
+    pub credentials_path: PathBuf,
+    pub allowlist_path: PathBuf,
+    pub custom_decoders_dir: PathBuf,
+    pub oob_secret: Vec<u8>,
+    pub use_os_keychain: bool,
+    pub events_tx: broadcast::Sender<DaemonEvent>,
+    pub shutdown_tx: watch::Sender<bool>,
+    started_at_ms: i64,
+}
+
+impl DaemonRuntime {
+    /// Returns daemon uptime in seconds.
+    #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        u64::try_from(now_unix_ms().saturating_sub(self.started_at_ms).max(0) / 1000).unwrap_or(0)
+    }
+
+    /// Builds a live health snapshot.
+    #[must_use]
+    pub fn health(&self) -> DaemonHealthResponse {
+        let active_profile = ProfileStore::load(&self.profiles_path)
+            .ok()
+            .and_then(|s| s.active_name().map(str::to_owned));
+        DaemonHealthResponse {
+            ok: true,
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            uptime_secs: self.uptime_secs(),
+            active_tunnels: self.tunnels.active_count(),
+            total_tunnels: self.tunnels.list().len(),
+            inspector_url: self.inspector_url.clone(),
+            log_path: self.log_path.display().to_string(),
+            active_profile,
+        }
+    }
+
+    /// Subscribes to the unified [`DaemonEvent`] push bus.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn keychain(&self) -> Keychain {
+        if self.use_os_keychain {
+            Keychain::default_system()
+                .unwrap_or_else(|_| Keychain::file_only(&self.credentials_path))
+        } else {
+            Keychain::file_only(&self.credentials_path)
+        }
+    }
+
+    fn build_profile_records(&self, store: &ProfileStore) -> Vec<ProfileRecord> {
+        let active_name = store.active_name().map(str::to_owned);
+        let kc = self.keychain();
+        store
+            .list()
+            .into_iter()
+            .map(|p| {
+                let interactive_ok = kc
+                    .resolve_token_with_env(p, TokenSlot::Interactive, |_| None)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let mcp_ok = kc
+                    .resolve_token_with_env(p, TokenSlot::Mcp, |_| None)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                ProfileRecord {
+                    name: p.name.clone(),
+                    server_url: p.server_url.clone(),
+                    edition: p.edition,
+                    workspace_id: p.workspace_id.map(|u| u.to_string()),
+                    default_region: p.default_region.clone(),
+                    token_ref: p.token_ref.clone(),
+                    active: active_name.as_deref() == Some(p.name.as_str()),
+                    interactive_token_configured: interactive_ok,
+                    mcp_token_configured: mcp_ok,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Handle to a running `telporad` instance.
+pub struct DaemonServerHandle {
+    pub runtime: Arc<DaemonRuntime>,
+    pub metadata: DaemonMetadata,
+    inspector_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    server_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    bridge_tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl DaemonServerHandle {
+    /// Boots `telporad`, recovers Vite journals, hydrates persisted rules/traffic, binds the
+    /// authenticated IPC listener, starts the optional Local Web Inspector, and writes `telporad.json`.
+    pub async fn start(options: DaemonStartOptions) -> Result<Self, String> {
+        let dir = match options.daemon_dir {
+            Some(d) => d,
+            None => daemon_dir()?,
+        };
+        ensure_private_dir(&dir)?;
+
+        let meta_path = dir.join("telporad.json");
+        let state_path = dir.join("state.json");
+        let vite_journal_path = dir.join("vite-hot-journal.json");
+        let log_path = dir.join("logs").join("telporad.log");
+
+        // Recover any Vite `public/hot` files left rewritten by a previous crash.
+        let recovered = recover_vite_hot_journal(&vite_journal_path);
+        if recovered > 0 {
+            append_log_to(
+                &log_path,
+                "INFO",
+                &format!("Recovered {recovered} Vite public/hot file(s) from crash journal"),
+            );
+        }
+
+        let profiles_path = options
+            .profiles_path
+            .or_else(|| ProfileStore::default_path().ok())
+            .unwrap_or_else(|| dir.join("profiles.toml"));
+        let credentials_path = options
+            .credentials_path
+            .or_else(|| FileFallback::default_path().ok())
+            .unwrap_or_else(|| dir.join("credentials.toml"));
+        let allowlist_path = options
+            .allowlist_path
+            .or_else(|| McpPortPolicy::default_path().ok())
+            .unwrap_or_else(|| dir.join("mcp-allowlist.toml"));
+        let custom_decoders_dir = options
+            .custom_decoders_dir
+            .or_else(|| DecoderRegistry::default_custom_dir().ok())
+            .unwrap_or_else(|| dir.join("decoders"));
+
+        let oob_secret_path = allowlist_path
+            .parent()
+            .unwrap_or(&dir)
+            .join("mcp-oob.secret");
+        let oob_secret = load_or_create_oob_secret(&oob_secret_path);
+
+        let mut decoders = DecoderRegistry::with_builtins();
+        let _ = decoders.load_toml_dir(&custom_decoders_dir);
+        let inspector = Inspector::with_decoders(DEFAULT_INSPECTOR_CAPACITY, decoders);
+
+        let store = Arc::new(DaemonStateStore::load(&state_path)?);
+        store.hydrate_inspector(&inspector);
+
+        let tunnels = TunnelManager::new(
+            inspector.clone(),
+            TunnelManagerPaths {
+                profiles_path: profiles_path.clone(),
+                credentials_path: credentials_path.clone(),
+                allowlist_path: allowlist_path.clone(),
+                oob_secret: oob_secret.clone(),
+                vite_journal_path,
+                use_os_keychain: options.use_os_keychain,
+            },
+        );
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let (inspector_url, inspector_task) = if options.enable_inspector {
+            let bind_addr = format!("127.0.0.1:{}", options.inspector_port);
+            match TcpListener::bind(&bind_addr)
+                .await
+                .or(TcpListener::bind("127.0.0.1:0").await)
+            {
+                Ok(listener) => {
+                    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+                    let mut router = inspector.router(None);
+                    if let Some(spa) = options.inspector_spa_router {
+                        router = router.merge(spa);
+                    }
+                    let mut insp_shutdown = shutdown_tx.subscribe();
+                    let task = tokio::spawn(async move {
+                        let _ = axum::serve(listener, router)
+                            .with_graceful_shutdown(async move {
+                                while insp_shutdown.changed().await.is_ok() {
+                                    if *insp_shutdown.borrow() {
+                                        break;
+                                    }
+                                }
+                            })
+                            .await;
+                    });
+                    (Some(format!("http://{addr}")), Some(task))
+                }
+                Err(err) => {
+                    append_log_to(
+                        &log_path,
+                        "WARN",
+                        &format!("Failed starting Local Web Inspector: {err}"),
+                    );
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        let auth_token = generate_hex_secret(32);
+        let (events_tx, _) = broadcast::channel(512);
+        let started_at_ms = now_unix_ms();
+
+        let runtime = Arc::new(DaemonRuntime {
+            inspector: inspector.clone(),
+            tunnels: tunnels.clone(),
+            store,
+            auth_token: auth_token.clone(),
+            inspector_url: inspector_url.clone(),
+            log_path: log_path.clone(),
+            meta_path: meta_path.clone(),
+            profiles_path,
+            credentials_path,
+            allowlist_path,
+            custom_decoders_dir,
+            oob_secret,
+            use_os_keychain: options.use_os_keychain,
+            events_tx: events_tx.clone(),
+            shutdown_tx,
+            started_at_ms,
+        });
+
+        // Bridge TunnelManager and Inspector events into the unified zero-polling DaemonEvent bus.
+        let mut bridge_tasks = Vec::new();
+        {
+            let mut rx = tunnels.subscribe();
+            let tx = events_tx.clone();
+            let log_p = log_path.clone();
+            bridge_tasks.push(tokio::spawn(async move {
+                while let Ok(evt) = rx.recv().await {
+                    match &evt {
+                        TunnelManagerEvent::Disconnected { name, reason, .. } => {
+                            append_log_to(
+                                &log_p,
+                                "WARN",
+                                &format!("Tunnel '{name}' disconnected: {reason}"),
+                            );
+                        }
+                        TunnelManagerEvent::Error { name, message, .. } => {
+                            append_log_to(
+                                &log_p,
+                                "ERROR",
+                                &format!("Tunnel '{name}' error: {message}"),
+                            );
+                        }
+                        TunnelManagerEvent::Updated { .. } => {}
+                    }
+                    let _ = tx.send(DaemonEvent::Tunnel(evt));
+                }
+            }));
+        }
+        {
+            let mut rx = inspector.subscribe_events();
+            let tx = events_tx.clone();
+            bridge_tasks.push(tokio::spawn(async move {
+                while let Ok(evt) = rx.recv().await {
+                    let _ = tx.send(DaemonEvent::Inspector(evt));
+                }
+            }));
+        }
+
+        let router = build_daemon_router(Arc::clone(&runtime));
+
+        #[cfg(unix)]
+        let (metadata, server_task) = {
+            use std::os::unix::fs::PermissionsExt;
+            let sock = socket_path_in(&dir);
+            if let Some(parent) = sock.parent() {
+                ensure_private_dir(parent)?;
+            }
+            if sock.exists() {
+                if DaemonClient::try_connect_in(&dir)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return Err("Another telporad instance is already running.".to_owned());
+                }
+                let _ = fs::remove_file(&sock);
+            }
+
+            let listener = tokio::net::UnixListener::bind(&sock)
+                .map_err(|e| format!("Failed binding daemon socket {}: {e}", sock.display()))?;
+            fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Failed securing daemon socket permissions: {e}"))?;
+
+            let metadata = DaemonMetadata {
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                started_at_ms,
+                socket_path: Some(sock.display().to_string()),
+                bind_addr: None,
+                inspector_url: inspector_url.clone(),
+                auth_token,
+            };
+
+            let meta_bytes = serde_json::to_vec_pretty(&metadata).map_err(|e| e.to_string())?;
+            write_private_file_atomic(&meta_path, &meta_bytes)?;
+
+            let server_task = tokio::spawn(async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        while shutdown_rx.changed().await.is_ok() {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+            });
+
+            (metadata, server_task)
+        };
+
+        #[cfg(not(unix))]
+        let (metadata, server_task) = {
+            if DaemonClient::try_connect_in(&dir)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return Err("Another telporad instance is already running.".to_owned());
+            }
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("Failed binding local daemon loopback port: {e}"))?;
+            let addr = listener.local_addr().map_err(|e| e.to_string())?;
+
+            let metadata = DaemonMetadata {
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                started_at_ms,
+                socket_path: None,
+                bind_addr: Some(addr.to_string()),
+                inspector_url: inspector_url.clone(),
+                auth_token,
+            };
+
+            let meta_bytes = serde_json::to_vec_pretty(&metadata).map_err(|e| e.to_string())?;
+            write_private_file_atomic(&meta_path, &meta_bytes)?;
+
+            let server_task = tokio::spawn(async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        while shutdown_rx.changed().await.is_ok() {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+            });
+
+            (metadata, server_task)
+        };
+
+        append_log_to(
+            &log_path,
+            "INFO",
+            &format!(
+                "telporad started (pid={}, inspector={})",
+                metadata.pid,
+                metadata.inspector_url.as_deref().unwrap_or("disabled")
+            ),
+        );
+
+        Ok(Self {
+            runtime,
+            metadata,
+            inspector_task: tokio::sync::Mutex::new(inspector_task),
+            server_task: tokio::sync::Mutex::new(Some(server_task)),
+            bridge_tasks: std::sync::Mutex::new(bridge_tasks),
+        })
+    }
+
+    /// Blocks until `SIGINT`, `SIGTERM`, or `/v1/shutdown` is triggered, then shuts down cleanly.
+    pub async fn wait_until_shutdown(self) {
+        let mut shutdown_rx = self.runtime.shutdown_tx.subscribe();
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminate => {}
+            () = async {
+                while shutdown_rx.changed().await.is_ok() {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            } => {}
+        }
+
+        self.shutdown().await;
+    }
+
+    /// Persists full state, releases paused breakpoints, stops all tunnels, and removes socket/metadata.
+    pub async fn shutdown(&self) {
+        let _ = self.runtime.events_tx.send(DaemonEvent::Shutdown);
+        let _ = self.runtime.shutdown_tx.send(true);
+        self.runtime.inspector.breakpoints().release_all();
+        let _ = self
+            .runtime
+            .store
+            .persist_full_snapshot(&self.runtime.inspector);
+        self.runtime.tunnels.stop_all();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let bridges: Vec<JoinHandle<()>> = {
+            let mut guard = self.bridge_tasks.lock().expect("bridge tasks lock");
+            std::mem::take(&mut *guard)
+        };
+        for task in bridges {
+            task.abort();
+        }
+        if let Some(task) = self.server_task.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+        if let Some(task) = self.inspector_task.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+        cleanup_daemon_files(&self.runtime.meta_path, self.metadata.pid);
+        append_log_to(&self.runtime.log_path, "INFO", "telporad shut down cleanly");
+    }
+}
+
+fn cleanup_daemon_files(meta_path: &std::path::Path, expected_pid: u32) {
+    if let Ok(raw) = fs::read_to_string(meta_path)
+        && let Ok(meta) = serde_json::from_str::<DaemonMetadata>(&raw)
+        && meta.pid == expected_pid
+    {
+        let _ = fs::remove_file(meta_path);
+        if let Some(sp) = meta.socket_path {
+            let _ = fs::remove_file(sp);
+        }
+    }
+}
+
+fn build_daemon_router(runtime: Arc<DaemonRuntime>) -> Router {
+    Router::new()
+        .route("/v1/health", get(api_health))
+        .route("/v1/shutdown", post(api_shutdown))
+        .route("/v1/events", get(api_events_ws))
+        // Profiles
+        .route(
+            "/v1/profiles",
+            get(api_profiles_list).post(api_profiles_save),
+        )
+        .route("/v1/profiles/active", get(api_profiles_active))
+        .route("/v1/profiles/{name}/select", post(api_profiles_select))
+        .route("/v1/profiles/{name}", delete(api_profiles_delete))
+        // Tunnels
+        .route("/v1/tunnels", get(api_tunnels_list))
+        .route("/v1/tunnels/http", post(api_tunnels_start_http))
+        .route("/v1/tunnels/tcp", post(api_tunnels_start_tcp))
+        .route("/v1/tunnels/static", post(api_tunnels_start_static))
+        .route("/v1/tunnels/stack", post(api_tunnels_start_stack))
+        .route("/v1/tunnels/{id}", delete(api_tunnels_stop))
+        .route("/v1/tunnels/stop-query", post(api_tunnels_stop_query))
+        .route("/v1/tunnels/stop-all", post(api_tunnels_stop_all))
+        // Inspector
+        .route(
+            "/v1/inspector/entries",
+            get(api_inspector_list).delete(api_inspector_clear),
+        )
+        .route("/v1/inspector/entries/{id}", get(api_inspector_get))
+        .route(
+            "/v1/inspector/entries/{id}/replay",
+            post(api_inspector_replay),
+        )
+        .route(
+            "/v1/inspector/entries/replay-modified",
+            post(api_inspector_replay_modified),
+        )
+        .route(
+            "/v1/inspector/entries/{id}/export",
+            get(api_inspector_export),
+        )
+        .route("/v1/inspector/diff", post(api_inspector_diff))
+        .route(
+            "/v1/inspector/capture",
+            get(api_inspector_paused_captures).post(api_inspector_set_capture_paused),
+        )
+        .route("/v1/inspector/stats", get(api_inspector_stats))
+        // Breakpoints
+        .route(
+            "/v1/breakpoints",
+            get(api_breakpoints_list).post(api_breakpoints_upsert),
+        )
+        .route("/v1/breakpoints/{id}", delete(api_breakpoints_delete))
+        .route("/v1/breakpoints/paused", get(api_breakpoints_paused))
+        .route(
+            "/v1/breakpoints/paused/{id}/resolve",
+            post(api_breakpoints_resolve),
+        )
+        // Mocks
+        .route("/v1/mocks", get(api_mocks_list).post(api_mocks_upsert))
+        .route("/v1/mocks/{id}", delete(api_mocks_delete))
+        // Decoders
+        .route(
+            "/v1/decoders",
+            get(api_decoders_list).post(api_decoders_save),
+        )
+        .route("/v1/decoders/{name}", delete(api_decoders_delete))
+        .route("/v1/decoders/test", post(api_decoders_test))
+        .route("/v1/decoders/reload", post(api_decoders_reload))
+        // Discovery & MCP Policy
+        .route("/v1/services/discover", get(api_services_discover))
+        .route("/v1/mcp/policy", get(api_mcp_policy_get))
+        .route("/v1/mcp/policy/confirm", post(api_mcp_policy_confirm))
+        .route("/v1/mcp/policy/{port}", delete(api_mcp_policy_revoke))
+        // Multi-Stack Registry & 3-Tier Preset Library (D20)
+        .route("/v1/stacks", get(api_stacks_list).post(api_stacks_save))
+        .route("/v1/stacks/detect", post(api_stacks_detect))
+        .route("/v1/stacks/link", post(api_stacks_link))
+        .route("/v1/stacks/{id}", delete(api_stacks_delete))
+        .route("/v1/stacks/{id}/start", post(api_stacks_start))
+        .route("/v1/stacks/{id}/stop", post(api_stacks_stop))
+        .route("/v1/stacks/{id}/health", get(api_stacks_health))
+        .route("/v1/stacks/{id}/env", get(api_stacks_env))
+        .route("/v1/presets", get(api_presets_list).post(api_presets_save))
+        .route(
+            "/v1/presets/{id}",
+            patch(api_presets_update).delete(api_presets_delete),
+        )
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&runtime),
+            verify_daemon_token,
+        ))
+        .with_state(runtime)
+}
+
+async fn verify_daemon_token(
+    State(runtime): State<Arc<DaemonRuntime>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let provided = req
+        .headers()
+        .get(HEADER_DAEMON_TOKEN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ok: bool = provided
+        .as_bytes()
+        .ct_eq(runtime.auth_token.as_bytes())
+        .into();
+    if !ok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "unauthorized daemon IPC token" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn api_health(State(rt): State<Arc<DaemonRuntime>>) -> Json<DaemonHealthResponse> {
+    Json(rt.health())
+}
+
+async fn api_shutdown(State(rt): State<Arc<DaemonRuntime>>) -> Json<OkResponse> {
+    let _ = rt.shutdown_tx.send(true);
+    Json(OkResponse { ok: true })
+}
+
+async fn api_events_ws(ws: WebSocketUpgrade, State(rt): State<Arc<DaemonRuntime>>) -> Response {
+    ws.on_upgrade(move |socket| pump_events_ws(socket, rt))
+}
+
+async fn pump_events_ws(mut socket: WebSocket, rt: Arc<DaemonRuntime>) {
+    let mut rx = rt.subscribe();
+    while let Ok(evt) = rx.recv().await {
+        let is_shutdown = matches!(evt, DaemonEvent::Shutdown);
+        if let Ok(text) = serde_json::to_string(&evt)
+            && socket.send(Message::Text(text.into())).await.is_err()
+        {
+            break;
+        }
+        if is_shutdown {
+            break;
+        }
+    }
+}
+
+async fn api_profiles_list(State(rt): State<Arc<DaemonRuntime>>) -> Response {
+    match ProfileStore::load(&rt.profiles_path) {
+        Ok(store) => Json(rt.build_profile_records(&store)).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_profiles_active(State(rt): State<Arc<DaemonRuntime>>) -> Response {
+    let store = match ProfileStore::load(&rt.profiles_path) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let profile = match store.resolve(None) {
+        Ok(p) => p.clone(),
+        Err(e) => return err_json(StatusCode::NOT_FOUND, e.to_string()),
+    };
+    let records = rt.build_profile_records(&store);
+    let record = records
+        .into_iter()
+        .find(|r| r.name == profile.name)
+        .unwrap_or(ProfileRecord {
+            name: profile.name.clone(),
+            server_url: profile.server_url.clone(),
+            edition: profile.edition,
+            workspace_id: profile.workspace_id.map(|u| u.to_string()),
+            default_region: profile.default_region.clone(),
+            token_ref: profile.token_ref.clone(),
+            active: true,
+            interactive_token_configured: false,
+            mcp_token_configured: false,
+        });
+
+    let Ok(disco) = DiscoveryClient::new() else {
+        return err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed initializing discovery HTTP client".into(),
+        );
+    };
+    match disco.capabilities(&profile.server_url).await {
+        Ok(caps) => {
+            let token = rt
+                .keychain()
+                .resolve_token(&profile, TokenSlot::Interactive, &profile.server_url)
+                .ok()
+                .flatten();
+            let whoami = if let Some(tok) = token {
+                disco.whoami(&profile, &tok).await.ok()
+            } else {
+                None
+            };
+            Json(ProfileSnapshot {
+                profile: record,
+                capabilities: Some(caps),
+                whoami,
+                reachable: true,
+                error: None,
+            })
+            .into_response()
+        }
+        Err(e) => Json(ProfileSnapshot {
+            profile: record,
+            capabilities: None,
+            whoami: None,
+            reachable: false,
+            error: Some(e.to_string()),
+        })
+        .into_response(),
+    }
+}
+
+async fn api_profiles_save(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<SaveProfileRequest>,
+) -> Response {
+    let workspace_id = match req
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match Uuid::parse_str(raw) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!("workspace_id '{raw}' must be a valid UUID"),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let profile = match Profile::new(
+        req.name.trim().to_ascii_lowercase(),
+        &req.server_url,
+        req.edition,
+        workspace_id,
+        req.default_region,
+    ) {
+        Ok(p) => p,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    let mut store = match ProfileStore::load(&rt.profiles_path) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = store.upsert(profile.clone()) {
+        return err_json(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    if let Err(e) = store.save() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let active = store.active_name().map(str::to_owned);
+    let _ = rt.events_tx.send(DaemonEvent::ProfileChanged {
+        active_profile: active,
+    });
+    let records = rt.build_profile_records(&store);
+    match records.into_iter().find(|r| r.name == profile.name) {
+        Some(rec) => Json(rec).into_response(),
+        None => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "profile missing after save".into(),
+        ),
+    }
+}
+
+async fn api_profiles_select(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let mut store = match ProfileStore::load(&rt.profiles_path) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = store.set_active(&name) {
+        return err_json(StatusCode::NOT_FOUND, e.to_string());
+    }
+    if let Err(e) = store.save() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let _ = rt.events_tx.send(DaemonEvent::ProfileChanged {
+        active_profile: Some(name),
+    });
+    api_profiles_active(State(rt)).await
+}
+
+async fn api_profiles_delete(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let mut store = match ProfileStore::load(&rt.profiles_path) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if store.list().len() <= 1 {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "cannot delete the last remaining profile".into(),
+        );
+    }
+    if store.remove(&name).is_none() {
+        return err_json(StatusCode::NOT_FOUND, format!("profile '{name}' not found"));
+    }
+    if let Err(e) = store.save() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let _ = rt.events_tx.send(DaemonEvent::ProfileChanged {
+        active_profile: store.active_name().map(str::to_owned),
+    });
+    Json(OkResponse { ok: true }).into_response()
+}
+
+async fn api_tunnels_list(
+    State(rt): State<Arc<DaemonRuntime>>,
+) -> Json<Vec<ManagedTunnelSnapshot>> {
+    Json(rt.tunnels.list())
+}
+
+async fn api_tunnels_start_http(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<StartHttpTunnelRequest>,
+) -> Response {
+    match rt.tunnels.start_http(req).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_tunnels_start_tcp(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<StartTcpTunnelRequest>,
+) -> Response {
+    match rt.tunnels.start_tcp(req).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_tunnels_start_static(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<StartStaticFolderRequest>,
+) -> Response {
+    match rt.tunnels.start_static_folder(req).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_tunnels_start_stack(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(mut req): Json<StartStackRequest>,
+) -> Response {
+    // Auto-register file-backed CLI `telpora up` stacks into SavedStack registry so Desktop
+    // sees them live immediately (D20).
+    if req.stack_id.is_none()
+        && let Some(ref fp) = req.file_path
+        && let Ok(raw_toml) = req.config.to_toml_string()
+    {
+        let stack_name = if req.name.trim().is_empty() {
+            req.config
+                .name
+                .clone()
+                .unwrap_or_else(|| "stack".to_owned())
+        } else {
+            req.name.clone()
+        };
+        let candidate = SavedStack {
+            id: format!("stkreg_{}", Uuid::new_v4().simple()),
+            name: stack_name,
+            description: format!("Linked to {fp}"),
+            toml: raw_toml,
+            file_path: Some(fp.clone()),
+            profile: req.profile.clone().or_else(|| req.config.profile.clone()),
+            preset_slug: None,
+            updated_at_ms: now_unix_ms(),
+        };
+        if let Ok(saved) = rt.store.upsert_saved_stack(candidate) {
+            req.stack_id = Some(saved.id);
+            let _ = rt.events_tx.send(DaemonEvent::StacksChanged);
+        }
+    }
+
+    match rt.tunnels.start_stack(req).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_tunnels_stop(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<OkResponse> {
+    Json(OkResponse {
+        ok: rt.tunnels.stop(&id),
+    })
+}
+
+async fn api_tunnels_stop_query(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<StopByQueryRequest>,
+) -> Json<StopByQueryResponse> {
+    let tunnel = rt.tunnels.stop_by_query(&req.query);
+    Json(StopByQueryResponse {
+        stopped: tunnel.is_some(),
+        tunnel,
+    })
+}
+
+async fn api_tunnels_stop_all(State(rt): State<Arc<DaemonRuntime>>) -> Json<OkResponse> {
+    rt.tunnels.stop_all();
+    Json(OkResponse { ok: true })
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ClearQuery {
+    #[serde(default)]
+    tunnel: Option<String>,
+}
+
+async fn api_inspector_list(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Query(filter): Query<EntryFilter>,
+) -> Json<Vec<CapturedExchange>> {
+    Json(rt.inspector.list_filtered(&filter))
+}
+
+async fn api_inspector_clear(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Query(q): Query<ClearQuery>,
+) -> Json<OkResponse> {
+    if let Some(scope) = q.tunnel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        rt.inspector.clear_tunnel(scope);
+    } else {
+        rt.inspector.clear();
+    }
+    Json(OkResponse { ok: true })
+}
+
+async fn api_inspector_get(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Response {
+    match rt.inspector.get(id) {
+        Some(entry) => Json(entry).into_response(),
+        None => err_json(StatusCode::NOT_FOUND, "entry not found".into()),
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ReplayBody {
+    #[serde(default)]
+    target: Option<String>,
+}
+
+async fn api_inspector_replay(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<Uuid>,
+    body: Option<Json<ReplayBody>>,
+) -> Response {
+    let explicit_target = body.and_then(|Json(b)| b.target);
+    let target = explicit_target.or_else(|| {
+        let entry = rt.inspector.get(id)?;
+        rt.tunnels
+            .list()
+            .into_iter()
+            .find(|t| t.scope_key == entry.effective_scope())
+            .map(|t| t.local_target)
+    });
+    let Some(target) = target else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "missing replay target and no matching active tunnel found".into(),
+        );
+    };
+    match rt.inspector.replay(id, &target).await {
+        Ok(entry) => Json(entry).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_inspector_replay_modified(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(payload): Json<ReplayModifiedPayload>,
+) -> Response {
+    match rt.inspector.replay_modified(payload).await {
+        Ok(entry) => Json(entry).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ExportQuery {
+    #[serde(default = "default_curl")]
+    format: String,
+}
+
+fn default_curl() -> String {
+    "curl".to_owned()
+}
+
+async fn api_inspector_export(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Query(q): Query<ExportQuery>,
+) -> Response {
+    let Some(entry) = rt.inspector.get(id) else {
+        return err_json(StatusCode::NOT_FOUND, "entry not found".into());
+    };
+    match export_entry(&entry, &q.format) {
+        Ok((content_type, body)) => Json(ExportResponse {
+            content_type: content_type.to_owned(),
+            body,
+        })
+        .into_response(),
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_inspector_diff(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<DiffRequest>,
+) -> Response {
+    match rt.inspector.diff(req.left_id, req.right_id) {
+        Ok(diff) => Json::<EntryDiffResult>(diff).into_response(),
+        Err(e) => err_json(StatusCode::NOT_FOUND, e.to_string()),
+    }
+}
+
+async fn api_inspector_paused_captures(
+    State(rt): State<Arc<DaemonRuntime>>,
+) -> Json<PausedCapturesResponse> {
+    Json(PausedCapturesResponse {
+        paused_scopes: rt.inspector.list_paused_capture_scopes(),
+    })
+}
+
+async fn api_inspector_set_capture_paused(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<CaptureToggleRequest>,
+) -> Json<PausedCapturesResponse> {
+    let paused_scopes = rt.inspector.set_capture_paused(&req.scope_key, req.paused);
+    Json(PausedCapturesResponse { paused_scopes })
+}
+
+async fn api_inspector_stats(State(rt): State<Arc<DaemonRuntime>>) -> Json<TrafficStats> {
+    Json(rt.inspector.stats())
+}
+
+async fn api_breakpoints_list(State(rt): State<Arc<DaemonRuntime>>) -> Json<Vec<BreakpointRule>> {
+    Json(rt.inspector.breakpoints().list_rules())
+}
+
+async fn api_breakpoints_upsert(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(rule): Json<BreakpointRule>,
+) -> Json<BreakpointRule> {
+    let saved = rt.inspector.breakpoints().upsert_rule(rule);
+    let _ = rt.store.persist_rules(&rt.inspector);
+    let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
+    Json(saved)
+}
+
+async fn api_breakpoints_delete(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<OkResponse> {
+    let ok = rt.inspector.breakpoints().delete_rule(&id);
+    if ok {
+        let _ = rt.store.persist_rules(&rt.inspector);
+        let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
+    }
+    Json(OkResponse { ok })
+}
+
+async fn api_breakpoints_paused(State(rt): State<Arc<DaemonRuntime>>) -> Json<Vec<PausedRequest>> {
+    Json(rt.inspector.breakpoints().list_paused())
+}
+
+async fn api_breakpoints_resolve(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ResolveBreakpointRequest>,
+) -> Response {
+    if rt.inspector.breakpoints().resolve(&id, req.resolution) {
+        rt.inspector.emit_breakpoint_resolved(id);
+        Json(OkResponse { ok: true }).into_response()
+    } else {
+        err_json(StatusCode::NOT_FOUND, "paused request not found".into())
+    }
+}
+
+async fn api_mocks_list(State(rt): State<Arc<DaemonRuntime>>) -> Json<Vec<MockRule>> {
+    Json(rt.inspector.mocks().list())
+}
+
+async fn api_mocks_upsert(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(rule): Json<MockRule>,
+) -> Json<MockRule> {
+    let saved = rt.inspector.mocks().upsert(rule);
+    let _ = rt.store.persist_rules(&rt.inspector);
+    let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
+    Json(saved)
+}
+
+async fn api_mocks_delete(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<OkResponse> {
+    let ok = rt.inspector.mocks().delete(&id);
+    if ok {
+        let _ = rt.store.persist_rules(&rt.inspector);
+        let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
+    }
+    Json(OkResponse { ok })
+}
+
+async fn api_decoders_list(State(rt): State<Arc<DaemonRuntime>>) -> Json<Vec<DecoderSummary>> {
+    let reg = rt.inspector.decoders();
+    Json(reg.summaries(Some(&rt.custom_decoders_dir)))
+}
+
+async fn api_decoders_save(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<DecoderSaveRequest>,
+) -> Response {
+    if let Err(e) =
+        DecoderRegistry::save_custom_to_dir(&rt.custom_decoders_dir, &req.name, &req.raw_toml)
+    {
+        return err_json(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    reload_decoders_inner(&rt);
+    Json(
+        rt.inspector
+            .decoders()
+            .summaries(Some(&rt.custom_decoders_dir)),
+    )
+    .into_response()
+}
+
+async fn api_decoders_delete(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    match DecoderRegistry::delete_custom_from_dir(&rt.custom_decoders_dir, &name) {
+        Ok(deleted) => {
+            reload_decoders_inner(&rt);
+            Json(OkResponse { ok: deleted }).into_response()
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn api_decoders_test(Json(req): Json<DecoderTestRequest>) -> Response {
+    let mut reg = DecoderRegistry::empty();
+    if let Err(e) = reg.load_toml_str(&req.raw_toml) {
+        return err_json(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let decoded = reg.decode_with_path(&req.path, &req.headers, req.body.as_bytes());
+    Json(serde_json::json!({ "matched": decoded.is_some(), "decoded": decoded })).into_response()
+}
+
+async fn api_decoders_reload(State(rt): State<Arc<DaemonRuntime>>) -> Json<OkResponse> {
+    reload_decoders_inner(&rt);
+    Json(OkResponse { ok: true })
+}
+
+fn reload_decoders_inner(rt: &DaemonRuntime) {
+    let mut reg = DecoderRegistry::with_builtins();
+    let _ = reg.load_toml_dir(&rt.custom_decoders_dir);
+    rt.inspector.reload_decoders(reg);
+    let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
+}
+
+async fn api_services_discover() -> Json<Vec<DiscoveredService>> {
+    Json(discover_local_services(&[]).await)
+}
+
+async fn api_mcp_policy_get(State(rt): State<Arc<DaemonRuntime>>) -> Response {
+    match read_mcp_policy_snapshot(&rt) {
+        Ok(snap) => Json(snap).into_response(),
+        Err(msg) => err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+async fn api_mcp_policy_confirm(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<ConfirmMcpPortRequest>,
+) -> Response {
+    if let Err(e) = McpPortPolicy::reject_project_config(&rt.allowlist_path) {
+        return err_json(StatusCode::FORBIDDEN, e.to_string());
+    }
+    if !is_hard_blocked_port(req.port) {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            format!("port {} is not in the hard-blocked list", req.port),
+        );
+    }
+    let expected = format!("ALLOW PORT {}", req.port);
+    if req.confirmation_phrase.trim() != expected {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            format!("out-of-band confirmation phrase mismatch; expected '{expected}'"),
+        );
+    }
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0);
+    let reason = if req.reason.trim().is_empty() {
+        "User confirmed via Telpora".to_owned()
+    } else {
+        req.reason.trim().to_owned()
+    };
+    let entry = PortAllowlistEntry::confirm(
+        req.port,
+        reason,
+        "telpora-human-oob",
+        now_unix,
+        &rt.oob_secret,
+    );
+    let mut policy = match McpPortPolicy::load(&rt.allowlist_path) {
+        Ok(p) => p,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    policy.add_confirmed_override(entry);
+    if let Err(e) = policy.save() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
+    api_mcp_policy_get(State(rt)).await
+}
+
+async fn api_mcp_policy_revoke(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(port): AxumPath<u16>,
+) -> Response {
+    let mut policy = match McpPortPolicy::load(&rt.allowlist_path) {
+        Ok(p) => p,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    policy.revoke(port);
+    if let Err(e) = policy.save() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
+    api_mcp_policy_get(State(rt)).await
+}
+
+fn read_mcp_policy_snapshot(rt: &DaemonRuntime) -> Result<McpPolicySnapshot, String> {
+    let policy = McpPortPolicy::load(&rt.allowlist_path).map_err(|e| e.to_string())?;
+    let overrides = policy
+        .verified_entries(&rt.oob_secret)
+        .into_iter()
+        .map(|e| McpPortOverrideView {
+            port: e.port,
+            reason: e.reason,
+            confirmed_at_unix: e.confirmed_at_unix,
+        })
+        .collect();
+    Ok(McpPolicySnapshot {
+        localhost_only: true,
+        default_ttl_minutes: u32::try_from(DEFAULT_MCP_TUNNEL_TTL_SECS / 60).unwrap_or(30),
+        hard_blocked_ports: HARD_BLOCKED_PORTS.to_vec(),
+        overrides,
+    })
+}
+
+fn err_json(status: StatusCode, message: String) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+// =============================================================================
+// Multi-Stack Registry & 3-Tier Preset Library Handlers (`D20`)
+// =============================================================================
+
+async fn api_stacks_list(State(rt): State<Arc<DaemonRuntime>>) -> Json<Vec<SavedStack>> {
+    Json(rt.store.list_saved_stacks())
+}
+
+async fn api_stacks_save(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<SaveStackRequest>,
+) -> Response {
+    let name = req.name.trim().to_owned();
+    if name.is_empty() {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "stack name must not be empty".to_owned(),
+        );
+    }
+    if let Err(e) = ProjectConfig::parse_toml(&req.toml) {
+        return err_json(StatusCode::BAD_REQUEST, e);
+    }
+
+    let file_path = req
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if req.write_to_disk
+        && let Some(ref fp) = file_path
+        && let Err(e) = fs::write(fp, &req.toml)
+    {
+        return err_json(StatusCode::BAD_REQUEST, format!("failed writing {fp}: {e}"));
+    }
+
+    let id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("stkreg_{}", Uuid::new_v4().simple()));
+
+    let record = SavedStack {
+        id,
+        name,
+        description: req.description.trim().to_owned(),
+        toml: req.toml,
+        file_path,
+        profile: req
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        preset_slug: req
+            .preset_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        updated_at_ms: now_unix_ms(),
+    };
+
+    match rt.store.upsert_saved_stack(record) {
+        Ok(saved) => {
+            let _ = rt.events_tx.send(DaemonEvent::StacksChanged);
+            Json(saved).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_stacks_link(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<LinkStackFileRequest>,
+) -> Response {
+    let path = PathBuf::from(req.file_path.trim());
+    let abs = fs::canonicalize(&path).unwrap_or(path);
+    let raw = match fs::read_to_string(&abs) {
+        Ok(c) => c,
+        Err(e) => {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                format!("failed reading {}: {e}", abs.display()),
+            );
+        }
+    };
+    let parsed = match ProjectConfig::parse_toml(&raw) {
+        Ok(cfg) => cfg,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+    let name = parsed
+        .name
+        .clone()
+        .or_else(|| {
+            abs.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "linked-stack".to_owned());
+
+    let record = SavedStack {
+        id: format!("stkreg_{}", Uuid::new_v4().simple()),
+        name,
+        description: format!("Linked to {}", abs.display()),
+        toml: raw,
+        file_path: Some(abs.display().to_string()),
+        profile: req.profile.or(parsed.profile),
+        preset_slug: None,
+        updated_at_ms: now_unix_ms(),
+    };
+
+    match rt.store.upsert_saved_stack(record) {
+        Ok(saved) => {
+            let _ = rt.events_tx.send(DaemonEvent::StacksChanged);
+            Json(saved).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_stacks_detect(Json(req): Json<DetectFolderStackRequest>) -> Response {
+    let dir = PathBuf::from(req.folder_path.trim());
+    match detect_project_stack(&dir) {
+        Ok(detected) => Json(detected).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_stacks_delete(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Some(stack) = rt.store.find_saved_stack(&id) {
+        let _ = rt.tunnels.stop_by_stack_id(&stack.id);
+    }
+    match rt.store.delete_saved_stack(&id) {
+        Ok(ok) => {
+            if ok {
+                let _ = rt.events_tx.send(DaemonEvent::StacksChanged);
+            }
+            Json(OkResponse { ok }).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_stacks_start(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some(mut stack) = rt.store.find_saved_stack(&id) else {
+        return err_json(StatusCode::NOT_FOUND, format!("stack '{id}' not found"));
+    };
+
+    // If linked to a file on disk, reload freshest TOML content before starting.
+    let base_dir = if let Some(ref fp) = stack.file_path {
+        let p = PathBuf::from(fp);
+        if let Ok(disk_raw) = fs::read_to_string(&p) {
+            stack.toml = disk_raw;
+            stack.updated_at_ms = now_unix_ms();
+            let _ = rt.store.upsert_saved_stack(stack.clone());
+        }
+        p.parent().map(|parent| parent.display().to_string())
+    } else {
+        None
+    };
+
+    let config = match ProjectConfig::parse_toml(&stack.toml) {
+        Ok(c) => c,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+
+    // Stop any previous running instance of this stack before restarting cleanly.
+    let _ = rt.tunnels.stop_by_stack_id(&stack.id);
+
+    let req = StartStackRequest {
+        name: stack.name.clone(),
+        stack_id: Some(stack.id.clone()),
+        profile: stack.profile.clone().or_else(|| config.profile.clone()),
+        config,
+        base_dir,
+        file_path: stack.file_path.clone(),
+        edge_url: None,
+        no_inbox_replay: false,
+    };
+
+    match rt.tunnels.start_stack(req).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_stacks_stop(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let target_id = rt.store.find_saved_stack(&id).map(|s| s.id).unwrap_or(id);
+    Json(OkResponse {
+        ok: rt.tunnels.stop_by_stack_id(&target_id),
+    })
+    .into_response()
+}
+
+async fn api_stacks_health(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some(stack) = rt.store.find_saved_stack(&id) else {
+        return err_json(StatusCode::NOT_FOUND, format!("stack '{id}' not found"));
+    };
+    let config = match ProjectConfig::parse_toml(&stack.toml) {
+        Ok(c) => c,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+    let base_dir = stack
+        .file_path
+        .as_deref()
+        .and_then(|fp| PathBuf::from(fp).parent().map(PathBuf::from));
+    let health = probe_stack_targets(&config, base_dir.as_deref()).await;
+    Json(health).into_response()
+}
+
+async fn api_stacks_env(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some(stack) = rt.store.find_saved_stack(&id) else {
+        return err_json(StatusCode::NOT_FOUND, format!("stack '{id}' not found"));
+    };
+    let config = match ProjectConfig::parse_toml(&stack.toml) {
+        Ok(c) => c,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+    let Some(running) = rt.tunnels.find_by_stack_id(&stack.id) else {
+        return Json(StackEnvResponse {
+            env: String::new(),
+            running: false,
+        })
+        .into_response();
+    };
+    let env = format_stack_env_exports(&config, &running.public_urls);
+    Json(StackEnvResponse { env, running: true }).into_response()
+}
+
+fn resolve_cloud_profile(rt: &DaemonRuntime, profile_name: Option<&str>) -> Option<Profile> {
+    let store = ProfileStore::load(&rt.profiles_path).ok()?;
+    let profile = store.resolve(profile_name).ok()?.clone();
+    if profile.edition == telpora_protocol::Edition::Cloud {
+        Some(profile)
+    } else {
+        None
+    }
+}
+
+async fn api_presets_list(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Query(query): Query<ListPresetsQuery>,
+) -> Json<Vec<StackPresetRecord>> {
+    let local = rt.store.list_local_presets();
+    let mut remote_presets: Option<Vec<StackPresetRecord>> = None;
+
+    if let Some(profile) = resolve_cloud_profile(&rt, query.profile.as_deref()) {
+        let cache_key = format!("{}::{}", profile.server_url, profile.name);
+        let cached = rt.store.get_cached_remote_presets(&cache_key);
+        let cached_etag = if query.refresh {
+            None
+        } else {
+            cached.as_ref().and_then(|c| c.etag.as_deref())
+        };
+
+        let fetch_res =
+            match ControlPlaneApi::from_profile(&profile, &rt.keychain(), TokenSlot::Interactive) {
+                Ok(api) => api.fetch_presets(cached_etag).await,
+                Err(_) => {
+                    ControlPlaneApi::fetch_public_presets(&profile.server_url, cached_etag).await
+                }
+            };
+
+        match fetch_res {
+            Ok(PresetCatalogFetch::Updated { etag, presets }) => {
+                let _ = rt.store.set_cached_remote_presets(
+                    cache_key,
+                    CachedPresetCatalog {
+                        etag,
+                        presets: presets.clone(),
+                        fetched_at_ms: now_unix_ms(),
+                    },
+                );
+                remote_presets = Some(presets);
+            }
+            Ok(PresetCatalogFetch::NotModified) | Err(_) => {
+                if let Some(c) = cached {
+                    remote_presets = Some(c.presets);
+                }
+            }
+        }
+    }
+
+    Json(merge_presets(remote_presets.as_deref(), &local))
+}
+
+async fn api_presets_save(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<SavePresetRequest>,
+) -> Response {
+    let slug = match normalize_preset_slug(&req.slug) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+    let name = req.name.trim().to_owned();
+    if name.is_empty() {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "preset name must not be empty".to_owned(),
+        );
+    }
+    if let Err(e) = ProjectConfig::parse_preset_toml(&req.toml) {
+        return err_json(StatusCode::BAD_REQUEST, e);
+    }
+
+    match req.scope {
+        PresetScope::System => err_json(
+            StatusCode::FORBIDDEN,
+            "official system presets are managed in Cloud Admin Panel".to_owned(),
+        ),
+        PresetScope::Local => {
+            let id = req
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("prloc_{}", Uuid::new_v4().simple()));
+            let record = StackPresetRecord {
+                id,
+                slug,
+                scope: PresetScope::Local,
+                name,
+                description: req.description.trim().to_owned(),
+                category: req.category.trim().to_ascii_lowercase(),
+                tags: req.tags,
+                toml: req.toml,
+                is_featured: false,
+                sort_order: 100,
+                read_only: false,
+                updated_at: Some(now_unix_ms().to_string()),
+            };
+            match rt.store.upsert_local_preset(record) {
+                Ok(saved) => {
+                    let _ = rt.events_tx.send(DaemonEvent::PresetsChanged);
+                    Json(saved).into_response()
+                }
+                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        }
+        PresetScope::Workspace => {
+            let Some(profile) = resolve_cloud_profile(&rt, req.profile.as_deref()) else {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    "workspace presets require an active Telpora Cloud profile".to_owned(),
+                );
+            };
+            let api = match ControlPlaneApi::from_profile(
+                &profile,
+                &rt.keychain(),
+                TokenSlot::Interactive,
+            ) {
+                Ok(a) => a,
+                Err(e) => return err_json(StatusCode::UNAUTHORIZED, e),
+            };
+            let body = serde_json::json!({
+                "slug": slug,
+                "name": name,
+                "description": req.description.trim(),
+                "category": req.category.trim().to_ascii_lowercase(),
+                "tags": req.tags,
+                "toml": req.toml,
+            });
+            let res = if let Some(existing_id) =
+                req.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                api.update_workspace_preset(existing_id, &body).await
+            } else {
+                api.create_workspace_preset(&body).await
+            };
+            match res {
+                Ok(saved) => {
+                    // Bust ETag cache for this profile so next list reflects it immediately.
+                    let cache_key = format!("{}::{}", profile.server_url, profile.name);
+                    if let Some(mut c) = rt.store.get_cached_remote_presets(&cache_key) {
+                        c.etag = None;
+                        let _ = rt.store.set_cached_remote_presets(cache_key, c);
+                    }
+                    let _ = rt.events_tx.send(DaemonEvent::PresetsChanged);
+                    Json(saved).into_response()
+                }
+                Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+            }
+        }
+    }
+}
+
+async fn api_presets_update(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<SavePresetRequest>,
+) -> Response {
+    req.id = Some(id);
+    api_presets_save(State(rt), Json(req)).await
+}
+
+async fn api_presets_delete(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DeletePresetQuery>,
+) -> Response {
+    match query.scope.unwrap_or(PresetScope::Local) {
+        PresetScope::System => err_json(
+            StatusCode::FORBIDDEN,
+            "official system presets cannot be deleted locally".to_owned(),
+        ),
+        PresetScope::Local => match rt.store.delete_local_preset(&id) {
+            Ok(ok) => {
+                if ok {
+                    let _ = rt.events_tx.send(DaemonEvent::PresetsChanged);
+                }
+                Json(OkResponse { ok }).into_response()
+            }
+            Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+        PresetScope::Workspace => {
+            let Some(profile) = resolve_cloud_profile(&rt, query.profile.as_deref()) else {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    "workspace presets require an active Telpora Cloud profile".to_owned(),
+                );
+            };
+            let api = match ControlPlaneApi::from_profile(
+                &profile,
+                &rt.keychain(),
+                TokenSlot::Interactive,
+            ) {
+                Ok(a) => a,
+                Err(e) => return err_json(StatusCode::UNAUTHORIZED, e),
+            };
+            match api.delete_workspace_preset(&id).await {
+                Ok(_) => {
+                    let cache_key = format!("{}::{}", profile.server_url, profile.name);
+                    if let Some(mut c) = rt.store.get_cached_remote_presets(&cache_key) {
+                        c.etag = None;
+                        let _ = rt.store.set_cached_remote_presets(cache_key, c);
+                    }
+                    let _ = rt.events_tx.send(DaemonEvent::PresetsChanged);
+                    Json(OkResponse { ok: true }).into_response()
+                }
+                Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+            }
+        }
+    }
+}

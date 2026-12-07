@@ -56,6 +56,7 @@ impl Client for MockCloudEdgeControl {
                 extra: None,
             }],
             limits: Limits::default(),
+            update_notice: None,
             extra: None,
         }))
     }

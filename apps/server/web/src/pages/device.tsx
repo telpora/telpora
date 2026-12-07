@@ -137,7 +137,7 @@ export function DevicePage() {
     <div className="space-y-6">
       <PageHeader
         title="Device Login Approval"
-        description="Approve RFC 8628 CLI and Desktop login requests."
+        description="Approve pending CLI and Desktop sign-in requests."
       />
 
       <div className="rounded-2xl border border-border bg-card p-6">

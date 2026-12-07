@@ -1,6 +1,7 @@
 import { formatDuration, formatTime, methodBadgeClass, statusBadgeClass } from "../format";
-import { BoltIcon, TerminalIcon } from "../icons";
+import { TerminalIcon } from "../icons";
 import type { CapturedRequest } from "../types";
+import { WebhookBadge } from "./webhook-badge";
 
 interface RequestListProps {
   requests: CapturedRequest[];
@@ -27,8 +28,8 @@ export function RequestList({
           </p>
           <p class="max-w-[260px] text-xs leading-relaxed text-muted-foreground">
             {totalCount === 0
-              ? "HTTP traffic forwarded through your local Telpora tunnel appears here in real time."
-              : "Adjust your search query or method/status filters to see captured requests."}
+              ? "HTTP, WebSocket, and SSE traffic forwarded through your Telpora daemon appears here in real time."
+              : "Adjust your search query or scope/method/status filters to see captured requests."}
           </p>
         </div>
       </div>
@@ -49,18 +50,31 @@ export function RequestList({
             aria-selected={selected}
             onClick={() => onSelect(req.id)}
             class={`group flex w-full flex-col gap-1.5 px-3.5 py-2.5 text-left transition-colors focus:outline-none ${
-              selected
-                ? "bg-[var(--brand-accent-soft)]"
-                : "hover:bg-accent/70"
+              selected ? "bg-[var(--brand-accent-soft)]" : "hover:bg-accent/70"
             }`}
           >
             <div class="flex items-center justify-between gap-2">
-              <div class="flex min-w-0 items-center gap-2">
+              <div class="flex min-w-0 items-center gap-1.5">
                 <span
                   class={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide ${methodBadgeClass(req.method)}`}
                 >
                   {req.method}
                 </span>
+                {req.kind === "web_socket" && (
+                  <span class="shrink-0 rounded-md bg-blue-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-blue-700 dark:text-blue-400">
+                    WS
+                  </span>
+                )}
+                {req.kind === "sse" && (
+                  <span class="shrink-0 rounded-md bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-violet-700 dark:text-violet-300">
+                    SSE
+                  </span>
+                )}
+                {req.mocked && (
+                  <span class="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-700 dark:text-amber-400">
+                    MOCK
+                  </span>
+                )}
                 <span class="truncate font-mono text-xs font-medium text-foreground">
                   {fullPath}
                 </span>
@@ -74,18 +88,20 @@ export function RequestList({
 
             <div class="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
               <div class="flex min-w-0 items-center gap-1.5">
-                {req.webhook && (
-                  <span class="inline-flex max-w-[190px] items-center gap-1 truncate rounded-full border border-[var(--brand-accent)]/35 bg-[var(--brand-accent-soft)] px-2 py-0.5 text-[10px] font-medium text-foreground dark:text-[var(--brand-accent)]">
-                    <BoltIcon class="size-2.5 shrink-0" />
-                    <span class="truncate">
-                      {req.webhook.provider}
-                      {req.webhook.eventType ? ` · ${req.webhook.eventType}` : ""}
-                    </span>
-                  </span>
-                )}
+                {req.webhook && <WebhookBadge webhook={req.webhook} compact />}
                 {req.replayedFrom && (
                   <span class="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                     replayed
+                  </span>
+                )}
+                {req.kind === "web_socket" && req.wsFrames.length > 0 && (
+                  <span class="font-mono text-[10px] text-muted-foreground">
+                    {req.wsFrames.length} frames
+                  </span>
+                )}
+                {req.kind === "sse" && req.sseEvents.length > 0 && (
+                  <span class="font-mono text-[10px] text-muted-foreground">
+                    {req.sseEvents.length} events
                   </span>
                 )}
               </div>

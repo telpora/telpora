@@ -46,7 +46,9 @@ async fn enforces_basic_auth_ip_allow_hmac_payload_cap_and_rate_limit_end_to_end
                     username: "alice".into(),
                     password_sha256: pass_hash,
                 }),
+                bearer_token: None,
                 ip_allow: vec!["203.0.113.0/24".into()],
+                ip_deny: vec!["203.0.113.99/32".into()],
                 hmac: Some(HmacPolicy {
                     header: "x-sig".into(),
                     secret: hmac_secret.into(),
@@ -62,6 +64,7 @@ async fn enforces_basic_auth_ip_allow_hmac_payload_cap_and_rate_limit_end_to_end
             max_payload_bytes: Some(32),
             max_session_seconds: None,
         },
+        update_notice: None,
         extra: None,
     };
 
@@ -79,6 +82,8 @@ async fn enforces_basic_auth_ip_allow_hmac_payload_cap_and_rate_limit_end_to_end
             domain: None,
             port: None,
             target: upstream.to_string(),
+            policy: None,
+            extra: None,
         }],
         None,
     )

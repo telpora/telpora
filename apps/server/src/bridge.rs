@@ -197,6 +197,7 @@ impl Client for Bridge {
                         (format!("{slot_label}.{base_domain}"), None)
                     };
 
+                    let merged_policy = merge_route_policy(policy, r.policy.as_ref());
                     granted_routes.push(Route {
                         id: r.id.clone(),
                         kind: RouteKind::Http,
@@ -204,7 +205,7 @@ impl Client for Bridge {
                         region: None,
                         port: None,
                         target: r.target.clone(),
-                        policy,
+                        policy: merged_policy,
                         extra: None,
                     });
                 }
@@ -257,7 +258,7 @@ impl Client for Bridge {
                         region: None,
                         port: Some(rec.port),
                         target: r.target.clone(),
-                        policy: rec.policy,
+                        policy: merge_route_policy(rec.policy, r.policy.as_ref()),
                         extra: None,
                     });
                 }
@@ -273,6 +274,7 @@ impl Client for Bridge {
             grace_hold_secs: DEFAULT_GRACE_HOLD_SECS,
             routes: granted_routes.clone(),
             limits: Limits::default(),
+            update_notice: None,
             extra: None,
         };
 
@@ -338,6 +340,43 @@ impl Client for Bridge {
             .await
             .map_err(|e| EdgeError::Client(e.to_string()))?;
         Ok(custom.is_some_and(|d| d.verified_at.is_some()))
+    }
+}
+
+fn merge_route_policy(
+    server_policy: Option<telpora_protocol::Policy>,
+    client_policy: Option<&telpora_protocol::Policy>,
+) -> Option<telpora_protocol::Policy> {
+    let Some(client) = client_policy else {
+        return server_policy;
+    };
+    if client.is_empty() {
+        return server_policy;
+    }
+    let mut merged = server_policy.unwrap_or_default();
+    if merged.basic_auth.is_none() {
+        merged.basic_auth = client.basic_auth.clone();
+    }
+    if merged.bearer_token.is_none() {
+        merged.bearer_token = client.bearer_token.clone();
+    }
+    if merged.hmac.is_none() {
+        merged.hmac = client.hmac.clone();
+    }
+    for cidr in &client.ip_allow {
+        if !merged.ip_allow.contains(cidr) {
+            merged.ip_allow.push(cidr.clone());
+        }
+    }
+    for cidr in &client.ip_deny {
+        if !merged.ip_deny.contains(cidr) {
+            merged.ip_deny.push(cidr.clone());
+        }
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged)
     }
 }
 

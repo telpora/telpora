@@ -156,7 +156,7 @@ export function DomainsPage({ baseDomain }: DomainsPageProps) {
     <div className="space-y-6">
       <PageHeader
         title="Custom Domains"
-        description="Bring your own hostname with automatic ACME or Caddy On-Demand TLS."
+        description="Connect your own domain with automatic HTTPS."
         actions={
           <Button size="sm" onClick={() => setCreateOpen(true)}>
             <PlusIcon size={15} />

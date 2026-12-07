@@ -47,6 +47,15 @@
 
   --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: "Fira Code", "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* CodeMirror syntax tokens (Light) */
+  --cm-key: #0369a1;
+  --cm-string: #3f6212;
+  --cm-number: #b45309;
+  --cm-keyword: #7e22ce;
+  --cm-atom: #0f766e;
+  --cm-comment: #737373;
+  --cm-punctuation: #737373;
 }
 
 .dark {
@@ -88,4 +97,13 @@
   --sidebar-accent: #222222;
   --sidebar-accent-foreground: #f4f4f2;
   --sidebar-border: rgba(255, 255, 255, 0.075);
+
+  /* CodeMirror syntax tokens (Dark — Telpora lime + calm neutrals) */
+  --cm-key: #93c5fd;
+  --cm-string: #c4e58a;
+  --cm-number: #fbbf24;
+  --cm-keyword: #d8b4fe;
+  --cm-atom: #5eead4;
+  --cm-comment: #71717a;
+  --cm-punctuation: #8a8a88;
 }

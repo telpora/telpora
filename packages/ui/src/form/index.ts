@@ -13,4 +13,12 @@ export { TagInput, type TagInputProps } from "./tag-input";
 export { CidrInput, isValidCidr, type CidrInputProps } from "./cidr-input";
 export { PortInput, type PortInputProps } from "./port-input";
 export { SecretInput, type SecretInputProps } from "./secret-input";
+export { KeyValueInput, type KeyValueInputProps, type KeyValuePair } from "./key-value-input";
+export {
+  CodeInput,
+  detectCodeLanguage,
+  type CodeInputProps,
+  type CodeLanguage,
+} from "./code-input";
+export { ComboboxInput, type ComboboxInputProps, type ComboboxOption } from "./combobox-input";
 export { SubmitButton, type SubmitButtonProps } from "./submit-button";

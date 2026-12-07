@@ -16,8 +16,8 @@ pub use frame::{
 };
 pub use grant::{
     AuthRequest, BasicAuth, CloseReport, Grant, Hmac, HmacAlgorithm, Limits, Policy, Reject,
-    RejectCode, Route, RouteKind, RouteLock, RouteRequest, RouteState, UsageDelta, UsageFlush,
-    UsageFlushResponse,
+    RejectCode, Route, RouteKind, RouteLock, RouteRequest, RouteState, UpdateNotice, UsageDelta,
+    UsageFlush, UsageFlushResponse,
 };
 
 /// Wire protocol version negotiated during session handshake.

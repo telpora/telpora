@@ -52,6 +52,7 @@ fn sample_http_grant(host: &str) -> Grant {
             extra: None,
         }],
         limits: Limits::default(),
+        update_notice: None,
         extra: None,
     }
 }
@@ -107,6 +108,8 @@ async fn forwards_concurrent_http_requests_and_accounts_bytes() {
             domain: None,
             port: None,
             target: upstream.to_string(),
+            policy: None,
+            extra: None,
         }],
         None,
     )

@@ -4,6 +4,7 @@
 **/dist/
 **/node_modules/
 .pnpm-store/
+apps/desktop/src-tauri/binaries/
 
 # Local databases & certificates
 *.db

@@ -1,311 +1,421 @@
-import { invoke } from "@tauri-apps/api/core";
+import type {
+  AgentSkillStatus,
+  AiCopilotConfig,
+  AiProvider,
+  BreakpointResolution,
+  BreakpointRule,
+  CapturedExchange,
+  CliInstallStatus,
+  DaemonHealth,
+  DecoderSummary,
+  DetectedStack,
+  DiscoveredService,
+  Edition,
+  EntryDiffResult,
+  ExportResponse,
+  ManagedTunnel,
+  McpClientStatus,
+  McpPolicyState,
+  MockRule,
+  PausedRequest,
+  PresetScope,
+  ProfileRecord,
+  ProfileSnapshot,
+  ProjectConfig,
+  RegionInfo,
+  SavedStack,
+  ServiceStatus,
+  StackEnvResponse,
+  StackPresetRecord,
+  TargetHealth,
+  TrafficStats,
+} from "@telpora/shared";
 
-export type Edition = "cloud" | "server";
-
-export interface ProfileRecord {
-  name: string;
-  server_url: string;
-  edition: Edition;
-  workspace_id: string | null;
-  default_region: string | null;
-  token_ref: string;
-  mcp_token_configured: boolean;
+export interface DesktopPrefs {
+  notifications_enabled: boolean;
+  notify_5xx: boolean;
+  notify_breakpoints: boolean;
+  notify_disconnects: boolean;
+  global_shortcut: string;
+  onboarding_completed: boolean;
+  theme: string;
 }
 
-export interface ServerCapabilities {
-  edition: Edition;
-  min_cli_version: string;
-  auth_methods: string[];
-  features: string[];
-}
-
-export interface WhoamiInfo {
-  subject: string;
-  workspace_name: string;
-  plan: string;
-  token_prefix: string;
-  scopes: string[];
-  motd: string | null;
-}
-
-export interface ProfileSnapshot {
-  profile: ProfileRecord;
-  capabilities: ServerCapabilities;
-  whoami: WhoamiInfo;
-}
-
-export interface LocalTunnel {
-  id: string;
+export interface TokenStatusView {
   profile: string;
-  protocol: string;
-  public_url: string;
-  local_target: string;
-  region: string | null;
+  slot: string;
+  configured: boolean;
+  masked: string | null;
+}
+
+export interface DeviceCodeResponse {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete?: string | null;
+  expires_in: number;
+  interval: number;
+}
+
+export interface DevicePollView {
   status: string;
-  requests: number;
+  token_stored: boolean;
+  scopes: string[];
 }
 
-export interface McpPortOverride {
-  port: number;
-  reason: string;
-  confirmed_out_of_band: boolean;
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  asset_name: string;
+  download_url?: string | null;
 }
 
-export interface McpPolicyState {
-  localhost_only: boolean;
-  default_ttl_minutes: number;
-  hard_blocked_ports: number[];
-  overrides: McpPortOverride[];
+export interface AppNotificationEvent {
+  kind: "5xx" | "breakpoint" | "disconnect" | "error";
+  title: string;
+  body: string;
+  target_id: string;
 }
 
-export interface SaveProfileInput {
-  name: string;
-  server_url: string;
-  edition: Edition;
-  workspace_id: string | null;
-  default_region: string | null;
-}
-
-export interface StartTunnelInput {
-  protocol: string;
-  local_port: number;
-  subdomain: string | null;
-  region: string | null;
-}
-
-export interface ConfirmMcpPortInput {
-  port: number;
-  reason: string;
-  confirmation_phrase: string;
-}
-
-const HARD_BLOCKED_PORTS = [22, 2375, 2376, 3306, 5432, 6379, 9200, 27017];
-
-function isTauriRuntime(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>)
-  );
-}
-
-// Browser-preview fallback state when running `pnpm dev` outside the Tauri shell.
-const fallbackState: {
-  activeProfile: string;
-  profiles: ProfileRecord[];
-  tunnels: LocalTunnel[];
-  overrides: McpPortOverride[];
-  seq: number;
-} = {
-  activeProfile: "cloud",
-  profiles: [
-    {
-      name: "cloud",
-      server_url: "https://api.telpora.com",
-      edition: "cloud",
-      workspace_id: "ws_personal",
-      default_region: "auto",
-      token_ref: "keychain:telpora/cloud/usr",
-      mcp_token_configured: true,
-    },
-    {
-      name: "homelab",
-      server_url: "https://tunnel.example.internal",
-      edition: "server",
-      workspace_id: null,
-      default_region: null,
-      token_ref: "keychain:telpora/homelab/srv",
-      mcp_token_configured: true,
-    },
-  ],
-  tunnels: [],
-  overrides: [],
-  seq: 1,
-};
-
-function buildFallbackSnapshot(profile: ProfileRecord): ProfileSnapshot {
-  if (profile.edition === "cloud") {
-    return {
-      profile,
-      capabilities: {
-        edition: "cloud",
-        min_cli_version: "0.1.0",
-        auth_methods: ["device_flow", "token"],
-        features: ["http", "tcp", "regions", "inbox", "fanout", "teams", "billing"],
-      },
-      whoami: {
-        subject: "owner@telpora.dev",
-        workspace_name: profile.workspace_id ?? "personal",
-        plan: "pro",
-        token_prefix: "tlp_usr_",
-        scopes: ["tunnel:http", "tunnel:tcp", "domains:write"],
-        motd: null,
-      },
-    };
-  }
-
-  return {
-    profile,
-    capabilities: {
-      edition: "server",
-      min_cli_version: "0.1.0",
-      auth_methods: ["device_flow", "token"],
-      features: ["http", "tcp"],
-    },
-    whoami: {
-      subject: "selfhosted-owner",
-      workspace_name: "Personal Server",
-      plan: "selfhosted",
-      token_prefix: "tlp_srv_",
-      scopes: ["tunnel:http", "tunnel:tcp"],
-      motd: null,
-    },
+export interface StartHttpTunnelInput {
+  profile?: string | null;
+  name?: string | null;
+  target: string;
+  subdomain?: string | null;
+  domain?: string | null;
+  region?: string | null;
+  routes?: string[];
+  host_header?: string | null;
+  request_headers?: string[];
+  response_headers?: string[];
+  prevent_cors?: boolean;
+  no_vite?: boolean;
+  policy?: {
+    allow_cidrs?: string[];
+    deny_cidrs?: string[];
+    allow_presets?: string[];
+    basic_auth?: string | null;
+    bearer_token?: string | null;
+    email_auth?: string[];
+    verify_webhook?: string | null;
+    rate_limit_rpm?: number | null;
+    max_payload_bytes?: number | null;
   };
 }
 
-export async function listProfiles(): Promise<ProfileRecord[]> {
-  if (isTauriRuntime()) {
-    return invoke<ProfileRecord[]>("list_profiles");
-  }
-  return [...fallbackState.profiles];
+export interface StartTcpTunnelInput {
+  profile?: string | null;
+  name?: string | null;
+  target: string;
+  remote_port?: number | null;
+  region?: string | null;
+  allow_cidrs?: string[];
+  deny_cidrs?: string[];
 }
 
-export async function selectProfile(name: string): Promise<ProfileSnapshot> {
-  if (isTauriRuntime()) {
-    return invoke<ProfileSnapshot>("select_profile", { name });
-  }
-  const found = fallbackState.profiles.find((p) => p.name === name);
-  if (!found) throw new Error(`Profile '${name}' not found`);
-  fallbackState.activeProfile = found.name;
-  return buildFallbackSnapshot(found);
+export interface StartStaticFolderInput {
+  profile?: string | null;
+  name?: string | null;
+  folder_path: string;
+  subdomain?: string | null;
+  domain?: string | null;
+  region?: string | null;
+  spa?: boolean;
+  dir_listing?: boolean;
+  prevent_cors?: boolean;
 }
 
-export async function getCapabilities(profileName?: string): Promise<ProfileSnapshot> {
-  if (isTauriRuntime()) {
-    return invoke<ProfileSnapshot>("get_capabilities", {
-      profileName: profileName ?? null,
-    });
-  }
-  const target = profileName ?? fallbackState.activeProfile;
-  const found =
-    fallbackState.profiles.find((p) => p.name === target) ?? fallbackState.profiles[0];
-  return buildFallbackSnapshot(found);
+export interface InspectorEventPayload {
+  kind:
+    | "entry_recorded"
+    | "entry_updated"
+    | "ws_frame"
+    | "sse_event"
+    | "breakpoint_hit"
+    | "breakpoint_resolved"
+    | "cleared"
+    | "capture_paused_changed";
+  entry?: CapturedExchange;
+  entry_id?: string;
+  frame?: CapturedExchange["ws_frames"][number];
+  event?: CapturedExchange["sse_events"][number];
+  paused?: PausedRequest;
+  pause_id?: string;
+  tunnel?: string | null;
+  paused_scopes?: string[];
 }
 
-export async function saveProfile(input: SaveProfileInput): Promise<ProfileRecord> {
-  if (isTauriRuntime()) {
-    return invoke<ProfileRecord>("save_profile", { input });
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error(`Tauri runtime unavailable for command '${cmd}'`);
   }
-  const name = input.name.trim().toLowerCase();
-  const record: ProfileRecord = {
-    name,
-    server_url: input.server_url.trim(),
-    edition: input.edition,
-    workspace_id: input.workspace_id,
-    default_region: input.default_region,
-    token_ref: `keychain:telpora/${name}/${input.edition === "cloud" ? "usr" : "srv"}`,
-    mcp_token_configured: false,
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+export async function listenEvent<T>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<T>(eventName, (evt) => handler(evt.payload));
+  return () => {
+    unlisten();
   };
-  const idx = fallbackState.profiles.findIndex((p) => p.name === name);
-  if (idx >= 0) {
-    fallbackState.profiles[idx] = record;
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauriRuntime()) {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
   } else {
-    fallbackState.profiles.push(record);
-  }
-  return record;
-}
-
-export async function deleteProfile(name: string): Promise<void> {
-  if (isTauriRuntime()) {
-    return invoke<void>("delete_profile", { name });
-  }
-  if (fallbackState.profiles.length <= 1) {
-    throw new Error("Cannot delete the last remaining profile");
-  }
-  fallbackState.profiles = fallbackState.profiles.filter((p) => p.name !== name);
-  if (fallbackState.activeProfile === name) {
-    fallbackState.activeProfile = fallbackState.profiles[0].name;
+    window.open(url, "_blank", "noopener,noreferrer");
   }
 }
 
-export async function listTunnels(): Promise<LocalTunnel[]> {
-  if (isTauriRuntime()) {
-    return invoke<LocalTunnel[]>("list_tunnels");
-  }
-  return [...fallbackState.tunnels];
-}
-
-export async function startTunnel(input: StartTunnelInput): Promise<LocalTunnel> {
-  if (isTauriRuntime()) {
-    return invoke<LocalTunnel>("start_tunnel", { input });
-  }
-  const seq = fallbackState.seq++;
-  const active =
-    fallbackState.profiles.find((p) => p.name === fallbackState.activeProfile) ??
-    fallbackState.profiles[0];
-  const domain = active.server_url
-    .replace(/^https?:\/\//, "")
-    .replace(/^api\./, "")
-    .replace(/\/$/, "");
-  const host = input.subdomain?.trim() || `app-${seq}`;
-  const tunnel: LocalTunnel = {
-    id: `tun_${seq}`,
-    profile: active.name,
-    protocol: input.protocol,
-    public_url:
-      input.protocol === "tcp"
-        ? `tcp://${domain}:${20000 + seq}`
-        : `https://${host}.${domain}`,
-    local_target: `127.0.0.1:${input.local_port}`,
-    region: active.edition === "cloud" ? (input.region ?? "auto") : null,
-    status: "active",
-    requests: 0,
-  };
-  fallbackState.tunnels.push(tunnel);
-  return tunnel;
-}
-
-export async function stopTunnel(id: string): Promise<void> {
-  if (isTauriRuntime()) {
-    return invoke<void>("stop_tunnel", { id });
-  }
-  fallbackState.tunnels = fallbackState.tunnels.filter((t) => t.id !== id);
-}
-
-export async function getMcpPolicy(): Promise<McpPolicyState> {
-  if (isTauriRuntime()) {
-    return invoke<McpPolicyState>("get_mcp_policy");
-  }
-  return {
-    localhost_only: true,
-    default_ttl_minutes: 30,
-    hard_blocked_ports: [...HARD_BLOCKED_PORTS],
-    overrides: [...fallbackState.overrides],
-  };
-}
-
-export async function confirmMcpPortOverride(
-  input: ConfirmMcpPortInput,
-): Promise<McpPolicyState> {
-  if (isTauriRuntime()) {
-    return invoke<McpPolicyState>("confirm_mcp_port_override", { input });
-  }
-  const expected = `ALLOW PORT ${input.port}`;
-  if (input.confirmation_phrase.trim() !== expected) {
-    throw new Error(`Confirmation phrase mismatch; expected '${expected}'`);
-  }
-  fallbackState.overrides = fallbackState.overrides.filter((o) => o.port !== input.port);
-  fallbackState.overrides.push({
-    port: input.port,
-    reason: input.reason.trim() || "User confirmed via Desktop workbench",
-    confirmed_out_of_band: true,
+export async function pickFolderDialog(title = "Select folder to share"): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title,
   });
-  return getMcpPolicy();
+  return typeof selected === "string" ? selected : null;
 }
 
-export async function revokeMcpPortOverride(port: number): Promise<McpPolicyState> {
-  if (isTauriRuntime()) {
-    return invoke<McpPolicyState>("revoke_mcp_port_override", { port });
-  }
-  fallbackState.overrides = fallbackState.overrides.filter((o) => o.port !== port);
-  return getMcpPolicy();
+export async function pickTomlFileDialog(title = "Select telpora.toml file"): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title,
+    filters: [{ name: "TOML", extensions: ["toml"] }],
+  });
+  return typeof selected === "string" ? selected : null;
 }
+
+export const ipc = {
+  // Tunnels
+  listTunnels: () => call<ManagedTunnel[]>("list_tunnels"),
+  startHttpTunnel: (request: StartHttpTunnelInput) =>
+    call<ManagedTunnel>("start_http_tunnel", { request }),
+  startTcpTunnel: (request: StartTcpTunnelInput) =>
+    call<ManagedTunnel>("start_tcp_tunnel", { request }),
+  startStaticFolderTunnel: (request: StartStaticFolderInput) =>
+    call<ManagedTunnel>("start_static_folder_tunnel", { request }),
+  stopTunnel: (id: string) => call<boolean>("stop_tunnel", { id }),
+  stopAllTunnels: () => call<void>("stop_all_tunnels"),
+  discoverLocalServices: () => call<DiscoveredService[]>("discover_local_services"),
+  renderTunnelQr: (url: string) => call<string>("render_tunnel_qr", { url }),
+
+  // Inspector, Breakpoints, Mocks
+  listInspectorEntries: (filter?: Record<string, unknown>) =>
+    call<CapturedExchange[]>("list_inspector_entries", { filter: filter ?? null }),
+  getInspectorEntry: (id: string) => call<CapturedExchange>("get_inspector_entry", { id }),
+  clearInspectorEntries: (tunnel?: string | null) =>
+    call<void>("clear_inspector_entries", { tunnel: tunnel ?? null }),
+  replayInspectorEntry: (id: string, target?: string | null) =>
+    call<CapturedExchange>("replay_inspector_entry", { id, target: target ?? null }),
+  replayInspectorModified: (payload: {
+    parent_entry_id?: string | null;
+    target_base_url: string;
+    method: string;
+    path: string;
+    headers: Array<[string, string]>;
+    body: number[];
+  }) => call<CapturedExchange>("replay_inspector_modified", { payload }),
+  exportInspectorEntry: (id: string, format: string) =>
+    call<ExportResponse>("export_inspector_entry", { id, format }),
+  diffInspectorEntries: (leftId: string, rightId: string) =>
+    call<EntryDiffResult>("diff_inspector_entries", { leftId, rightId }),
+  getInspectorStats: () => call<TrafficStats>("get_inspector_stats"),
+  getPausedCaptures: () => call<string[]>("get_paused_captures"),
+  setCapturePaused: (scopeKey: string, paused: boolean) =>
+    call<string[]>("set_capture_paused", { scopeKey, paused }),
+  listBreakpointRules: () => call<BreakpointRule[]>("list_breakpoint_rules"),
+  upsertBreakpointRule: (rule: BreakpointRule) =>
+    call<BreakpointRule>("upsert_breakpoint_rule", { rule }),
+  deleteBreakpointRule: (id: string) => call<boolean>("delete_breakpoint_rule", { id }),
+  listPausedRequests: () => call<PausedRequest[]>("list_paused_requests"),
+  resolvePausedRequest: (pauseId: string, resolution: BreakpointResolution) =>
+    call<boolean>("resolve_paused_request", { pauseId, resolution }),
+  listMockRules: () => call<MockRule[]>("list_mock_rules"),
+  upsertMockRule: (rule: MockRule) => call<MockRule>("upsert_mock_rule", { rule }),
+  deleteMockRule: (id: string) => call<boolean>("delete_mock_rule", { id }),
+
+  // Stacks & Presets (D20)
+  parseStackToml: (rawToml: string) => call<ProjectConfig>("parse_stack_toml", { rawToml }),
+  formatStackToml: (config: ProjectConfig) => call<string>("format_stack_toml", { config }),
+  loadStackFile: (path: string) => call<string>("load_stack_file", { path }),
+  saveStackFile: (path: string, rawToml: string) =>
+    call<void>("save_stack_file", { path, rawToml }),
+  startStack: (request: {
+    name: string;
+    stack_id?: string | null;
+    profile?: string | null;
+    config: ProjectConfig;
+    base_dir?: string | null;
+    file_path?: string | null;
+    no_inbox_replay?: boolean;
+  }) => call<ManagedTunnel>("start_stack", { request }),
+  listSavedStacks: () => call<SavedStack[]>("list_saved_stacks"),
+  saveStack: (request: {
+    id?: string | null;
+    name: string;
+    description?: string;
+    toml: string;
+    file_path?: string | null;
+    profile?: string | null;
+    preset_slug?: string | null;
+    write_to_disk?: boolean;
+  }) => call<SavedStack>("save_stack", { request }),
+  linkStackFile: (filePath: string, profile?: string | null) =>
+    call<SavedStack>("link_stack_file", { filePath, profile: profile ?? null }),
+  detectFolderStack: (folderPath: string) =>
+    call<DetectedStack>("detect_folder_stack", { folderPath }),
+  deleteSavedStack: (id: string) => call<boolean>("delete_saved_stack", { id }),
+  startSavedStack: (id: string) => call<ManagedTunnel>("start_saved_stack", { id }),
+  stopSavedStack: (id: string) => call<boolean>("stop_saved_stack", { id }),
+  probeStackHealth: (id: string) => call<TargetHealth[]>("probe_stack_health", { id }),
+  getStackEnv: (id: string) => call<StackEnvResponse>("get_stack_env", { id }),
+  listPresets: (profile?: string | null, refresh = false) =>
+    call<StackPresetRecord[]>("list_presets", { profile: profile ?? null, refresh }),
+  savePreset: (request: {
+    id?: string | null;
+    scope: PresetScope;
+    slug: string;
+    name: string;
+    description?: string;
+    category: string;
+    tags: string[];
+    toml: string;
+    profile?: string | null;
+  }) => call<StackPresetRecord>("save_preset", { request }),
+  deletePreset: (id: string, scope: PresetScope, profile?: string | null) =>
+    call<boolean>("delete_preset", { id, scope, profile: profile ?? null }),
+
+  // Profiles & Auth
+  listProfiles: () => call<ProfileRecord[]>("list_profiles"),
+  getActiveProfile: () => call<ProfileSnapshot>("get_active_profile"),
+  saveProfile: (request: {
+    name: string;
+    server_url: string;
+    edition: Edition;
+    workspace_id?: string | null;
+    default_region?: string | null;
+  }) => call<ProfileRecord>("save_profile", { request }),
+  selectProfile: (name: string) => call<ProfileSnapshot>("select_profile", { name }),
+  deleteProfile: (name: string) => call<boolean>("delete_profile", { name }),
+  storeProfileToken: (profileName: string, slot: "interactive" | "mcp", token: string) =>
+    call<TokenStatusView>("store_profile_token", { profileName, slot, token }),
+  deleteProfileToken: (profileName: string, slot: "interactive" | "mcp") =>
+    call<TokenStatusView>("delete_profile_token", { profileName, slot }),
+  getProfileTokenMasked: (profileName: string, slot: "interactive" | "mcp") =>
+    call<TokenStatusView>("get_profile_token_masked", { profileName, slot }),
+  startDeviceLogin: (serverUrl: string, mcpSlot: boolean) =>
+    call<DeviceCodeResponse>("start_device_login", { serverUrl, mcpSlot }),
+  pollDeviceLogin: (profileName: string, deviceCode: string, mcpSlot: boolean) =>
+    call<DevicePollView>("poll_device_login", { profileName, deviceCode, mcpSlot }),
+
+  // Cloud & Resources
+  listRegions: (profileName?: string | null) =>
+    call<RegionInfo[]>("list_regions", { profileName: profileName ?? null }),
+  listSubdomains: (profileName?: string | null) =>
+    call<unknown>("list_subdomains", { profileName: profileName ?? null }),
+  reserveSubdomain: (name: string, profileName?: string | null) =>
+    call<unknown>("reserve_subdomain", { name, profileName: profileName ?? null }),
+  deleteSubdomain: (id: string, profileName?: string | null) =>
+    call<unknown>("delete_subdomain", { id, profileName: profileName ?? null }),
+  listDomains: (profileName?: string | null) =>
+    call<unknown>("list_domains", { profileName: profileName ?? null }),
+  addDomain: (host: string, profileName?: string | null) =>
+    call<unknown>("add_domain", { host, profileName: profileName ?? null }),
+  verifyDomain: (id: string, profileName?: string | null) =>
+    call<unknown>("verify_domain", { id, profileName: profileName ?? null }),
+  deleteDomain: (id: string, profileName?: string | null) =>
+    call<unknown>("delete_domain", { id, profileName: profileName ?? null }),
+  listTcpPorts: (profileName?: string | null) =>
+    call<unknown>("list_tcp_ports", { profileName: profileName ?? null }),
+  reserveTcpPort: (port?: number | null, profileName?: string | null) =>
+    call<unknown>("reserve_tcp_port", { port: port ?? null, profileName: profileName ?? null }),
+  deleteTcpPort: (id: string, profileName?: string | null) =>
+    call<unknown>("delete_tcp_port", { id, profileName: profileName ?? null }),
+  listInbox: (limit?: number, profileName?: string | null) =>
+    call<unknown>("list_inbox", { limit: limit ?? 50, profileName: profileName ?? null }),
+  replayInbox: (deliveryId: string, profileName?: string | null) =>
+    call<unknown>("replay_inbox", { deliveryId, profileName: profileName ?? null }),
+
+  // BYOK AI Copilot
+  getAiCopilotConfig: () => call<AiCopilotConfig>("get_ai_copilot_config"),
+  saveAiCopilotConfig: (update: {
+    enabled: boolean;
+    provider: AiProvider;
+    model: string;
+    base_url?: string | null;
+    api_key?: string | null;
+  }) => call<AiCopilotConfig>("save_ai_copilot_config", { update }),
+  testAiCopilotConnection: () => call<string>("test_ai_copilot_connection"),
+  aiExplainEntry: (entryId: string) => call<string>("ai_explain_entry", { entryId }),
+  aiGenerateMock: (prompt: string, scopeKey?: string | null) =>
+    call<MockRule>("ai_generate_mock", { prompt, scopeKey: scopeKey ?? null }),
+  aiGenerateDecoder: (entryId: string) => call<string>("ai_generate_decoder", { entryId }),
+  aiGenerateStack: (prompt: string) => call<string>("ai_generate_stack", { prompt }),
+
+  // MCP & AI Clients
+  getMcpPolicy: () => call<McpPolicyState>("get_mcp_policy"),
+  confirmMcpPort: (request: { port: number; reason: string; confirmation_phrase: string }) =>
+    call<McpPolicyState>("confirm_mcp_port", { request }),
+  revokeMcpPort: (port: number) => call<McpPolicyState>("revoke_mcp_port", { port }),
+  detectAiClients: () => call<McpClientStatus[]>("detect_ai_clients"),
+  installAiClientMcp: (clientId: string, readOnly: boolean) =>
+    call<McpClientStatus>("install_ai_client_mcp", { clientId, readOnly }),
+  uninstallAiClientMcp: (clientId: string) =>
+    call<McpClientStatus>("uninstall_ai_client_mcp", { clientId }),
+  getAgentSkillStatus: (global: boolean) =>
+    call<AgentSkillStatus>("get_agent_skill_status", { global }),
+  installAgentSkill: (global: boolean) =>
+    call<AgentSkillStatus>("install_agent_skill", { global }),
+
+  // System, Daemon, CLI Installer, Decoders
+  getDaemonHealth: () => call<DaemonHealth | null>("get_daemon_health"),
+  ensureDaemonRunning: () => call<DaemonHealth>("ensure_daemon_running"),
+  stopDaemon: () => call<boolean>("stop_daemon"),
+  restartDaemon: () => call<DaemonHealth>("restart_daemon"),
+  getDaemonServiceStatus: () => call<ServiceStatus>("get_daemon_service_status"),
+  installDaemonService: () => call<ServiceStatus>("install_daemon_service"),
+  uninstallDaemonService: () => call<ServiceStatus>("uninstall_daemon_service"),
+  readDaemonLogs: (tailLines?: number) =>
+    call<string>("read_daemon_logs", { tailLines: tailLines ?? 200 }),
+  getCliInstallStatus: () => call<CliInstallStatus>("get_cli_install_status"),
+  installCliToPath: () => call<CliInstallStatus>("install_cli_to_path"),
+  uninstallCliFromPath: () => call<CliInstallStatus>("uninstall_cli_from_path"),
+  listDecoders: () => call<DecoderSummary[]>("list_decoders"),
+  saveCustomDecoder: (request: { name: string; raw_toml: string }) =>
+    call<DecoderSummary[]>("save_custom_decoder", { request }),
+  deleteCustomDecoder: (name: string) => call<boolean>("delete_custom_decoder", { name }),
+  testCustomDecoder: (request: {
+    raw_toml: string;
+    path: string;
+    headers: Array<[string, string]>;
+    body: string;
+  }) => call<unknown>("test_custom_decoder", { request }),
+  reloadDecoders: () => call<boolean>("reload_decoders"),
+  getDesktopPrefs: () => call<DesktopPrefs>("get_desktop_prefs"),
+  saveDesktopPrefs: (prefs: DesktopPrefs) => call<DesktopPrefs>("save_desktop_prefs", { prefs }),
+  getAutostartEnabled: () => call<boolean>("get_autostart_enabled"),
+  setAutostartEnabled: (enabled: boolean) =>
+    call<boolean>("set_autostart_enabled", { enabled }),
+  checkCliUpdate: () => call<UpdateCheckResult>("check_cli_update"),
+  openMainWindow: () => call<void>("open_main_window"),
+  hideTrayWindow: () => call<void>("hide_tray_window"),
+  quitUiKeepTunnels: () => call<void>("quit_ui_keep_tunnels"),
+  stopAllAndQuit: () => call<void>("stop_all_and_quit"),
+};

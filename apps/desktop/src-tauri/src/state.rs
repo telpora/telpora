@@ -1,0 +1,180 @@
+//! Pure `DaemonClient` application state and persisted Desktop preferences (`desktop.toml`).
+//!
+//! Per ADR D19, Telpora Desktop NEVER runs an embedded tunnel or inspector engine — it attaches
+//! to or auto-spawns the external `telpora daemon run` process so CLI, Desktop, Tray, Web Inspector,
+//! and MCP always share one live zero-polling engine.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+use telpora_client::daemon::client::DaemonClient;
+use telpora_client::daemon::daemon_dir;
+use telpora_client::keychain::Keychain;
+use telpora_client::profile::{CONFIG_DIR_NAME, ProfileStore};
+use tokio::sync::Mutex;
+
+/// Persisted Desktop UI preferences stored in `<config_dir>/telpora/desktop.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopPrefs {
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_5xx: bool,
+    #[serde(default = "default_true")]
+    pub notify_breakpoints: bool,
+    #[serde(default = "default_true")]
+    pub notify_disconnects: bool,
+    #[serde(default = "default_shortcut")]
+    pub global_shortcut: String,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_shortcut() -> String {
+    "CommandOrControl+Shift+T".to_owned()
+}
+
+fn default_theme() -> String {
+    "system".to_owned()
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            notifications_enabled: true,
+            notify_5xx: true,
+            notify_breakpoints: true,
+            notify_disconnects: true,
+            global_shortcut: default_shortcut(),
+            onboarding_completed: false,
+            theme: default_theme(),
+        }
+    }
+}
+
+impl DesktopPrefs {
+    fn path() -> Result<PathBuf, String> {
+        let base =
+            dirs::config_dir().ok_or_else(|| "Unable to resolve OS config directory".to_owned())?;
+        Ok(base.join(CONFIG_DIR_NAME).join("desktop.toml"))
+    }
+
+    #[must_use]
+    pub fn load() -> Self {
+        Self::path()
+            .ok()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| toml::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::path()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let encoded = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(path, encoded).map_err(|e| e.to_string())
+    }
+}
+
+/// Shared Tauri managed state holding the live `DaemonClient` connection and Desktop prefs.
+#[derive(Clone)]
+pub struct AppState {
+    client: Arc<Mutex<Option<DaemonClient>>>,
+    prefs: Arc<RwLock<DesktopPrefs>>,
+    bundled_cli_path: Arc<RwLock<Option<PathBuf>>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            client: Arc::new(Mutex::new(None)),
+            prefs: Arc::new(RwLock::new(DesktopPrefs::load())),
+            bundled_cli_path: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn set_bundled_cli_path(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.bundled_cli_path.write() {
+            *guard = path;
+        }
+    }
+
+    #[must_use]
+    pub fn bundled_cli_path(&self) -> Option<PathBuf> {
+        self.bundled_cli_path.read().ok().and_then(|g| g.clone())
+    }
+
+    #[must_use]
+    pub fn prefs(&self) -> DesktopPrefs {
+        self.prefs.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn save_prefs(&self, next: DesktopPrefs) -> Result<DesktopPrefs, String> {
+        next.save()?;
+        if let Ok(mut guard) = self.prefs.write() {
+            *guard = next.clone();
+        }
+        Ok(next)
+    }
+
+    /// Returns a healthy `DaemonClient`, attaching to or auto-spawning external `telporad`.
+    pub async fn daemon(&self) -> Result<DaemonClient, String> {
+        let mut guard = self.client.lock().await;
+        if let Some(ref existing) = *guard
+            && existing.health().await.is_ok()
+        {
+            return Ok(existing.clone());
+        }
+
+        let dir = daemon_dir()?;
+        let override_bin = self.bundled_cli_path();
+        let fresh = DaemonClient::ensure_running_in(&dir, override_bin.as_deref()).await?;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// Attempts to connect to an already-running `telporad` without spawning a new process.
+    pub async fn try_daemon(&self) -> Result<Option<DaemonClient>, String> {
+        let mut guard = self.client.lock().await;
+        if let Some(ref existing) = *guard
+            && existing.health().await.is_ok()
+        {
+            return Ok(Some(existing.clone()));
+        }
+        let found = DaemonClient::try_connect().await?;
+        *guard = found.clone();
+        Ok(found)
+    }
+
+    /// Clears the cached daemon handle (used after stop/restart).
+    pub async fn clear_cached_daemon(&self) {
+        let mut guard = self.client.lock().await;
+        *guard = None;
+    }
+
+    pub fn open_keychain(&self) -> Result<Keychain, String> {
+        Keychain::default_system().map_err(|e| e.to_string())
+    }
+
+    pub fn load_profile_store(&self) -> Result<ProfileStore, String> {
+        let path = ProfileStore::default_path().map_err(|e| e.to_string())?;
+        ProfileStore::load(path).map_err(|e| e.to_string())
+    }
+}

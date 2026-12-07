@@ -1,0 +1,1034 @@
+//! Local HTTP/WS/SSE/TCP forwarder supporting:
+//! - Path-prefix routing (`--route /api=http://127.0.0.1:8000`)
+//! - Host header mode (`rewrite`, `preserve`, or custom host)
+//! - Custom request/response header injection
+//! - Local CORS preflight + header bypass (`--prevent-cors`)
+//! - Local Mock rule interception
+//! - Mid-flight Breakpoint suspension, mutation, synthetic respond, and abort
+//! - Zero-buffered SSE streaming with live `SseEventRecord` capture
+//! - WebSocket bidirectional proxying with live `WsFrameRecord` capture
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use telpora_protocol::{StreamHeader, StreamKind};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_util::compat::Compat;
+use tracing::debug;
+use url::Url;
+use uuid::Uuid;
+
+use crate::inspector::breakpoints::{BreakpointResolution, DEFAULT_BREAKPOINT_TIMEOUT_SECS};
+use crate::inspector::{
+    CapturedExchange, Inspector, SseEventRecord, TrafficKind, WsDirection, WsFrameRecord,
+    now_unix_ms,
+};
+
+/// How the local forwarder sets the HTTP `Host` header sent to localhost upstreams.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostHeaderMode {
+    /// Rewrite `Host` to match the local upstream target (default; required for Herd/Valet/vhosts).
+    #[default]
+    Rewrite,
+    /// Preserve the public tunnel `Host` header verbatim.
+    Preserve,
+    /// Force a specific custom `Host` header value.
+    Custom(String),
+}
+
+impl HostHeaderMode {
+    /// Parses CLI/config string (`rewrite`, `preserve`, or an explicit custom hostname).
+    #[must_use]
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Self::Rewrite,
+            Some(v) if v.eq_ignore_ascii_case("rewrite") => Self::Rewrite,
+            Some(v) if v.eq_ignore_ascii_case("preserve") => Self::Preserve,
+            Some(custom) => Self::Custom(custom.to_owned()),
+        }
+    }
+}
+
+/// Resolved local upstream target plus per-target forwarding options.
+#[derive(Debug, Clone)]
+pub struct LocalTarget {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub host_header: HostHeaderMode,
+    pub request_headers: Vec<(String, String)>,
+    pub response_headers: Vec<(String, String)>,
+    pub prevent_cors: bool,
+}
+
+impl LocalTarget {
+    /// Parses a port (`3000`), `host:port`, hostname (`myapp.test`), or URL (`https://myapp.test`).
+    pub fn parse(raw: &str, prevent_cors: bool) -> Result<Self, String> {
+        Self::parse_with_options(
+            raw,
+            HostHeaderMode::Rewrite,
+            Vec::new(),
+            Vec::new(),
+            prevent_cors,
+        )
+    }
+
+    /// Parses a local target with explicit forwarding options.
+    pub fn parse_with_options(
+        raw: &str,
+        host_header: HostHeaderMode,
+        request_headers: Vec<(String, String)>,
+        response_headers: Vec<(String, String)>,
+        prevent_cors: bool,
+    ) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("local target must not be empty".to_owned());
+        }
+
+        // Plain port number (e.g. "3000")
+        if let Ok(port) = trimmed.parse::<u16>() {
+            if port == 0 {
+                return Err("port must be >= 1".to_owned());
+            }
+            return Ok(Self {
+                scheme: "http".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port,
+                host_header,
+                request_headers,
+                response_headers,
+                prevent_cors,
+            });
+        }
+
+        let candidate = if trimmed.contains("://") {
+            trimmed.to_owned()
+        } else {
+            format!("http://{trimmed}")
+        };
+
+        let parsed =
+            Url::parse(&candidate).map_err(|e| format!("invalid local target '{trimmed}': {e}"))?;
+        let scheme = parsed.scheme().to_owned();
+        if scheme != "http" && scheme != "https" {
+            return Err(format!("unsupported target scheme '{scheme}'"));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| format!("target '{trimmed}' is missing a host"))?
+            .to_owned();
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| format!("target '{trimmed}' is missing a port"))?;
+
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            host_header,
+            request_headers,
+            response_headers,
+            prevent_cors,
+        })
+    }
+
+    /// Returns `host:port` string suitable for TCP connections and protocol `RouteRequest.target`.
+    #[must_use]
+    pub fn connect_addr(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    /// Returns the base URL (`http://127.0.0.1:3000` or `https://myapp.test`).
+    #[must_use]
+    pub fn base_url(&self) -> String {
+        let default_port = if self.scheme == "https" { 443 } else { 80 };
+        if self.port == default_port {
+            format!("{}://{}", self.scheme, self.host)
+        } else {
+            format!("{}://{}:{}", self.scheme, self.host, self.port)
+        }
+    }
+
+    /// Computes the upstream `Host` header value for a given public incoming `Host`.
+    #[must_use]
+    pub fn effective_host_header(&self, incoming_host: Option<&str>) -> String {
+        match &self.host_header {
+            HostHeaderMode::Rewrite => {
+                let default_port = if self.scheme == "https" { 443 } else { 80 };
+                if self.port == default_port {
+                    self.host.clone()
+                } else {
+                    format!("{}:{}", self.host, self.port)
+                }
+            }
+            HostHeaderMode::Preserve => incoming_host
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.connect_addr()),
+            HostHeaderMode::Custom(custom) => custom.clone(),
+        }
+    }
+}
+
+/// Path-prefix route entry evaluated locally inside `crates/client`.
+#[derive(Debug, Clone)]
+pub struct LocalPathRoute {
+    pub prefix: String,
+    pub target: Arc<LocalTarget>,
+}
+
+/// Per-tunnel local routing table (default target + optional longest-prefix `--route` overrides).
+#[derive(Debug, Clone)]
+pub struct TunnelRouteTable {
+    pub scope_key: String,
+    pub default_target: Arc<LocalTarget>,
+    pub path_routes: Vec<LocalPathRoute>,
+}
+
+impl TunnelRouteTable {
+    /// Creates a single-target routing table with no path overrides.
+    #[must_use]
+    pub fn single(scope_key: impl Into<String>, target: Arc<LocalTarget>) -> Self {
+        Self {
+            scope_key: scope_key.into(),
+            default_target: target,
+            path_routes: Vec::new(),
+        }
+    }
+
+    /// Resolves the best local target for `path` using longest-prefix matching.
+    #[must_use]
+    pub fn resolve_for_path(&self, path: &str) -> Arc<LocalTarget> {
+        let path_only = path.split('?').next().unwrap_or(path);
+        let mut best: Option<&LocalPathRoute> = None;
+        for route in &self.path_routes {
+            let prefix = route.prefix.trim_end_matches('/');
+            let matched = if prefix.is_empty() || prefix == "/" {
+                true
+            } else {
+                path_only == prefix || path_only.starts_with(&format!("{prefix}/"))
+            };
+            if matched && best.is_none_or(|b| route.prefix.len() > b.prefix.len()) {
+                best = Some(route);
+            }
+        }
+        best.map_or_else(
+            || Arc::clone(&self.default_target),
+            |r| Arc::clone(&r.target),
+        )
+    }
+}
+
+/// Map from granted `route_id` -> [`TunnelRouteTable`].
+pub type TunnelRoutingMap = HashMap<String, TunnelRouteTable>;
+
+/// Parses a `Header-Name: Value` CLI/config header pair.
+pub fn parse_header_pair(raw: &str) -> Result<(String, String), String> {
+    let (k, v) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid header '{raw}' (expected 'Name: Value')"))?;
+    let name = k.trim();
+    if name.is_empty() || HeaderName::from_bytes(name.as_bytes()).is_err() {
+        return Err(format!("invalid header name '{name}'"));
+    }
+    let val = v.trim();
+    if HeaderValue::from_str(val).is_err() {
+        return Err(format!("invalid header value for '{name}'"));
+    }
+    Ok((name.to_owned(), val.to_owned()))
+}
+
+/// Parses a `--route /api=http://127.0.0.1:8000` pair into `(prefix, target)`.
+pub fn parse_route_pair(raw: &str) -> Result<(String, String), String> {
+    let (prefix, target) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid route '{raw}' (expected '/prefix=target')"))?;
+    let p = prefix.trim();
+    let t = target.trim();
+    if !p.starts_with('/') || t.is_empty() {
+        return Err(format!(
+            "invalid route '{raw}' (prefix must start with '/' and target must be non-empty)"
+        ));
+    }
+    Ok((p.to_owned(), t.to_owned()))
+}
+
+/// Shared HTTP client for local forwarding (accepts local self-signed Herd/Valet `.test` certs).
+pub fn build_local_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(300))
+        .build()
+        .unwrap_or_default()
+}
+
+/// Handles one incoming multiplexed Yamux data stream (HTTP, WebSocket, or Raw TCP).
+pub async fn handle_stream(
+    mut stream: Compat<yamux::Stream>,
+    header: StreamHeader,
+    table: TunnelRouteTable,
+    inspector: Option<Inspector>,
+    http_client: reqwest::Client,
+) {
+    match header.kind {
+        StreamKind::Tcp => {
+            let addr = table.default_target.connect_addr();
+            if let Ok(mut local) = TcpStream::connect(&addr).await {
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
+            }
+        }
+        StreamKind::Ws => {
+            let addr = table.default_target.connect_addr();
+            if let Ok(local) = TcpStream::connect(&addr).await {
+                if let Some(insp) = inspector {
+                    proxy_websocket_with_tap(stream, local, header, table.scope_key, insp).await;
+                } else {
+                    let mut local = local;
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
+                }
+            }
+        }
+        StreamKind::Http => {
+            let io = TokioIo::new(stream);
+            let header = Arc::new(header);
+            let table = Arc::new(table);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let header = Arc::clone(&header);
+                let table = Arc::clone(&table);
+                let inspector = inspector.clone();
+                let client = http_client.clone();
+                async move {
+                    Ok::<_, Infallible>(
+                        forward_http_request(req, &header, &table, inspector, client).await,
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(io, svc)
+                .await;
+        }
+    }
+}
+
+type RespBody = BoxBody<Bytes, std::io::Error>;
+
+fn full_body(bytes: impl Into<Bytes>) -> RespBody {
+    Full::new(bytes.into())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+/// Forwards a single HTTP/1.1 request through CORS, Local Mocks, Mid-Flight Breakpoints,
+/// path-prefix routing, header rewrites, zero-buffered SSE tap, and Inspector capture.
+async fn forward_http_request(
+    req: Request<Incoming>,
+    stream_header: &StreamHeader,
+    table: &TunnelRouteTable,
+    inspector: Option<Inspector>,
+    client: reqwest::Client,
+) -> Response<RespBody> {
+    let started = Instant::now();
+    let (parts, incoming_body) = req.into_parts();
+
+    let mut method = parts.method.as_str().to_owned();
+    let mut path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+    let mut req_headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_owned(),
+                v.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let incoming_host = stream_header.host.clone().or_else(|| {
+        req_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map(|(_, v)| v.clone())
+    });
+
+    let mut req_body = match incoming_body.collect().await {
+        Ok(collected) => collected.to_bytes().to_vec(),
+        Err(err) => {
+            debug!(error = %err, "failed reading visitor HTTP body");
+            return simple_response(StatusCode::BAD_REQUEST, "failed reading request body");
+        }
+    };
+
+    let target = table.resolve_for_path(&path_and_query);
+
+    // 1. Local CORS preflight short-circuit (`--prevent-cors`).
+    if target.prevent_cors && method.eq_ignore_ascii_case("OPTIONS") {
+        let mut resp = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(full_body(Bytes::new()))
+            .expect("valid CORS preflight response");
+        apply_cors_headers(resp.headers_mut(), &req_headers);
+        return resp;
+    }
+
+    // 2. Local Mock rule interception (evaluated before breakpoints and upstream).
+    if let Some(ref insp) = inspector
+        && let Some(mock) = insp
+            .mocks()
+            .find_match(&table.scope_key, &method, &path_and_query)
+    {
+        if mock.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(mock.delay_ms)).await;
+        }
+        let status = StatusCode::from_u16(mock.status).unwrap_or(StatusCode::OK);
+        let mut resp = Response::builder().status(status);
+        let mut resp_headers = mock.headers.clone();
+        if !resp_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            resp_headers.push(("content-type".to_owned(), "application/json".to_owned()));
+        }
+        resp_headers.push(("x-telpora-mock".to_owned(), mock.id.clone()));
+        for (k, v) in &resp_headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                resp = resp.header(hn, hv);
+            }
+        }
+        let body_bytes = mock.body.into_bytes();
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        insp.record(CapturedExchange {
+            id: Uuid::new_v4(),
+            trace_id: Some(stream_header.trace_id),
+            route_id: stream_header.route_id.clone(),
+            scope_key: table.scope_key.clone(),
+            kind: TrafficKind::Http,
+            client_ip: stream_header.client_ip.clone(),
+            timestamp_unix_ms: now_unix_ms(),
+            duration_ms,
+            method,
+            path: path_and_query,
+            host: incoming_host,
+            request_headers: req_headers,
+            request_body: req_body,
+            status: status.as_u16(),
+            response_headers: resp_headers,
+            response_body: body_bytes.clone(),
+            decoded_webhook: None,
+            mocked: true,
+            ws_frames: Vec::new(),
+            sse_events: Vec::new(),
+        });
+        return resp
+            .body(full_body(body_bytes))
+            .unwrap_or_else(|_| simple_response(StatusCode::INTERNAL_SERVER_ERROR, "mock error"));
+    }
+
+    // 3. Mid-flight Breakpoint interception (pause -> mutate/respond/abort).
+    if let Some(ref insp) = inspector
+        && let Some(bp_rule) =
+            insp.breakpoints()
+                .find_match(&table.scope_key, &method, &path_and_query)
+    {
+        let (paused, rx) = insp.breakpoints().register_pause(
+            &bp_rule,
+            table.scope_key.clone(),
+            stream_header.route_id.clone(),
+            method.clone(),
+            path_and_query.clone(),
+            req_headers.clone(),
+            req_body.clone(),
+            now_unix_ms(),
+        );
+        let pause_id = paused.id.clone();
+        insp.emit_breakpoint_hit(paused);
+
+        let resolution = insp
+            .breakpoints()
+            .wait_for_resolution(
+                &pause_id,
+                rx,
+                Duration::from_secs(DEFAULT_BREAKPOINT_TIMEOUT_SECS),
+            )
+            .await;
+        insp.emit_breakpoint_resolved(pause_id);
+
+        match resolution {
+            BreakpointResolution::Continue {
+                method: m,
+                path: p,
+                headers: h,
+                body: b,
+            } => {
+                if let Some(new_method) = m
+                    && !new_method.trim().is_empty()
+                {
+                    method = new_method;
+                }
+                if let Some(new_path) = p
+                    && !new_path.trim().is_empty()
+                {
+                    path_and_query = new_path;
+                }
+                if let Some(new_headers) = h {
+                    req_headers = new_headers;
+                }
+                if let Some(new_body) = b {
+                    req_body = new_body;
+                }
+            }
+            BreakpointResolution::Respond {
+                status,
+                headers,
+                body,
+            } => {
+                let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                let mut builder = Response::builder().status(sc);
+                for (k, v) in &headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::from_bytes(k.as_bytes()),
+                        HeaderValue::from_str(v),
+                    ) {
+                        builder = builder.header(hn, hv);
+                    }
+                }
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                insp.record(CapturedExchange {
+                    id: Uuid::new_v4(),
+                    trace_id: Some(stream_header.trace_id),
+                    route_id: stream_header.route_id.clone(),
+                    scope_key: table.scope_key.clone(),
+                    kind: TrafficKind::Http,
+                    client_ip: stream_header.client_ip.clone(),
+                    timestamp_unix_ms: now_unix_ms(),
+                    duration_ms,
+                    method,
+                    path: path_and_query,
+                    host: incoming_host,
+                    request_headers: req_headers,
+                    request_body: req_body,
+                    status: sc.as_u16(),
+                    response_headers: headers,
+                    response_body: body.clone(),
+                    decoded_webhook: None,
+                    mocked: true,
+                    ws_frames: Vec::new(),
+                    sse_events: Vec::new(),
+                });
+                return builder.body(full_body(body)).unwrap_or_else(|_| {
+                    simple_response(StatusCode::BAD_GATEWAY, "bp respond err")
+                });
+            }
+            BreakpointResolution::Abort { reason } => {
+                let msg = reason.unwrap_or_else(|| "aborted at breakpoint".to_owned());
+                return simple_response(StatusCode::BAD_GATEWAY, &msg);
+            }
+        }
+    }
+
+    // 4. Re-resolve target if breakpoint mutated the path.
+    let target = table.resolve_for_path(&path_and_query);
+    let url = format!("{}{}", target.base_url(), path_and_query);
+
+    let Ok(req_method) = Method::from_bytes(method.as_bytes()) else {
+        return simple_response(StatusCode::BAD_REQUEST, "invalid HTTP method");
+    };
+
+    let mut upstream_req = client.request(req_method, &url);
+    let effective_host = target.effective_host_header(incoming_host.as_deref());
+    upstream_req = upstream_req.header("host", effective_host);
+
+    for (k, v) in &req_headers {
+        if is_hop_by_hop_or_host(k) {
+            continue;
+        }
+        upstream_req = upstream_req.header(k.as_str(), v.as_str());
+    }
+    for (k, v) in &target.request_headers {
+        upstream_req = upstream_req.header(k.as_str(), v.as_str());
+    }
+    if !req_body.is_empty() {
+        upstream_req = upstream_req.body(req_body.clone());
+    }
+
+    let upstream_resp = match upstream_req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            debug!(url = %url, error = %err, "local upstream connection failed");
+            return simple_response(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "failed connecting to local target {}: {err}",
+                    target.base_url()
+                ),
+            );
+        }
+    };
+
+    let status = upstream_resp.status();
+    let mut resp_headers: Vec<(String, String)> = upstream_resp
+        .headers()
+        .iter()
+        .filter(|(k, _)| !is_hop_by_hop_response(k.as_str()))
+        .map(|(k, v)| {
+            (
+                k.as_str().to_owned(),
+                v.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    for (k, v) in &target.response_headers {
+        resp_headers.push((k.clone(), v.clone()));
+    }
+
+    let is_sse = resp_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && v.to_ascii_lowercase().contains("text/event-stream")
+    });
+
+    // 5A. Zero-buffered SSE streaming path with live `SseEventRecord` capture.
+    if is_sse {
+        let entry_id = Uuid::new_v4();
+        let initial_duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+        if let Some(ref insp) = inspector {
+            insp.record(CapturedExchange {
+                id: entry_id,
+                trace_id: Some(stream_header.trace_id),
+                route_id: stream_header.route_id.clone(),
+                scope_key: table.scope_key.clone(),
+                kind: TrafficKind::Sse,
+                client_ip: stream_header.client_ip.clone(),
+                timestamp_unix_ms: now_unix_ms(),
+                duration_ms: initial_duration,
+                method,
+                path: path_and_query,
+                host: incoming_host,
+                request_headers: req_headers.clone(),
+                request_body: req_body,
+                status: status.as_u16(),
+                response_headers: resp_headers.clone(),
+                response_body: Vec::new(),
+                decoded_webhook: None,
+                mocked: false,
+                ws_frames: Vec::new(),
+                sse_events: Vec::new(),
+            });
+        }
+
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(32);
+        let insp_clone = inspector.clone();
+        tokio::spawn(async move {
+            let mut upstream_resp = upstream_resp;
+            let mut pending_text = String::new();
+            let mut seq = 0u64;
+            loop {
+                match upstream_resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if let Some(ref insp) = insp_clone {
+                            pending_text.push_str(&String::from_utf8_lossy(&chunk));
+                            while let Some(idx) = pending_text.find("\n\n") {
+                                let block = pending_text[..idx].to_owned();
+                                pending_text.drain(..idx + 2);
+                                if let Some(evt) = parse_sse_block(&block, &mut seq) {
+                                    insp.push_sse_event(entry_id, evt);
+                                }
+                            }
+                        }
+                        if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                        break;
+                    }
+                }
+            }
+            if let Some(ref insp) = insp_clone {
+                let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                insp.update_entry(entry_id, |e| e.duration_ms = dur);
+            }
+        });
+
+        let stream = tokio_stream_from_rx(rx);
+        let body: RespBody = BodyExt::boxed(StreamBody::new(stream));
+        let mut resp =
+            build_response_headers(status, &resp_headers, target.prevent_cors, &req_headers);
+        *resp.body_mut() = body;
+        return resp;
+    }
+
+    // 5B. Standard buffered HTTP response path with full capture.
+    let resp_bytes = upstream_resp.bytes().await.unwrap_or_default().to_vec();
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    if let Some(ref insp) = inspector {
+        insp.record(CapturedExchange {
+            id: Uuid::new_v4(),
+            trace_id: Some(stream_header.trace_id),
+            route_id: stream_header.route_id.clone(),
+            scope_key: table.scope_key.clone(),
+            kind: TrafficKind::Http,
+            client_ip: stream_header.client_ip.clone(),
+            timestamp_unix_ms: now_unix_ms(),
+            duration_ms,
+            method,
+            path: path_and_query,
+            host: incoming_host,
+            request_headers: req_headers.clone(),
+            request_body: req_body,
+            status: status.as_u16(),
+            response_headers: resp_headers.clone(),
+            response_body: resp_bytes.clone(),
+            decoded_webhook: None,
+            mocked: false,
+            ws_frames: Vec::new(),
+            sse_events: Vec::new(),
+        });
+    }
+
+    let mut resp = build_response_headers(status, &resp_headers, target.prevent_cors, &req_headers);
+    *resp.body_mut() = full_body(resp_bytes);
+    resp
+}
+
+fn build_response_headers(
+    status: StatusCode,
+    resp_headers: &[(String, String)],
+    prevent_cors: bool,
+    req_headers: &[(String, String)],
+) -> Response<RespBody> {
+    let mut resp = Response::new(full_body(Bytes::new()));
+    *resp.status_mut() = status;
+    for (k, v) in resp_headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            resp.headers_mut().append(hn, hv);
+        }
+    }
+    if prevent_cors {
+        apply_cors_headers(resp.headers_mut(), req_headers);
+    }
+    resp
+}
+
+fn apply_cors_headers(headers: &mut HeaderMap, req_headers: &[(String, String)]) {
+    let origin = req_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("*");
+    if let Ok(val) = HeaderValue::from_str(origin) {
+        headers.insert(HeaderName::from_static("access-control-allow-origin"), val);
+    }
+    headers.insert(
+        HeaderName::from_static("access-control-allow-methods"),
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"),
+    );
+    let req_hdrs = req_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("access-control-request-headers"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("Authorization, Content-Type, X-Requested-With");
+    if let Ok(val) = HeaderValue::from_str(req_hdrs) {
+        headers.insert(HeaderName::from_static("access-control-allow-headers"), val);
+    }
+    headers.insert(
+        HeaderName::from_static("access-control-allow-credentials"),
+        HeaderValue::from_static("true"),
+    );
+}
+
+fn simple_response(status: StatusCode, message: &str) -> Response<RespBody> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(full_body(message.as_bytes().to_vec()))
+        .expect("valid text response")
+}
+
+fn is_hop_by_hop_or_host(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "te"
+            | "trailer"
+    )
+}
+
+fn is_hop_by_hop_response(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "te"
+            | "trailer"
+    )
+}
+
+fn parse_sse_block(block: &str, seq: &mut u64) -> Option<SseEventRecord> {
+    let mut event_name: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut data_lines = Vec::new();
+    for line in block.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("event:") {
+            event_name = Some(rest.trim().to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix("id:") {
+            id = Some(rest.trim().to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+        }
+    }
+    if data_lines.is_empty() && event_name.is_none() {
+        return None;
+    }
+    *seq = seq.saturating_add(1);
+    Some(SseEventRecord {
+        seq: *seq,
+        event: event_name,
+        id,
+        data: data_lines.join("\n"),
+        timestamp_unix_ms: now_unix_ms(),
+    })
+}
+
+struct RxStream {
+    rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+}
+
+impl futures_util::Stream for RxStream {
+    type Item = Result<Frame<Bytes>, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn tokio_stream_from_rx(rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>) -> RxStream {
+    RxStream { rx }
+}
+
+/// Proxies a WebSocket (`101`) stream while recording an inspector entry and sniffing RFC 6455 frames.
+async fn proxy_websocket_with_tap(
+    edge_stream: Compat<yamux::Stream>,
+    local_stream: TcpStream,
+    header: StreamHeader,
+    scope_key: String,
+    inspector: Inspector,
+) {
+    let entry_id = Uuid::new_v4();
+    let started = Instant::now();
+    inspector.record(CapturedExchange {
+        id: entry_id,
+        trace_id: Some(header.trace_id),
+        route_id: header.route_id.clone(),
+        scope_key,
+        kind: TrafficKind::WebSocket,
+        client_ip: header.client_ip.clone(),
+        timestamp_unix_ms: now_unix_ms(),
+        duration_ms: 0,
+        method: "WS".to_owned(),
+        path: "/".to_owned(),
+        host: header.host.clone(),
+        request_headers: Vec::new(),
+        request_body: Vec::new(),
+        status: 101,
+        response_headers: Vec::new(),
+        response_body: Vec::new(),
+        decoded_webhook: None,
+        mocked: false,
+        ws_frames: Vec::new(),
+        sse_events: Vec::new(),
+    });
+
+    let (mut edge_read, mut edge_write) = tokio::io::split(edge_stream);
+    let (mut local_read, mut local_write) = tokio::io::split(local_stream);
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let insp_c2s = inspector.clone();
+    let seq_c2s = Arc::clone(&seq);
+    let c2s = async move {
+        let mut buf = [0u8; 8192];
+        let mut handshake_done = false;
+        while let Ok(n) = edge_read.read(&mut buf).await {
+            if n == 0 {
+                let _ = local_write.shutdown().await;
+                break;
+            }
+            if local_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            if !handshake_done {
+                if let Some(path) = extract_ws_request_path(&buf[..n]) {
+                    insp_c2s.update_entry(entry_id, |e| e.path = path);
+                }
+                handshake_done = true;
+            } else if let Some(frame) =
+                decode_ws_frame_preview(&buf[..n], WsDirection::ClientToServer, &seq_c2s)
+            {
+                insp_c2s.push_ws_frame(entry_id, frame);
+            }
+        }
+    };
+
+    let insp_s2c = inspector.clone();
+    let seq_s2c = Arc::clone(&seq);
+    let s2c = async move {
+        let mut buf = [0u8; 8192];
+        let mut handshake_done = false;
+        while let Ok(n) = local_read.read(&mut buf).await {
+            if n == 0 {
+                let _ = edge_write.shutdown().await;
+                break;
+            }
+            if edge_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            if !handshake_done {
+                handshake_done = true;
+            } else if let Some(frame) =
+                decode_ws_frame_preview(&buf[..n], WsDirection::ServerToClient, &seq_s2c)
+            {
+                insp_s2c.push_ws_frame(entry_id, frame);
+            }
+        }
+    };
+
+    let _ = tokio::join!(c2s, s2c);
+    let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    inspector.update_entry(entry_id, |e| e.duration_ms = dur);
+}
+
+fn extract_ws_request_path(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let first_line = text.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let _method = parts.next()?;
+    let path = parts.next()?;
+    Some(path.to_owned())
+}
+
+fn decode_ws_frame_preview(
+    bytes: &[u8],
+    direction: WsDirection,
+    seq_counter: &std::sync::atomic::AtomicU64,
+) -> Option<WsFrameRecord> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let opcode = match bytes[0] & 0x0f {
+        0x1 => "text",
+        0x2 => "binary",
+        0x8 => "close",
+        0x9 => "ping",
+        0xA => "pong",
+        _ => "continuation",
+    };
+    let masked = (bytes[1] & 0x80) != 0;
+    let mut len = usize::from(bytes[1] & 0x7f);
+    let mut offset = 2usize;
+    if len == 126 {
+        if bytes.len() < 4 {
+            return None;
+        }
+        len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+        offset = 4;
+    } else if len == 127 {
+        if bytes.len() < 10 {
+            return None;
+        }
+        len = usize::try_from(u64::from_be_bytes(bytes[2..10].try_into().ok()?)).unwrap_or(0);
+        offset = 10;
+    }
+    let mask_key = if masked {
+        if bytes.len() < offset + 4 {
+            return None;
+        }
+        let k = [
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ];
+        offset += 4;
+        Some(k)
+    } else {
+        None
+    };
+
+    let avail = bytes.len().saturating_sub(offset).min(len).min(1024);
+    let mut payload = bytes[offset..offset + avail].to_vec();
+    if let Some(k) = mask_key {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= k[i % 4];
+        }
+    }
+
+    let preview = if opcode == "text" {
+        String::from_utf8_lossy(&payload).into_owned()
+    } else {
+        format!("<{opcode} {len} bytes>")
+    };
+
+    let seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    Some(WsFrameRecord {
+        seq,
+        direction,
+        opcode: opcode.to_owned(),
+        payload_preview: preview,
+        size_bytes: len,
+        timestamp_unix_ms: now_unix_ms(),
+    })
+}
+
+/// Convenience helper for converting a `SocketAddr` into a single-entry [`TunnelRoutingMap`].
+#[must_use]
+pub fn single_socket_routing(route_id: &str, target: SocketAddr) -> TunnelRoutingMap {
+    let mut map = HashMap::new();
+    if let Ok(lt) = LocalTarget::parse(&target.to_string(), false) {
+        map.insert(
+            route_id.to_owned(),
+            TunnelRouteTable::single(route_id, Arc::new(lt)),
+        );
+    }
+    map
+}

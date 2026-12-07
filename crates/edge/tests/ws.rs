@@ -45,6 +45,7 @@ async fn proxies_bidirectional_websocket_101_and_supports_force_disconnect() {
             extra: None,
         }],
         limits: Limits::default(),
+        update_notice: None,
         extra: None,
     };
 
@@ -62,6 +63,8 @@ async fn proxies_bidirectional_websocket_101_and_supports_force_disconnect() {
             domain: None,
             port: None,
             target: upstream.to_string(),
+            policy: None,
+            extra: None,
         }],
         None,
     )

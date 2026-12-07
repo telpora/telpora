@@ -12,7 +12,9 @@
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",
+    "@tanstack/react-virtual": "^3.14.32",
     "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2",
     "@telpora/shared": "workspace:*",
     "@telpora/ui": "workspace:*",

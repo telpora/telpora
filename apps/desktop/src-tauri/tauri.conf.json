@@ -10,22 +10,44 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
+        "label": "main",
         "title": "Telpora",
-        "width": 1200,
-        "height": 780,
-        "minWidth": 960,
-        "minHeight": 620
+        "width": 1320,
+        "height": 840,
+        "minWidth": 1120,
+        "minHeight": 720,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 16, "y": 25 },
+        "dragDropEnabled": true
+      },
+      {
+        "label": "tray",
+        "title": "Telpora Quick Bar",
+        "url": "tray.html",
+        "width": 384,
+        "height": 564,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "visible": false,
+        "skipTaskbar": true,
+        "shadow": true,
+        "dragDropEnabled": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* https://*"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": ["binaries/telpora"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -50,6 +50,7 @@ async fn forwards_raw_tcp_streams_over_yamux_and_meters_bytes() {
             extra: None,
         }],
         limits: Limits::default(),
+        update_notice: None,
         extra: None,
     };
 
@@ -67,6 +68,8 @@ async fn forwards_raw_tcp_streams_over_yamux_and_meters_bytes() {
             domain: None,
             port: Some(public_port),
             target: upstream_addr.to_string(),
+            policy: None,
+            extra: None,
         }],
         None,
     )

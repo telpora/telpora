@@ -27,9 +27,13 @@ export interface NavSection {
 export interface AppShellProps {
   brandName?: string;
   brandSlot?: React.ReactNode;
+  onBrandClick?: () => void;
   navigation: NavSection[];
-  sidebarFooter?: React.ReactNode;
+  /** Signature primary CTA anchored above the sidebar footer (e.g. "New Tunnel"). */
+  sidebarCta?: React.ReactNode | ((collapsed: boolean) => React.ReactNode);
+  sidebarFooter?: React.ReactNode | ((collapsed: boolean) => React.ReactNode);
   headerActions?: React.ReactNode;
+  topBanner?: React.ReactNode;
   theme?: "light" | "dark";
   onToggleTheme?: () => void;
   collapsed?: boolean;
@@ -42,18 +46,25 @@ export interface AppShellProps {
     onBack?: () => void;
     onForward?: () => void;
     center?: React.ReactNode;
+    right?: React.ReactNode;
+    /** Adds left clearance for macOS Overlay traffic-light window controls. */
+    macosTrafficLights?: boolean;
   };
   renderLink?: (item: NavItem, className: string, content: React.ReactNode) => React.ReactNode;
   className?: string;
+  contentClassName?: string;
   children: React.ReactNode;
 }
 
 export function AppShell({
   brandName = "telpora",
   brandSlot,
+  onBrandClick,
   navigation,
+  sidebarCta,
   sidebarFooter,
   headerActions,
+  topBanner,
   theme,
   onToggleTheme,
   collapsed: controlledCollapsed,
@@ -62,6 +73,7 @@ export function AppShell({
   desktopTitlebar,
   renderLink,
   className,
+  contentClassName,
   children,
 }: AppShellProps) {
   const [internalCollapsed, setInternalCollapsed] = React.useState(defaultCollapsed);
@@ -73,184 +85,103 @@ export function AppShell({
     onCollapsedChange?.(next);
   };
 
+  const renderedCta =
+    typeof sidebarCta === "function" ? sidebarCta(isCollapsed) : sidebarCta;
+  const renderedFooter =
+    typeof sidebarFooter === "function" ? sidebarFooter(isCollapsed) : sidebarFooter;
+
   return (
     <div
       className={cn(
-        "flex h-screen w-full flex-col overflow-hidden bg-background text-foreground",
+        "flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground",
         className,
       )}
     >
+      {/* Seamless Borderless Desktop Titlebar (44px drag strip aligned to trafficLightPosition y=21) */}
       {desktopTitlebar ? (
         <div
           data-tauri-drag-region
-          className="flex h-10 shrink-0 items-center justify-between px-4 select-none"
+          className={cn(
+            "flex h-11 shrink-0 items-center bg-background pr-3 pl-4 select-none",
+            desktopTitlebar.macosTrafficLights && "pl-[84px]",
+          )}
         >
-          <div className="flex items-center gap-1">
+          <div className="flex h-7 items-center gap-0.5">
             <button
               type="button"
               disabled={!desktopTitlebar.canGoBack}
               onClick={desktopTitlebar.onBack}
               aria-label="Go back"
-              className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-35"
+              className="flex size-7 items-center justify-center rounded-full text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
             >
-              <CaretLeftIcon size={15} />
+              <CaretLeftIcon size={15} weight="bold" />
             </button>
             <button
               type="button"
               disabled={!desktopTitlebar.canGoForward}
               onClick={desktopTitlebar.onForward}
               aria-label="Go forward"
-              className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-35"
+              className="flex size-7 items-center justify-center rounded-full text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
             >
-              <CaretRightIcon size={15} />
+              <CaretRightIcon size={15} weight="bold" />
             </button>
           </div>
-          {desktopTitlebar.center ? (
-            <div className="text-xs font-medium text-muted-foreground">
-              {desktopTitlebar.center}
-            </div>
-          ) : null}
-          <div className="w-14" />
+          <div
+            data-tauri-drag-region
+            className="flex h-full flex-1 items-center justify-center"
+          >
+            {desktopTitlebar.center}
+          </div>
+          <div className="flex h-7 items-center justify-end gap-1">
+            {desktopTitlebar.right}
+          </div>
         </div>
       ) : null}
 
-      <div className="flex min-h-0 flex-1 gap-3 p-3">
+      {topBanner}
+
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Floating Rounded Sidebar */}
         <aside
+          data-slot="app-sidebar"
           className={cn(
-            "flex shrink-0 flex-col rounded-2xl border border-border/60 bg-sidebar text-sidebar-foreground transition-[width] duration-200",
+            "ms-3 mb-3 flex shrink-0 flex-col overflow-hidden rounded-2xl border border-border/60 bg-card text-sidebar-foreground transition-[width] duration-200",
+            desktopTitlebar ? "mt-0" : "mt-3",
             isCollapsed ? "w-[72px]" : "w-[248px]",
           )}
         >
+          {/* Sidebar Header */}
           <div
             className={cn(
-              "flex h-14 items-center px-3",
-              isCollapsed ? "justify-center" : "justify-between",
+              "flex items-center px-4 py-4",
+              isCollapsed ? "flex-col gap-2.5 pb-3" : "justify-between",
             )}
           >
-            <div className="flex items-center gap-2 overflow-hidden">
+            <button
+              type="button"
+              onClick={onBrandClick}
+              className="flex min-w-0 items-center gap-2.5 text-left outline-none"
+            >
               {brandSlot ?? (
                 <>
                   <TelporaMark />
                   {!isCollapsed ? (
-                    <span className="truncate text-base font-semibold tracking-tight lowercase">
+                    <span className="truncate text-[15px] font-semibold tracking-tight text-foreground lowercase">
                       {brandName}
                     </span>
                   ) : null}
                 </>
               )}
-            </div>
-            {!isCollapsed ? (
-              <div className="flex items-center gap-0.5">
-                {onToggleTheme ? (
-                  <button
-                    type="button"
-                    onClick={onToggleTheme}
-                    aria-label="Toggle color theme"
-                    className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-                  >
-                    {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={toggleCollapsed}
-                  aria-label="Collapse sidebar"
-                  className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-                >
-                  <SidebarSimpleIcon size={16} />
-                </button>
-              </div>
-            ) : null}
-          </div>
+            </button>
 
-          <nav className="flex-1 space-y-5 overflow-y-auto px-2.5 py-2">
-            {navigation.map((section, sIdx) => (
-              <div key={section.label ?? `section-${sIdx}`} className="space-y-1">
-                {section.label && !isCollapsed ? (
-                  <div className="px-2.5 pb-1 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                    {section.label}
-                  </div>
-                ) : null}
-                {section.items.map((item) => {
-                  const itemClass = cn(
-                    "group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-sm font-medium transition-colors",
-                    isCollapsed && "justify-center px-0",
-                    item.active
-                      ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                      : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
-                  );
-
-                  const content = (
-                    <>
-                      {item.icon ? (
-                        <span
-                          className={cn(
-                            "flex shrink-0 items-center justify-center",
-                            item.active && "text-foreground dark:text-brand-accent",
-                          )}
-                        >
-                          {item.icon}
-                        </span>
-                      ) : null}
-                      {!isCollapsed ? (
-                        <>
-                          <span className="flex-1 truncate text-left">
-                            {item.label}
-                          </span>
-                          {item.badge ? (
-                            <span className="shrink-0">{item.badge}</span>
-                          ) : null}
-                        </>
-                      ) : null}
-                    </>
-                  );
-
-                  if (renderLink) {
-                    return (
-                      <React.Fragment key={item.id}>
-                        {renderLink(item, itemClass, content)}
-                      </React.Fragment>
-                    );
-                  }
-
-                  if (item.href) {
-                    return (
-                      <a
-                        key={item.id}
-                        href={item.href}
-                        title={isCollapsed ? item.label : undefined}
-                        onClick={item.onClick}
-                        className={itemClass}
-                      >
-                        {content}
-                      </a>
-                    );
-                  }
-
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      title={isCollapsed ? item.label : undefined}
-                      onClick={item.onClick}
-                      className={itemClass}
-                    >
-                      {content}
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
-          </nav>
-
-          {isCollapsed ? (
-            <div className="flex flex-col items-center gap-1 p-2.5">
+            <div className={cn("flex items-center", isCollapsed ? "flex-col gap-1" : "gap-0.5")}>
               {onToggleTheme ? (
                 <button
                   type="button"
                   onClick={onToggleTheme}
                   aria-label="Toggle color theme"
-                  className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                  title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+                  className="flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
                 >
                   {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
                 </button>
@@ -258,24 +189,146 @@ export function AppShell({
               <button
                 type="button"
                 onClick={toggleCollapsed}
-                aria-label="Expand sidebar"
-                className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                className="flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
               >
                 <SidebarSimpleIcon size={16} />
               </button>
             </div>
-          ) : sidebarFooter ? (
-            <div className="border-t border-sidebar-border p-3">{sidebarFooter}</div>
+          </div>
+
+          <div className="mx-3 h-px bg-border/60" />
+
+          {/* Scrollable Navigation Sections with soft bottom fade */}
+          <div className="relative min-h-0 flex-1">
+            <nav className="h-full overflow-y-auto px-3 pt-3 pb-10">
+              {navigation.map((section, sIdx) => (
+                <div
+                  key={section.label ?? `section-${sIdx}`}
+                  className={sIdx > 0 ? "mt-5" : undefined}
+                >
+                  {section.label && !isCollapsed ? (
+                    <p className="mb-1.5 px-2.5 text-[10.5px] font-semibold tracking-widest text-muted-foreground/60 uppercase">
+                      {section.label}
+                    </p>
+                  ) : null}
+                  {isCollapsed && sIdx > 0 ? (
+                    <div className="mx-2 my-3 h-px bg-border/60" />
+                  ) : null}
+                  <div className="space-y-0.5">
+                    {section.items.map((item) => {
+                      const itemClass = cn(
+                        "relative flex w-full items-center rounded-xl px-3 py-2 text-[13.5px] font-medium transition-colors",
+                        isCollapsed ? "justify-center px-0" : "gap-3",
+                        item.active
+                          ? "bg-foreground/[0.075] text-foreground"
+                          : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
+                      );
+
+                      const content = (
+                        <>
+                          {item.icon ? (
+                            <span
+                              className={cn(
+                                "flex shrink-0 items-center justify-center [&_svg]:size-[17px]",
+                                item.active && "text-foreground dark:text-brand-accent",
+                              )}
+                            >
+                              {item.icon}
+                            </span>
+                          ) : null}
+                          {!isCollapsed ? (
+                            <>
+                              <span className="flex-1 truncate text-left">
+                                {item.label}
+                              </span>
+                              {item.badge !== undefined && item.badge !== null ? (
+                                typeof item.badge === "number" ? (
+                                  item.badge > 0 ? (
+                                    <span className="shrink-0 font-mono text-xs text-muted-foreground/65 tabular-nums">
+                                      {item.badge}
+                                    </span>
+                                  ) : null
+                                ) : (
+                                  <span className="shrink-0">{item.badge}</span>
+                                )
+                              ) : null}
+                            </>
+                          ) : null}
+                        </>
+                      );
+
+                      if (renderLink) {
+                        return (
+                          <React.Fragment key={item.id}>
+                            {renderLink(item, itemClass, content)}
+                          </React.Fragment>
+                        );
+                      }
+
+                      if (item.href) {
+                        return (
+                          <a
+                            key={item.id}
+                            href={item.href}
+                            title={isCollapsed ? item.label : undefined}
+                            onClick={item.onClick}
+                            className={itemClass}
+                          >
+                            {content}
+                          </a>
+                        );
+                      }
+
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          title={isCollapsed ? item.label : undefined}
+                          onClick={item.onClick}
+                          className={itemClass}
+                        >
+                          {content}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </nav>
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-card to-transparent" />
+          </div>
+
+          {/* Signature Primary CTA above footer */}
+          {renderedCta ? <div className="px-3 pb-2">{renderedCta}</div> : null}
+
+          {/* Footer / Account Section */}
+          {renderedFooter ? (
+            <div className="px-3 pt-1 pb-3.5">
+              <div className="mx-1 mb-2.5 h-px bg-border/60" />
+              <div className={isCollapsed ? "flex justify-center" : undefined}>
+                {renderedFooter}
+              </div>
+            </div>
           ) : null}
         </aside>
 
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Seamless Content Scroll Area */}
+        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain">
           {headerActions ? (
-            <div className="flex shrink-0 items-center justify-end gap-2 px-4 pb-3">
+            <div className="mx-auto flex w-full max-w-[1440px] items-center justify-end gap-2 px-6 pt-4 lg:px-8">
               {headerActions}
             </div>
           ) : null}
-          <div className="flex-1 overflow-y-auto px-4 pb-6">{children}</div>
+          <div
+            className={cn(
+              "mx-auto w-full max-w-[1440px] px-6 py-5 lg:px-8",
+              contentClassName,
+            )}
+          >
+            {children}
+          </div>
         </main>
       </div>
     </div>

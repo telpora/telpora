@@ -1,6 +1,12 @@
-//! Shared Telpora tunnel client, multi-profile keychain, discovery, local inspector,
-//! TOML webhook decoders, dev-server auto-detection, and MCP security guardrails.
+//! Shared Telpora client engine: unified `telporad` daemon, multi-profile Keychain,
+//! discovery, local HTTP/WS/SSE forwarder, Inspector & Intercept (Breakpoints/Mocks/Diff/Exporters),
+//! 16 TOML decoders, auto-detection, static server, CLI installer, verified updater,
+//! BYOK AI Copilot, and Local MCP v2.
 
+pub mod ai_copilot;
+pub mod api_client;
+pub mod cli_installer;
+pub mod daemon;
 pub mod decoder;
 pub mod detect;
 pub mod discovery;
@@ -8,7 +14,10 @@ pub mod inspector;
 pub mod keychain;
 pub mod mcp;
 pub mod profile;
+pub mod stacks;
+pub mod static_server;
 pub mod tunnel;
+pub mod updater;
 
 pub use telpora_protocol as protocol;
 
@@ -65,6 +74,9 @@ pub enum Error {
 
     #[error("webhook decoder error: {0}")]
     Decoder(String),
+
+    #[error("daemon error: {0}")]
+    Daemon(String),
 
     #[error("protocol error: {0}")]
     Protocol(#[from] telpora_protocol::Error),

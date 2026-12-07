@@ -117,6 +117,7 @@ async fn cli_e2e_tunnel_with_embedded_inspector_spa_capture_and_replay() {
             extra: None,
         }],
         limits: Limits::default(),
+        update_notice: None,
         extra: None,
     };
     let ctrl = Arc::new(MockEdgeControl {
@@ -151,6 +152,8 @@ async fn cli_e2e_tunnel_with_embedded_inspector_spa_capture_and_replay() {
             domain: Some("local.test".into()),
             port: None,
             target: upstream_addr.to_string(),
+            policy: None,
+            extra: None,
         }],
         reconnect: ReconnectPolicy::default(),
         inspector: Some(inspector.clone()),

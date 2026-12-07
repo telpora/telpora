@@ -1,2 +1,59 @@
 @import "@telpora/ui/styles/theme.css";
 @source "../../../packages/ui/src";
+
+@layer base {
+  html,
+  body,
+  #root,
+  #tray-root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    user-select: none;
+  }
+
+  main,
+  [data-slot="dialog-content"],
+  [data-slot="alert-dialog-content"],
+  [data-slot="popover-content"],
+  input,
+  textarea,
+  pre,
+  code,
+  .cm-content,
+  .selectable {
+    user-select: text;
+  }
+
+  button,
+  [role="tab"],
+  [data-tauri-drag-region] {
+    user-select: none;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.cm-editor {
+  max-width: 100%;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.cm-editor.cm-focused {
+  outline: none;
+}
+
+/* Glassmorphic Sonner Toast styling */
+[data-sonner-toast] {
+  background: color-mix(in srgb, var(--popover) 94%, transparent) !important;
+  color: var(--popover-foreground) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 16px !important;
+  backdrop-filter: blur(12px);
+}

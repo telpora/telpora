@@ -1,0 +1,206 @@
+//! Daemon lifecycle, OS service, bundled CLI PATH installer, custom decoders,
+//! Desktop preferences, autostart, updates, and window control commands.
+
+use std::fs;
+use std::time::Duration;
+
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
+use telpora_client::cli_installer::{
+    CliInstallStatus, check_cli_status, install_bundled_cli, uninstall_bundled_cli,
+};
+use telpora_client::daemon::log_file_path;
+use telpora_client::daemon::protocol::{
+    DaemonHealthResponse, DecoderSaveRequest, DecoderTestRequest,
+};
+use telpora_client::daemon::service::{
+    ServiceStatus, install_service, service_status, uninstall_service,
+};
+use telpora_client::decoder::DecoderSummary;
+use telpora_client::updater::{UpdateCheckResult, check_for_update};
+
+use crate::state::{AppState, DesktopPrefs};
+use crate::tray::show_main_window;
+
+#[tauri::command]
+pub async fn get_daemon_health(
+    state: State<'_, AppState>,
+) -> Result<Option<DaemonHealthResponse>, String> {
+    match state.try_daemon().await? {
+        Some(client) => Ok(client.health().await.ok()),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub async fn ensure_daemon_running(
+    state: State<'_, AppState>,
+) -> Result<DaemonHealthResponse, String> {
+    let client = state.daemon().await?;
+    client.health().await
+}
+
+#[tauri::command]
+pub async fn stop_daemon(state: State<'_, AppState>) -> Result<bool, String> {
+    if let Some(client) = state.try_daemon().await? {
+        let _ = client.shutdown().await;
+        state.clear_cached_daemon().await;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+pub async fn restart_daemon(state: State<'_, AppState>) -> Result<DaemonHealthResponse, String> {
+    if let Some(client) = state.try_daemon().await? {
+        let _ = client.shutdown().await;
+        state.clear_cached_daemon().await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+    let fresh = state.daemon().await?;
+    fresh.health().await
+}
+
+#[tauri::command]
+pub fn get_daemon_service_status() -> Result<ServiceStatus, String> {
+    service_status()
+}
+
+#[tauri::command]
+pub fn install_daemon_service() -> Result<ServiceStatus, String> {
+    install_service()
+}
+
+#[tauri::command]
+pub fn uninstall_daemon_service() -> Result<ServiceStatus, String> {
+    uninstall_service()
+}
+
+#[tauri::command]
+pub fn read_daemon_logs(tail_lines: Option<usize>) -> Result<String, String> {
+    let path = log_file_path()?;
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let limit = tail_lines.unwrap_or(200);
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(limit);
+    Ok(lines[start..].join("\n"))
+}
+
+#[tauri::command]
+pub fn get_cli_install_status() -> CliInstallStatus {
+    check_cli_status()
+}
+
+#[tauri::command]
+pub fn install_cli_to_path() -> Result<CliInstallStatus, String> {
+    install_bundled_cli()?;
+    Ok(check_cli_status())
+}
+
+#[tauri::command]
+pub fn uninstall_cli_from_path() -> Result<CliInstallStatus, String> {
+    uninstall_bundled_cli()?;
+    Ok(check_cli_status())
+}
+
+#[tauri::command]
+pub async fn list_decoders(state: State<'_, AppState>) -> Result<Vec<DecoderSummary>, String> {
+    let daemon = state.daemon().await?;
+    daemon.decoders_list().await
+}
+
+#[tauri::command]
+pub async fn save_custom_decoder(
+    state: State<'_, AppState>,
+    request: DecoderSaveRequest,
+) -> Result<Vec<DecoderSummary>, String> {
+    let daemon = state.daemon().await?;
+    daemon.decoders_save(&request).await
+}
+
+#[tauri::command]
+pub async fn delete_custom_decoder(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<bool, String> {
+    let daemon = state.daemon().await?;
+    daemon.decoders_delete(&name).await
+}
+
+#[tauri::command]
+pub async fn test_custom_decoder(
+    state: State<'_, AppState>,
+    request: DecoderTestRequest,
+) -> Result<serde_json::Value, String> {
+    let daemon = state.daemon().await?;
+    daemon.decoders_test(&request).await
+}
+
+#[tauri::command]
+pub async fn reload_decoders(state: State<'_, AppState>) -> Result<bool, String> {
+    let daemon = state.daemon().await?;
+    daemon.decoders_reload().await
+}
+
+#[tauri::command]
+pub fn get_desktop_prefs(state: State<'_, AppState>) -> DesktopPrefs {
+    state.prefs()
+}
+
+#[tauri::command]
+pub fn save_desktop_prefs(
+    state: State<'_, AppState>,
+    prefs: DesktopPrefs,
+) -> Result<DesktopPrefs, String> {
+    state.save_prefs(prefs)
+}
+
+#[tauri::command]
+pub fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let mgr = app.autolaunch();
+    if enabled {
+        mgr.enable().map_err(|e| e.to_string())?;
+    } else {
+        mgr.disable().map_err(|e| e.to_string())?;
+    }
+    mgr.is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn check_cli_update() -> Result<UpdateCheckResult, String> {
+    check_for_update(env!("CARGO_PKG_VERSION")).await
+}
+
+#[tauri::command]
+pub fn open_main_window(app: AppHandle) {
+    show_main_window(&app);
+}
+
+#[tauri::command]
+pub fn hide_tray_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("tray") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+pub fn quit_ui_keep_tunnels(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+pub async fn stop_all_and_quit(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(Some(client)) = state.try_daemon().await {
+        let _ = client.tunnels_stop_all().await;
+    }
+    app.exit(0);
+    Ok(())
+}

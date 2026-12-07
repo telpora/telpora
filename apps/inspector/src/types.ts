@@ -1,7 +1,36 @@
 export type HeaderEntry = [string, string];
 
+export type TrafficKind = "http" | "web_socket" | "sse";
+export type WsDirection = "client_to_server" | "server_to_client";
+export type ExportFormat =
+  | "curl"
+  | "httpie"
+  | "fetch"
+  | "har"
+  | "pest"
+  | "reqwest"
+  | "ai_markdown";
+
+export interface WsFrameRecord {
+  seq: number;
+  direction: WsDirection;
+  opcode: string;
+  payload_preview: string;
+  size_bytes: number;
+  timestamp_unix_ms: number;
+}
+
+export interface SseEventRecord {
+  seq: number;
+  event?: string | null;
+  id?: string | null;
+  data: string;
+  timestamp_unix_ms: number;
+}
+
 export interface WebhookDecode {
   provider: string;
+  category?: "webhook" | "ai" | "custom" | string;
   eventType?: string;
   summary?: string;
   verified?: boolean;
@@ -10,6 +39,11 @@ export interface WebhookDecode {
 
 export interface CapturedRequest {
   id: string;
+  routeId: string;
+  scopeKey: string;
+  kind: TrafficKind;
+  clientIp: string;
+  host: string | null;
   method: string;
   path: string;
   query: string;
@@ -23,11 +57,123 @@ export interface CapturedRequest {
   requestSize: number;
   responseSize: number;
   webhook: WebhookDecode | null;
+  mocked: boolean;
+  wsFrames: WsFrameRecord[];
+  sseEvents: SseEventRecord[];
   replayedFrom: string | null;
 }
 
+export interface TrafficStats {
+  total_entries: number;
+  errors_4xx: number;
+  errors_5xx: number;
+  ws_entries: number;
+  sse_entries: number;
+  mocked_entries: number;
+  avg_duration_ms: number;
+  paused_breakpoints: number;
+}
+
+export interface BreakpointRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  scope_key?: string | null;
+  method?: string | null;
+  path_pattern: string;
+}
+
+export interface PausedRequest {
+  id: string;
+  rule_id: string;
+  rule_name: string;
+  scope_key: string;
+  route_id: string;
+  method: string;
+  path: string;
+  headers: HeaderEntry[];
+  body: number[];
+  paused_at_unix_ms: number;
+}
+
+export type BreakpointResolution =
+  | {
+      action: "continue";
+      method?: string | null;
+      path?: string | null;
+      headers?: HeaderEntry[] | null;
+      body?: number[] | null;
+    }
+  | {
+      action: "respond";
+      status: number;
+      headers: HeaderEntry[];
+      body: number[];
+    }
+  | {
+      action: "abort";
+      reason?: string | null;
+    };
+
+export interface MockRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  scope_key?: string | null;
+  method?: string | null;
+  path_pattern: string;
+  status: number;
+  headers: HeaderEntry[];
+  body: string;
+  delay_ms: number;
+}
+
+export type DiffChangeKind = "unchanged" | "added" | "removed" | "changed";
+
+export interface HeaderDiffEntry {
+  name: string;
+  kind: DiffChangeKind;
+  left: string | null;
+  right: string | null;
+}
+
+export interface BodyDiffLine {
+  kind: DiffChangeKind;
+  text: string;
+}
+
+export interface EntryDiffResult {
+  left_id: string;
+  right_id: string;
+  method_changed: boolean;
+  left_method: string;
+  right_method: string;
+  path_changed: boolean;
+  left_path: string;
+  right_path: string;
+  status_changed: boolean;
+  left_status: number;
+  right_status: number;
+  duration_delta_ms: number;
+  request_headers: HeaderDiffEntry[];
+  response_headers: HeaderDiffEntry[];
+  request_body_lines: BodyDiffLine[];
+  response_body_lines: BodyDiffLine[];
+}
+
+export type InspectorEvent =
+  | { kind: "entry_recorded"; entry: unknown }
+  | { kind: "entry_updated"; entry: unknown }
+  | { kind: "ws_frame"; entry_id: string; frame: WsFrameRecord }
+  | { kind: "sse_event"; entry_id: string; event: SseEventRecord }
+  | { kind: "breakpoint_hit"; paused: PausedRequest }
+  | { kind: "breakpoint_resolved"; pause_id: string }
+  | { kind: "cleared"; tunnel: string | null }
+  | { kind: "capture_paused_changed"; paused_scopes: string[] };
+
 export type MethodFilter = "ALL" | "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type StatusFilter = "ALL" | "2xx" | "3xx" | "4xx" | "5xx";
+export type KindFilter = "ALL" | TrafficKind;
 
 function normalizeHeaders(raw: unknown): HeaderEntry[] {
   if (!raw) return [];
@@ -45,7 +191,7 @@ function normalizeHeaders(raw: unknown): HeaderEntry[] {
   return [];
 }
 
-function decodeBody(raw: unknown, base64Raw?: unknown): string {
+export function decodeBytes(raw: unknown, base64Raw?: unknown): string {
   if (typeof raw === "string") return raw;
   if (Array.isArray(raw) && raw.every((n) => typeof n === "number")) {
     try {
@@ -71,6 +217,10 @@ function decodeBody(raw: unknown, base64Raw?: unknown): string {
   return "";
 }
 
+export function encodeBytes(text: string): number[] {
+  return Array.from(new TextEncoder().encode(text));
+}
+
 function normalizeWebhook(record: Record<string, unknown>): WebhookDecode | null {
   const nested = (record.webhook ?? record.decoded_webhook ?? record.decoded) as
     | Record<string, unknown>
@@ -87,6 +237,7 @@ function normalizeWebhook(record: Record<string, unknown>): WebhookDecode | null
     }
     return {
       provider: nested.provider,
+      category: typeof nested.category === "string" ? nested.category : undefined,
       eventType:
         typeof nested.event_type === "string"
           ? nested.event_type
@@ -119,6 +270,12 @@ function normalizeTimestamp(raw: unknown): string {
   return new Date().toISOString();
 }
 
+function normalizeKind(raw: unknown): TrafficKind {
+  if (raw === "web_socket" || raw === "websocket" || raw === "ws") return "web_socket";
+  if (raw === "sse") return "sse";
+  return "http";
+}
+
 export function normalizeRequest(raw: unknown): CapturedRequest | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
@@ -134,11 +291,25 @@ export function normalizeRequest(raw: unknown): CapturedRequest | null {
     query = rawPath.slice(idx + 1);
   }
 
-  const requestBody = decodeBody(r.request_body ?? r.req_body, r.request_body_base64);
-  const responseBody = decodeBody(r.response_body ?? r.res_body, r.response_body_base64);
+  const requestBody = decodeBytes(r.request_body ?? r.req_body, r.request_body_base64);
+  const responseBody = decodeBytes(r.response_body ?? r.res_body, r.response_body_base64);
+  const routeId = String(r.route_id ?? "");
+  const scopeKey =
+    typeof r.scope_key === "string" && r.scope_key.trim().length > 0 ? r.scope_key : routeId;
+  const replayedFrom =
+    typeof r.replayed_from === "string"
+      ? r.replayed_from
+      : routeId.startsWith("replay:")
+        ? routeId.slice("replay:".length)
+        : null;
 
   return {
     id,
+    routeId,
+    scopeKey,
+    kind: normalizeKind(r.kind),
+    clientIp: String(r.client_ip ?? ""),
+    host: typeof r.host === "string" ? r.host : null,
     method: String(r.method ?? "GET").toUpperCase(),
     path,
     query,
@@ -154,16 +325,23 @@ export function normalizeRequest(raw: unknown): CapturedRequest | null {
     requestSize: Number(r.request_size ?? requestBody.length),
     responseSize: Number(r.response_size ?? responseBody.length),
     webhook: normalizeWebhook(r),
-    replayedFrom: typeof r.replayed_from === "string" ? r.replayed_from : null,
+    mocked: Boolean(r.mocked),
+    wsFrames: Array.isArray(r.ws_frames) ? (r.ws_frames as WsFrameRecord[]) : [],
+    sseEvents: Array.isArray(r.sse_events) ? (r.sse_events as SseEventRecord[]) : [],
+    replayedFrom,
   };
 }
 
 export function normalizeRequestsResponse(payload: unknown): CapturedRequest[] {
   const list = Array.isArray(payload)
     ? payload
-    : payload && typeof payload === "object" && Array.isArray((payload as Record<string, unknown>).requests)
+    : payload &&
+        typeof payload === "object" &&
+        Array.isArray((payload as Record<string, unknown>).requests)
       ? ((payload as Record<string, unknown>).requests as unknown[])
-      : payload && typeof payload === "object" && Array.isArray((payload as Record<string, unknown>).items)
+      : payload &&
+          typeof payload === "object" &&
+          Array.isArray((payload as Record<string, unknown>).items)
         ? ((payload as Record<string, unknown>).items as unknown[])
         : [];
 

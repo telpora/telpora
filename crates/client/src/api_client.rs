@@ -1,0 +1,302 @@
+//! Profile-aware REST client for interacting with Telpora Cloud Console or self-hosted
+//! `telpora-server` resource APIs (subdomains, custom domains, TCP ports, Cloud Webhook Inbox).
+
+use serde_json::Value;
+
+use crate::keychain::{Keychain, TokenSlot};
+use crate::profile::Profile;
+use crate::stacks::{PresetCatalogPayload, StackPresetRecord};
+
+/// Outcome of fetching `GET /api/v1/presets` with conditional `If-None-Match` ETag support.
+#[derive(Debug, Clone)]
+pub enum PresetCatalogFetch {
+    NotModified,
+    Updated {
+        etag: Option<String>,
+        presets: Vec<StackPresetRecord>,
+    },
+}
+
+/// Authenticated REST API client bound strictly to a single [`Profile`]'s `server_url`.
+#[derive(Clone)]
+pub struct ControlPlaneApi {
+    base_url: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl ControlPlaneApi {
+    /// Constructs a new REST client for `base_url` authenticated with Bearer `token`.
+    #[must_use]
+    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            token: token.into(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Resolves credentials for `profile` (verifying host-binding) and builds a [`ControlPlaneApi`].
+    pub fn from_profile(
+        profile: &Profile,
+        keychain: &Keychain,
+        slot: TokenSlot,
+    ) -> Result<Self, String> {
+        let token = keychain
+            .resolve_token(profile, slot, &profile.server_url)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "no API token stored for profile '{}'; run `telpora login`",
+                    profile.name
+                )
+            })?;
+        Ok(Self::new(&profile.server_url, token))
+    }
+
+    async fn get_json(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| format!("request failed ({url}): {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("invalid JSON from {url}: {e}"))
+    }
+
+    async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("request failed ({url}): {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+        }
+        if text.trim().is_empty() {
+            return Ok(serde_json::json!({ "ok": true }));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("invalid JSON from {url}: {e}"))
+    }
+
+    async fn delete_json(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| format!("request failed ({url}): {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+        }
+        if text.trim().is_empty() {
+            return Ok(serde_json::json!({ "ok": true }));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("invalid JSON from {url}: {e}"))
+    }
+
+    pub async fn whoami(&self) -> Result<Value, String> {
+        self.get_json("/api/v1/whoami").await
+    }
+
+    pub async fn regions(&self) -> Result<Value, String> {
+        self.get_json("/api/v1/regions").await
+    }
+
+    pub async fn list_subdomains(&self) -> Result<Value, String> {
+        self.get_json("/api/v1/subdomains").await
+    }
+
+    pub async fn reserve_subdomain(&self, name: &str) -> Result<Value, String> {
+        self.post_json("/api/v1/subdomains", &serde_json::json!({ "name": name }))
+            .await
+    }
+
+    pub async fn delete_subdomain(&self, id: &str) -> Result<Value, String> {
+        self.delete_json(&format!("/api/v1/subdomains/{id}")).await
+    }
+
+    pub async fn list_domains(&self) -> Result<Value, String> {
+        self.get_json("/api/v1/domains").await
+    }
+
+    pub async fn add_domain(&self, host: &str) -> Result<Value, String> {
+        self.post_json("/api/v1/domains", &serde_json::json!({ "host": host }))
+            .await
+    }
+
+    pub async fn verify_domain(&self, id: &str) -> Result<Value, String> {
+        self.post_json(
+            &format!("/api/v1/domains/{id}/verify"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn delete_domain(&self, id: &str) -> Result<Value, String> {
+        self.delete_json(&format!("/api/v1/domains/{id}")).await
+    }
+
+    pub async fn list_tcp_ports(&self) -> Result<Value, String> {
+        self.get_json("/api/v1/tcp-ports").await
+    }
+
+    pub async fn reserve_tcp_port(&self, port: Option<u16>) -> Result<Value, String> {
+        self.post_json("/api/v1/tcp-ports", &serde_json::json!({ "port": port }))
+            .await
+    }
+
+    pub async fn delete_tcp_port(&self, id: &str) -> Result<Value, String> {
+        self.delete_json(&format!("/api/v1/tcp-ports/{id}")).await
+    }
+
+    pub async fn list_inbox(&self, limit: Option<usize>) -> Result<Value, String> {
+        let q = limit.map_or_else(String::new, |l| format!("?limit={l}"));
+        self.get_json(&format!("/api/v1/inbox{q}")).await
+    }
+
+    pub async fn replay_inbox(&self, delivery_id: &str) -> Result<Value, String> {
+        self.post_json(
+            &format!("/api/v1/inbox/{delivery_id}/replay"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Fetches `/api/v1/presets` with optional `If-None-Match` ETag header (authenticated).
+    pub async fn fetch_presets(&self, etag: Option<&str>) -> Result<PresetCatalogFetch, String> {
+        let url = format!("{}/api/v1/presets", self.base_url);
+        let mut req = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json");
+        if let Some(tag) = etag.filter(|t| !t.trim().is_empty()) {
+            req = req.header("if-none-match", tag);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("request failed ({url}): {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(PresetCatalogFetch::NotModified);
+        }
+        let status = resp.status();
+        let next_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+        }
+        let catalog: PresetCatalogPayload =
+            serde_json::from_str(&text).map_err(|e| format!("invalid preset catalog JSON: {e}"))?;
+        Ok(PresetCatalogFetch::Updated {
+            etag: next_etag,
+            presets: catalog.presets,
+        })
+    }
+
+    /// Fetches published global `/api/v1/presets` without authentication (public catalog).
+    pub async fn fetch_public_presets(
+        base_url: &str,
+        etag: Option<&str>,
+    ) -> Result<PresetCatalogFetch, String> {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_default();
+        let url = format!("{}/api/v1/presets", base_url.trim_end_matches('/'));
+        let mut req = http.get(&url).header("accept", "application/json");
+        if let Some(tag) = etag.filter(|t| !t.trim().is_empty()) {
+            req = req.header("if-none-match", tag);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("request failed ({url}): {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(PresetCatalogFetch::NotModified);
+        }
+        let status = resp.status();
+        let next_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+        }
+        let catalog: PresetCatalogPayload =
+            serde_json::from_str(&text).map_err(|e| format!("invalid preset catalog JSON: {e}"))?;
+        Ok(PresetCatalogFetch::Updated {
+            etag: next_etag,
+            presets: catalog.presets,
+        })
+    }
+
+    /// Creates a team-shared Workspace preset on Telpora Cloud (`POST /api/v1/presets`).
+    pub async fn create_workspace_preset(&self, body: &Value) -> Result<StackPresetRecord, String> {
+        let val = self.post_json("/api/v1/presets", body).await?;
+        let preset_val = val.get("preset").cloned().unwrap_or(val);
+        serde_json::from_value(preset_val).map_err(|e| format!("invalid preset response: {e}"))
+    }
+
+    /// Updates a team-shared Workspace preset on Telpora Cloud (`PATCH /api/v1/presets/{id}`).
+    pub async fn update_workspace_preset(
+        &self,
+        id: &str,
+        body: &Value,
+    ) -> Result<StackPresetRecord, String> {
+        let url = format!("{}/api/v1/presets/{id}", self.base_url);
+        let resp = self
+            .http
+            .patch(&url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("request failed ({url}): {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+        }
+        let val: Value =
+            serde_json::from_str(&text).map_err(|e| format!("invalid JSON from {url}: {e}"))?;
+        let preset_val = val.get("preset").cloned().unwrap_or(val);
+        serde_json::from_value(preset_val).map_err(|e| format!("invalid preset response: {e}"))
+    }
+
+    /// Deletes a team-shared Workspace preset on Telpora Cloud (`DELETE /api/v1/presets/{id}`).
+    pub async fn delete_workspace_preset(&self, id: &str) -> Result<Value, String> {
+        self.delete_json(&format!("/api/v1/presets/{id}")).await
+    }
+}

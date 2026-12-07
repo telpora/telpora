@@ -1,4 +1,5 @@
-//! Public lean edge policy evaluators: `IpAllow` (IPv4/IPv6 CIDR), `BasicAuth`, and `Hmac`.
+//! Public edge policy evaluators: `IpDeny` (deny-before-allow), `IpAllow` (IPv4/IPv6 CIDR),
+//! `BasicAuth`, constant-time `BearerToken`, and `Hmac`.
 
 use std::net::IpAddr;
 
@@ -18,29 +19,55 @@ pub struct PolicyDenied {
     pub message: &'static str,
 }
 
-/// Checks whether `client_ip` is permitted by `allow_list` (empty list allows all).
-pub fn check_ip_allow(client_ip: IpAddr, allow_list: &[String]) -> Result<(), PolicyDenied> {
-    if allow_list.is_empty() {
-        return Ok(());
-    }
-    let normalized = match client_ip {
+fn normalize_ip(client_ip: IpAddr) -> IpAddr {
+    match client_ip {
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
             .map(IpAddr::V4)
             .unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
-    };
+    }
+}
 
-    for entry in allow_list {
+fn ip_matches_any(normalized: IpAddr, entries: &[String]) -> bool {
+    for entry in entries {
         if let Ok(net) = entry.parse::<IpNet>() {
             if net.contains(&normalized) {
-                return Ok(());
+                return true;
             }
         } else if let Ok(exact) = entry.parse::<IpAddr>()
             && exact == normalized
         {
-            return Ok(());
+            return true;
         }
+    }
+    false
+}
+
+/// Checks whether `client_ip` is explicitly denied by `deny_list`.
+pub fn check_ip_deny(client_ip: IpAddr, deny_list: &[String]) -> Result<(), PolicyDenied> {
+    if deny_list.is_empty() {
+        return Ok(());
+    }
+    let normalized = normalize_ip(client_ip);
+    if ip_matches_any(normalized, deny_list) {
+        return Err(PolicyDenied {
+            status: StatusCode::FORBIDDEN,
+            www_authenticate: None,
+            message: "client IP denied",
+        });
+    }
+    Ok(())
+}
+
+/// Checks whether `client_ip` is permitted by `allow_list` (empty list allows all).
+pub fn check_ip_allow(client_ip: IpAddr, allow_list: &[String]) -> Result<(), PolicyDenied> {
+    if allow_list.is_empty() {
+        return Ok(());
+    }
+    let normalized = normalize_ip(client_ip);
+    if ip_matches_any(normalized, allow_list) {
+        return Ok(());
     }
 
     Err(PolicyDenied {
@@ -48,6 +75,45 @@ pub fn check_ip_allow(client_ip: IpAddr, allow_list: &[String]) -> Result<(), Po
         www_authenticate: None,
         message: "client IP not allowed",
     })
+}
+
+/// Evaluates `ip_deny` first (deny-before-allow), then `ip_allow`.
+pub fn check_ip_filter(
+    client_ip: IpAddr,
+    allow_list: &[String],
+    deny_list: &[String],
+) -> Result<(), PolicyDenied> {
+    check_ip_deny(client_ip, deny_list)?;
+    check_ip_allow(client_ip, allow_list)
+}
+
+/// Constant-time HTTP Bearer token verification (`Authorization: Bearer <token>`).
+pub fn check_bearer_token(headers: &HeaderMap, expected_token: &str) -> Result<(), PolicyDenied> {
+    let denied = || PolicyDenied {
+        status: StatusCode::UNAUTHORIZED,
+        www_authenticate: Some("Bearer realm=\"telpora\""),
+        message: "bearer authentication required",
+    };
+
+    if expected_token.is_empty() {
+        return Err(denied());
+    }
+
+    let Some(raw_header) = headers.get(axum::http::header::AUTHORIZATION) else {
+        return Err(denied());
+    };
+    let Ok(header_str) = raw_header.to_str() else {
+        return Err(denied());
+    };
+    let Some((scheme, provided)) = header_str.split_once(' ') else {
+        return Err(denied());
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(denied());
+    }
+    let provided = provided.trim();
+    let valid: bool = provided.as_bytes().ct_eq(expected_token.as_bytes()).into();
+    if valid { Ok(()) } else { Err(denied()) }
 }
 
 /// Constant-time HTTP Basic Auth verification against hex SHA-256 password hash.
@@ -142,15 +208,18 @@ pub fn check_hmac(
     }
 }
 
-/// Evaluates header-level policies (`IpAllow`, `BasicAuth`) prior to streaming body.
+/// Evaluates header-level policies (`IpDeny`, `IpAllow`, `BasicAuth`, `BearerToken`) prior to streaming body.
 pub fn evaluate_headers(
     client_ip: IpAddr,
     headers: &HeaderMap,
     policy: &Policy,
 ) -> Result<(), PolicyDenied> {
-    check_ip_allow(client_ip, &policy.ip_allow)?;
+    check_ip_filter(client_ip, &policy.ip_allow, &policy.ip_deny)?;
     if let Some(basic) = &policy.basic_auth {
         check_basic_auth(headers, basic)?;
+    }
+    if let Some(bearer) = &policy.bearer_token {
+        check_bearer_token(headers, bearer)?;
     }
     Ok(())
 }
@@ -232,5 +301,54 @@ mod tests {
             HeaderValue::from_str(sig.strip_prefix("sha256=").unwrap()).unwrap(),
         );
         assert!(check_hmac(&headers, body, &policy).is_err());
+    }
+
+    #[test]
+    fn ip_deny_precedes_ip_allow_and_handles_mapped_v6() {
+        let allow = vec!["10.0.0.0/8".into()];
+        let deny = vec!["10.0.0.99/32".into()];
+
+        assert!(check_ip_filter("10.0.0.5".parse().unwrap(), &allow, &deny).is_ok());
+        assert_eq!(
+            check_ip_filter("10.0.0.99".parse().unwrap(), &allow, &deny)
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            check_ip_filter("::ffff:10.0.0.99".parse().unwrap(), &allow, &deny)
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn bearer_token_verifies_constant_time() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            check_bearer_token(&headers, "tok_secret_123")
+                .unwrap_err()
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok_secret_123"),
+        );
+        assert!(check_bearer_token(&headers, "tok_secret_123").is_ok());
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        assert!(check_bearer_token(&headers, "tok_secret_123").is_err());
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Basic dGVzdDp0ZXN0"),
+        );
+        assert!(check_bearer_token(&headers, "tok_secret_123").is_err());
     }
 }

@@ -1,0 +1,1107 @@
+//! Multi-profile simultaneous `TunnelManager` powering `telporad`.
+//!
+//! Manages concurrent HTTP, TCP, Static Folder, and Multi-Stack tunnels across multiple
+//! profiles simultaneously while enforcing:
+//! - Per-profile `server_url` host-binding & OS Keychain slot isolation (`User` vs `Mcp`)
+//! - Fail-fast capability checks when Cloud-only flags are used on `Edition::Server` profiles
+//! - Daemon-level D14 MCP guardrails (`127.0.0.1`-only, sensitive port hard-blocks + OOB HMAC
+//!   allowlist verification, 30m auto-close TTL countdown)
+//! - Zero-polling `broadcast::Sender<TunnelManagerEvent>` push updates
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use qrcode::QrCode;
+use qrcode::render::{svg, unicode};
+use serde::{Deserialize, Serialize};
+use telpora_protocol::{Edition, RouteKind, RouteRequest};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::detect::vite::{ViteHotGuard, detect_vite_hot};
+use crate::discovery::DiscoveryClient;
+use crate::inspector::{Inspector, now_unix_ms};
+use crate::keychain::{Keychain, TokenSlot};
+use crate::mcp::{DEFAULT_MCP_TUNNEL_TTL_SECS, McpPortPolicy, validate_mcp_target};
+use crate::profile::{Profile, ProfileStore};
+use crate::static_server::{StaticServerHandle, StaticServerOptions, start_static_server};
+use crate::tunnel::config::{ProjectConfig, TunnelPolicyConfig};
+use crate::tunnel::forwarder::{
+    HostHeaderMode, LocalPathRoute, LocalTarget, TunnelRouteTable, parse_header_pair,
+    parse_route_pair,
+};
+use crate::tunnel::stack::compile_project_stack;
+use crate::tunnel::{
+    ReconnectPolicy, TunnelConfig, TunnelEvent, TunnelHandle, connect_with_routing,
+};
+
+/// Origin of a managed tunnel (used to enforce D14 MCP guardrails & render `MCP` badge + TTL).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelOrigin {
+    #[default]
+    User,
+    Mcp,
+}
+
+/// Public snapshot of a tunnel managed by `telporad`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedTunnelSnapshot {
+    pub id: String,
+    pub name: String,
+    pub profile: String,
+    pub edition: Edition,
+    pub kind: String,
+    pub origin: TunnelOrigin,
+    pub scope_key: String,
+    pub public_urls: Vec<String>,
+    pub local_target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    pub status: String,
+    pub started_at_unix_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub path_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_id: Option<String>,
+}
+
+/// Live push events emitted by [`TunnelManager`] whenever tunnel state changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TunnelManagerEvent {
+    Updated {
+        tunnels: Vec<ManagedTunnelSnapshot>,
+    },
+    Disconnected {
+        id: String,
+        name: String,
+        reason: String,
+    },
+    Error {
+        id: String,
+        name: String,
+        message: String,
+    },
+}
+
+/// Request payload to start a managed HTTP tunnel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartHttpTunnelRequest {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub target: String,
+    #[serde(default)]
+    pub subdomain: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub edge_url: Option<String>,
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default)]
+    pub host_header: Option<String>,
+    #[serde(default)]
+    pub request_headers: Vec<String>,
+    #[serde(default)]
+    pub response_headers: Vec<String>,
+    #[serde(default)]
+    pub prevent_cors: bool,
+    #[serde(default)]
+    pub no_vite: bool,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub no_inbox_replay: bool,
+    #[serde(default)]
+    pub policy: TunnelPolicyConfig,
+    #[serde(default)]
+    pub origin: TunnelOrigin,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Request payload to start a managed raw TCP tunnel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartTcpTunnelRequest {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub target: String,
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub edge_url: Option<String>,
+    #[serde(default)]
+    pub allow_cidrs: Vec<String>,
+    #[serde(default)]
+    pub deny_cidrs: Vec<String>,
+    #[serde(default)]
+    pub origin: TunnelOrigin,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Request payload to start a managed static directory tunnel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartStaticFolderRequest {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub folder_path: String,
+    #[serde(default)]
+    pub subdomain: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub edge_url: Option<String>,
+    #[serde(default)]
+    pub spa: bool,
+    #[serde(default)]
+    pub dir_listing: bool,
+    #[serde(default)]
+    pub prevent_cors: bool,
+    #[serde(default)]
+    pub policy: TunnelPolicyConfig,
+    #[serde(default)]
+    pub origin: TunnelOrigin,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Request payload to launch a `telpora.toml` multi-stack project.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartStackRequest {
+    pub name: String,
+    #[serde(default)]
+    pub stack_id: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    pub config: ProjectConfig,
+    #[serde(default)]
+    pub base_dir: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub edge_url: Option<String>,
+    #[serde(default)]
+    pub no_inbox_replay: bool,
+}
+
+struct ManagedEntry {
+    snapshot: ManagedTunnelSnapshot,
+    handle: TunnelHandle,
+    cancel: CancellationToken,
+    _static_servers: Vec<StaticServerHandle>,
+    _vite_guard: Option<ViteHotGuard>,
+}
+
+/// Runtime paths injected into [`TunnelManager`] (making tests 100% deterministic & isolated).
+#[derive(Debug, Clone)]
+pub struct TunnelManagerPaths {
+    pub profiles_path: PathBuf,
+    pub credentials_path: PathBuf,
+    pub allowlist_path: PathBuf,
+    pub oob_secret: Vec<u8>,
+    pub vite_journal_path: PathBuf,
+    pub use_os_keychain: bool,
+}
+
+/// Manages all active local tunnels across multiple profiles inside `telporad`.
+#[derive(Clone)]
+pub struct TunnelManager {
+    inner: Arc<RwLock<HashMap<String, ManagedEntry>>>,
+    inspector: Inspector,
+    paths: TunnelManagerPaths,
+    events_tx: broadcast::Sender<TunnelManagerEvent>,
+}
+
+impl TunnelManager {
+    /// Creates a new [`TunnelManager`] wired to `inspector` and `paths`.
+    #[must_use]
+    pub fn new(inspector: Inspector, paths: TunnelManagerPaths) -> Self {
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            inner: Arc::new(RwLock::new(HashMap::new())),
+            inspector,
+            paths,
+            events_tx,
+        }
+    }
+
+    /// Subscribes to real-time [`TunnelManagerEvent`] updates.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<TunnelManagerEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Returns all active managed tunnel snapshots sorted by startup time.
+    #[must_use]
+    pub fn list(&self) -> Vec<ManagedTunnelSnapshot> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut list: Vec<ManagedTunnelSnapshot> =
+            guard.values().map(|e| e.snapshot.clone()).collect();
+        list.sort_by_key(|s| s.started_at_unix_ms);
+        list
+    }
+
+    /// Finds the active tunnel snapshot belonging to `stack_id`, if any.
+    #[must_use]
+    pub fn find_by_stack_id(&self, stack_id: &str) -> Option<ManagedTunnelSnapshot> {
+        self.list()
+            .into_iter()
+            .find(|t| t.stack_id.as_deref() == Some(stack_id))
+    }
+
+    /// Stops all active tunnel entries associated with `stack_id`.
+    pub fn stop_by_stack_id(&self, stack_id: &str) -> bool {
+        let ids: Vec<String> = self
+            .list()
+            .into_iter()
+            .filter(|t| t.stack_id.as_deref() == Some(stack_id))
+            .map(|t| t.id)
+            .collect();
+        let mut stopped = false;
+        for id in ids {
+            if self.stop(&id) {
+                stopped = true;
+            }
+        }
+        stopped
+    }
+
+    /// Count of tunnels in active/connecting/reconnecting states.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.list()
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status.as_str(),
+                    "connected" | "connecting" | "reconnecting"
+                )
+            })
+            .count()
+    }
+
+    fn resolve_profile_and_token(
+        &self,
+        profile_name: Option<&str>,
+        origin: TunnelOrigin,
+        edge_url_override: Option<&str>,
+    ) -> Result<(Profile, String, String), String> {
+        let store = ProfileStore::load(&self.paths.profiles_path).map_err(|e| e.to_string())?;
+        let profile = store
+            .resolve(profile_name)
+            .map_err(|e| e.to_string())?
+            .clone();
+
+        let ws_url = match edge_url_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => raw.to_owned(),
+            None => profile.websocket_connect_url().map_err(|e| e.to_string())?,
+        };
+
+        let keychain = if self.paths.use_os_keychain {
+            Keychain::default_system()
+                .unwrap_or_else(|_| Keychain::file_only(&self.paths.credentials_path))
+        } else {
+            Keychain::file_only(&self.paths.credentials_path)
+        };
+
+        let slot = match origin {
+            TunnelOrigin::User => TokenSlot::Interactive,
+            TunnelOrigin::Mcp => TokenSlot::Mcp,
+        };
+
+        // Strict host-binding validation whenever connecting to the profile's own URL.
+        let token = if edge_url_override.is_none() {
+            keychain
+                .resolve_token(&profile, slot, &ws_url)
+                .map_err(|e| e.to_string())?
+        } else {
+            keychain
+                .resolve_token_with_env(&profile, slot, |k| {
+                    if self.paths.use_os_keychain {
+                        std::env::var(k).ok()
+                    } else {
+                        None
+                    }
+                })
+                .map_err(|e| e.to_string())?
+        };
+
+        let token = token.ok_or_else(|| match origin {
+            TunnelOrigin::Mcp => format!(
+                "no dedicated MCP token ('tlp_mcp_') configured for profile '{}'; run `telpora login --mcp`",
+                profile.name
+            ),
+            TunnelOrigin::User => format!(
+                "no API token configured for profile '{}'; run `telpora login`",
+                profile.name
+            ),
+        })?;
+
+        Ok((profile, ws_url, token))
+    }
+
+    fn enforce_mcp_target_guardrails(&self, target: &str) -> Result<String, String> {
+        let addr = validate_mcp_target(target).map_err(|e| e.to_string())?;
+        let policy = McpPortPolicy::load(&self.paths.allowlist_path).map_err(|e| e.to_string())?;
+        policy
+            .check_port(addr.port(), &self.paths.oob_secret)
+            .map_err(|e| e.to_string())?;
+        Ok(addr.to_string())
+    }
+
+    /// Starts a managed HTTP tunnel and registers it in the live map.
+    pub async fn start_http(
+        &self,
+        req: StartHttpTunnelRequest,
+    ) -> Result<ManagedTunnelSnapshot, String> {
+        let (profile, mut ws_url, token) = self.resolve_profile_and_token(
+            req.profile.as_deref(),
+            req.origin,
+            req.edge_url.as_deref(),
+        )?;
+
+        if profile.edition == Edition::Server {
+            if req.policy.has_cloud_only_fields() {
+                return Err(
+                    "Cloud-only edge policy flags (--email-auth / --allow-preset) require a Telpora Cloud profile"
+                        .to_owned(),
+                );
+            }
+            if let Some(ref region) = req.region
+                && !region.trim().is_empty()
+                && !region.eq_ignore_ascii_case("auto")
+            {
+                return Err(format!(
+                    "--region '{region}' requires a Telpora Cloud profile; profile '{}' is self-hosted server edition",
+                    profile.name
+                ));
+            }
+        }
+
+        // Enforce D14 MCP target & subdomain guardrails inside the daemon itself.
+        let effective_target = if req.origin == TunnelOrigin::Mcp {
+            if req.subdomain.is_some() || req.domain.is_some() {
+                return Err(
+                    "MCP-opened tunnels must use ephemeral subdomains (reserved subdomains/custom domains are blocked)"
+                        .to_owned(),
+                );
+            }
+            let normalized = if req.target.parse::<u16>().is_ok() {
+                format!("127.0.0.1:{}", req.target.trim())
+            } else {
+                req.target
+                    .trim()
+                    .trim_start_matches("http://")
+                    .trim_end_matches('/')
+                    .to_owned()
+            };
+            self.enforce_mcp_target_guardrails(&normalized)?
+        } else {
+            req.target.clone()
+        };
+
+        let mut parsed_req_headers = Vec::new();
+        for raw in &req.request_headers {
+            parsed_req_headers.push(parse_header_pair(raw)?);
+        }
+        let mut parsed_resp_headers = Vec::new();
+        for raw in &req.response_headers {
+            parsed_resp_headers.push(parse_header_pair(raw)?);
+        }
+
+        let host_header = HostHeaderMode::parse(req.host_header.as_deref());
+        let default_target = Arc::new(LocalTarget::parse_with_options(
+            &effective_target,
+            host_header.clone(),
+            parsed_req_headers.clone(),
+            parsed_resp_headers.clone(),
+            req.prevent_cors,
+        )?);
+
+        let mut path_routes = Vec::new();
+        for raw in &req.routes {
+            let (prefix, route_target_str) = parse_route_pair(raw)?;
+            if req.origin == TunnelOrigin::Mcp {
+                let _ = self.enforce_mcp_target_guardrails(&route_target_str)?;
+            }
+            let rt_target = Arc::new(LocalTarget::parse_with_options(
+                &route_target_str,
+                host_header.clone(),
+                parsed_req_headers.clone(),
+                parsed_resp_headers.clone(),
+                req.prevent_cors,
+            )?);
+            path_routes.push(LocalPathRoute {
+                prefix,
+                target: rt_target,
+            });
+        }
+
+        let selected_region = if profile.edition == Edition::Cloud && req.edge_url.is_none() {
+            let (resolved_ws, resolved_region) =
+                resolve_cloud_region(&profile, req.region.as_deref(), &token).await;
+            if let Some(ws) = resolved_ws {
+                ws_url = ws;
+            }
+            resolved_region
+        } else {
+            None
+        };
+
+        let public_policy = req.policy.to_public_policy()?;
+        let cloud_extra = if profile.edition == Edition::Cloud {
+            req.policy.to_cloud_extra_json(!req.no_inbox_replay)
+        } else {
+            None
+        };
+
+        let id = format!("tun_{}", Uuid::new_v4().simple());
+        let route_id = format!("http_{}", Uuid::new_v4().simple());
+        let scope_key = format!(
+            "{}:{}",
+            profile.name,
+            req.subdomain
+                .as_deref()
+                .or(req.domain.as_deref())
+                .unwrap_or(&id)
+        );
+
+        let mut routing = HashMap::new();
+        routing.insert(
+            route_id.clone(),
+            TunnelRouteTable {
+                scope_key: scope_key.clone(),
+                default_target: Arc::clone(&default_target),
+                path_routes,
+            },
+        );
+
+        let handle = connect_with_routing(
+            TunnelConfig {
+                edge_ws_url: ws_url,
+                token,
+                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                requested_region: selected_region.clone(),
+                routes: vec![RouteRequest {
+                    id: route_id.clone(),
+                    kind: RouteKind::Http,
+                    subdomain: req.subdomain.clone(),
+                    domain: req.domain.clone(),
+                    port: None,
+                    target: default_target.connect_addr(),
+                    policy: public_policy,
+                    extra: cloud_extra,
+                }],
+                reconnect: ReconnectPolicy::default(),
+                inspector: Some(self.inspector.clone()),
+            },
+            routing,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let public_urls: Vec<String> = handle
+            .current_grant()
+            .map(|g| {
+                g.routes
+                    .iter()
+                    .filter_map(|r| r.host.as_ref().map(|h| format!("https://{h}")))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Optional Vite `public/hot` HMR rewrite with crash-safe journal.
+        let vite_guard = if !req.no_vite
+            && req.origin == TunnelOrigin::User
+            && let Some(cwd_str) = req.cwd.as_deref()
+            && let Some(first_url) = public_urls.first()
+            && let Some(vite_info) = detect_vite_hot(Path::new(cwd_str))
+        {
+            ViteHotGuard::rewrite(
+                vite_info.hot_path,
+                first_url,
+                Some(self.paths.vite_journal_path.clone()),
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        let name = req
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| req.subdomain.clone())
+            .or_else(|| req.domain.clone())
+            .unwrap_or_else(|| format!("http-{}", default_target.port));
+
+        let ttl_secs = match req.origin {
+            TunnelOrigin::Mcp => Some(req.ttl_secs.unwrap_or(DEFAULT_MCP_TUNNEL_TTL_SECS)),
+            TunnelOrigin::User => req.ttl_secs,
+        };
+        let started_at_unix_ms = now_unix_ms();
+        let expires_at_unix_ms = ttl_secs
+            .map(|s| started_at_unix_ms.saturating_add(i64::try_from(s).unwrap_or(0) * 1000));
+
+        let snapshot = ManagedTunnelSnapshot {
+            id: id.clone(),
+            name,
+            profile: profile.name,
+            edition: profile.edition,
+            kind: "http".to_owned(),
+            origin: req.origin,
+            scope_key,
+            public_urls,
+            local_target: default_target.base_url(),
+            region: selected_region,
+            status: "connected".to_owned(),
+            started_at_unix_ms,
+            expires_at_unix_ms,
+            last_error: None,
+            path_routes: req.routes,
+            stack_id: None,
+        };
+
+        self.register_entry(snapshot.clone(), handle, Vec::new(), vite_guard, ttl_secs);
+        Ok(snapshot)
+    }
+
+    /// Starts a managed raw TCP tunnel.
+    pub async fn start_tcp(
+        &self,
+        req: StartTcpTunnelRequest,
+    ) -> Result<ManagedTunnelSnapshot, String> {
+        let (profile, mut ws_url, token) = self.resolve_profile_and_token(
+            req.profile.as_deref(),
+            req.origin,
+            req.edge_url.as_deref(),
+        )?;
+
+        let effective_target = if req.origin == TunnelOrigin::Mcp {
+            let normalized = if req.target.parse::<u16>().is_ok() {
+                format!("127.0.0.1:{}", req.target.trim())
+            } else {
+                req.target.trim().to_owned()
+            };
+            self.enforce_mcp_target_guardrails(&normalized)?
+        } else {
+            req.target.clone()
+        };
+
+        let local_target = Arc::new(LocalTarget::parse(&effective_target, false)?);
+        let selected_region = if profile.edition == Edition::Cloud && req.edge_url.is_none() {
+            let (resolved_ws, resolved_region) =
+                resolve_cloud_region(&profile, req.region.as_deref(), &token).await;
+            if let Some(ws) = resolved_ws {
+                ws_url = ws;
+            }
+            resolved_region
+        } else {
+            None
+        };
+
+        let policy_cfg = TunnelPolicyConfig {
+            allow_cidrs: req.allow_cidrs,
+            deny_cidrs: req.deny_cidrs,
+            ..TunnelPolicyConfig::default()
+        };
+        let public_policy = policy_cfg.to_public_policy()?;
+
+        let id = format!("tun_{}", Uuid::new_v4().simple());
+        let route_id = format!("tcp_{}", Uuid::new_v4().simple());
+        let scope_key = format!("{}:tcp:{}", profile.name, local_target.port);
+
+        let mut routing = HashMap::new();
+        routing.insert(
+            route_id.clone(),
+            TunnelRouteTable::single(scope_key.clone(), Arc::clone(&local_target)),
+        );
+
+        let handle = connect_with_routing(
+            TunnelConfig {
+                edge_ws_url: ws_url,
+                token,
+                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                requested_region: selected_region.clone(),
+                routes: vec![RouteRequest {
+                    id: route_id,
+                    kind: RouteKind::Tcp,
+                    subdomain: None,
+                    domain: None,
+                    port: req.remote_port,
+                    target: local_target.connect_addr(),
+                    policy: public_policy,
+                    extra: None,
+                }],
+                reconnect: ReconnectPolicy::default(),
+                inspector: None,
+            },
+            routing,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let host_domain = profile
+            .server_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split(':')
+            .next()
+            .unwrap_or("localhost");
+
+        let public_urls: Vec<String> = handle
+            .current_grant()
+            .map(|g| {
+                g.routes
+                    .iter()
+                    .filter_map(|r| r.port.map(|p| format!("tcp://{host_domain}:{p}")))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let ttl_secs = match req.origin {
+            TunnelOrigin::Mcp => Some(req.ttl_secs.unwrap_or(DEFAULT_MCP_TUNNEL_TTL_SECS)),
+            TunnelOrigin::User => req.ttl_secs,
+        };
+        let started_at_unix_ms = now_unix_ms();
+        let expires_at_unix_ms = ttl_secs
+            .map(|s| started_at_unix_ms.saturating_add(i64::try_from(s).unwrap_or(0) * 1000));
+
+        let name = req
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("tcp-{}", local_target.port));
+
+        let snapshot = ManagedTunnelSnapshot {
+            id,
+            name,
+            profile: profile.name,
+            edition: profile.edition,
+            kind: "tcp".to_owned(),
+            origin: req.origin,
+            scope_key,
+            public_urls,
+            local_target: local_target.connect_addr(),
+            region: selected_region,
+            status: "connected".to_owned(),
+            started_at_unix_ms,
+            expires_at_unix_ms,
+            last_error: None,
+            path_routes: Vec::new(),
+            stack_id: None,
+        };
+
+        self.register_entry(snapshot.clone(), handle, Vec::new(), None, ttl_secs);
+        Ok(snapshot)
+    }
+
+    /// Starts an embedded static directory server and exposes it over a managed HTTP tunnel.
+    pub async fn start_static_folder(
+        &self,
+        req: StartStaticFolderRequest,
+    ) -> Result<ManagedTunnelSnapshot, String> {
+        let root = PathBuf::from(&req.folder_path);
+        let static_handle = start_static_server(StaticServerOptions {
+            root: root.clone(),
+            spa: req.spa,
+            dir_listing: req.dir_listing,
+        })
+        .await
+        .map_err(|e| format!("failed starting static server for {}: {e}", root.display()))?;
+
+        let local_url = static_handle.local_url();
+        let mut snap = self
+            .start_http(StartHttpTunnelRequest {
+                profile: req.profile,
+                name: req.name.or_else(|| {
+                    root.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| format!("static-{n}"))
+                }),
+                target: local_url,
+                subdomain: req.subdomain,
+                domain: req.domain,
+                region: req.region,
+                edge_url: req.edge_url,
+                prevent_cors: req.prevent_cors,
+                policy: req.policy,
+                origin: req.origin,
+                ttl_secs: req.ttl_secs,
+                ..StartHttpTunnelRequest::default()
+            })
+            .await?;
+
+        snap.kind = "static".to_owned();
+        snap.local_target = root.display().to_string();
+        if let Ok(mut guard) = self.inner.write()
+            && let Some(entry) = guard.get_mut(&snap.id)
+        {
+            entry.snapshot.kind = "static".to_owned();
+            entry.snapshot.local_target = snap.local_target.clone();
+            entry._static_servers.push(static_handle);
+        }
+        self.emit_updated();
+        Ok(snap)
+    }
+
+    /// Compiles and launches all tunnels in a `telpora.toml` multi-stack project.
+    pub async fn start_stack(
+        &self,
+        req: StartStackRequest,
+    ) -> Result<ManagedTunnelSnapshot, String> {
+        let profile_override = req.profile.as_deref().or(req.config.profile.as_deref());
+        let (profile, mut ws_url, token) = self.resolve_profile_and_token(
+            profile_override,
+            TunnelOrigin::User,
+            req.edge_url.as_deref(),
+        )?;
+
+        let compiled = compile_project_stack(
+            &req.config,
+            profile.edition,
+            req.no_inbox_replay,
+            req.base_dir.as_deref().map(Path::new),
+        )
+        .await?;
+
+        let selected_region = if profile.edition == Edition::Cloud && req.edge_url.is_none() {
+            let (resolved_ws, resolved_region) =
+                resolve_cloud_region(&profile, req.config.region.as_deref(), &token).await;
+            if let Some(ws) = resolved_ws {
+                ws_url = ws;
+            }
+            resolved_region
+        } else {
+            None
+        };
+
+        let handle = connect_with_routing(
+            TunnelConfig {
+                edge_ws_url: ws_url,
+                token,
+                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                requested_region: selected_region.clone(),
+                routes: compiled.routes,
+                reconnect: ReconnectPolicy::default(),
+                inspector: Some(self.inspector.clone()),
+            },
+            compiled.routing,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let public_urls: Vec<String> = handle
+            .current_grant()
+            .map(|g| {
+                g.routes
+                    .iter()
+                    .filter_map(|r| {
+                        r.host
+                            .as_ref()
+                            .map(|h| format!("https://{h}"))
+                            .or_else(|| r.port.map(|p| format!("tcp://:{p}")))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let id = format!("stk_{}", Uuid::new_v4().simple());
+        let name = if req.name.trim().is_empty() {
+            req.config
+                .name
+                .clone()
+                .unwrap_or_else(|| "stack".to_owned())
+        } else {
+            req.name
+        };
+
+        let snapshot = ManagedTunnelSnapshot {
+            id: id.clone(),
+            name: name.clone(),
+            profile: profile.name.clone(),
+            edition: profile.edition,
+            kind: "stack".to_owned(),
+            origin: TunnelOrigin::User,
+            scope_key: format!("stack:{name}"),
+            public_urls,
+            local_target: format!("{} service(s)", req.config.tunnels.len()),
+            region: selected_region,
+            status: "connected".to_owned(),
+            started_at_unix_ms: now_unix_ms(),
+            expires_at_unix_ms: None,
+            last_error: None,
+            path_routes: Vec::new(),
+            stack_id: req.stack_id,
+        };
+
+        self.register_entry(
+            snapshot.clone(),
+            handle,
+            compiled.static_servers,
+            None,
+            None,
+        );
+        Ok(snapshot)
+    }
+
+    fn register_entry(
+        &self,
+        snapshot: ManagedTunnelSnapshot,
+        handle: TunnelHandle,
+        static_servers: Vec<StaticServerHandle>,
+        vite_guard: Option<ViteHotGuard>,
+        ttl_secs: Option<u64>,
+    ) {
+        let id = snapshot.id.clone();
+        let name = snapshot.name.clone();
+        let cancel = CancellationToken::new();
+
+        if let Ok(mut guard) = self.inner.write() {
+            guard.insert(
+                id.clone(),
+                ManagedEntry {
+                    snapshot,
+                    handle: handle.clone(),
+                    cancel: cancel.clone(),
+                    _static_servers: static_servers,
+                    _vite_guard: vite_guard,
+                },
+            );
+        }
+        self.emit_updated();
+
+        // Watch tunnel lifecycle events and push updates immediately (zero polling).
+        let manager = self.clone();
+        let mut rx = handle.subscribe();
+        let watch_cancel = cancel.clone();
+        let watch_id = id.clone();
+        let watch_name = name.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = watch_cancel.cancelled() => break,
+                    evt = rx.recv() => {
+                        match evt {
+                            Ok(TunnelEvent::Connected(grant)) => {
+                                let urls: Vec<String> = grant.routes.iter().filter_map(|r| {
+                                    r.host.as_ref().map(|h| format!("https://{h}"))
+                                        .or_else(|| r.port.map(|p| format!("tcp://:{p}")))
+                                }).collect();
+                                manager.update_status(&watch_id, "connected", Some(urls), None);
+                            }
+                            Ok(TunnelEvent::Reconnecting { .. }) => {
+                                manager.update_status(&watch_id, "reconnecting", None, None);
+                            }
+                            Ok(TunnelEvent::Shutdown(reason)) => {
+                                let _ = manager.events_tx.send(TunnelManagerEvent::Disconnected {
+                                    id: watch_id.clone(),
+                                    name: watch_name.clone(),
+                                    reason: reason.clone(),
+                                });
+                                manager.stop(&watch_id);
+                                break;
+                            }
+                            Ok(TunnelEvent::Rejected(rej)) => {
+                                let _ = manager.events_tx.send(TunnelManagerEvent::Error {
+                                    id: watch_id.clone(),
+                                    name: watch_name.clone(),
+                                    message: rej.message.clone(),
+                                });
+                                manager.stop(&watch_id);
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        // Optional TTL auto-close (mandatory 30m default for MCP-opened tunnels).
+        if let Some(secs) = ttl_secs {
+            let manager = self.clone();
+            let ttl_cancel = cancel;
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = ttl_cancel.cancelled() => {}
+                    () = tokio::time::sleep(Duration::from_secs(secs)) => {
+                        let _ = manager.events_tx.send(TunnelManagerEvent::Disconnected {
+                            id: id.clone(),
+                            name,
+                            reason: format!("auto-closed after {secs}s TTL"),
+                        });
+                        manager.stop(&id);
+                    }
+                }
+            });
+        }
+    }
+
+    fn update_status(
+        &self,
+        id: &str,
+        status: &str,
+        public_urls: Option<Vec<String>>,
+        last_error: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.inner.write()
+            && let Some(entry) = guard.get_mut(id)
+        {
+            entry.snapshot.status = status.to_owned();
+            if let Some(urls) = public_urls
+                && !urls.is_empty()
+            {
+                entry.snapshot.public_urls = urls;
+            }
+            entry.snapshot.last_error = last_error;
+        }
+        self.emit_updated();
+    }
+
+    /// Stops a single tunnel by exact ID.
+    pub fn stop(&self, id: &str) -> bool {
+        let removed = self
+            .inner
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(id));
+        if let Some(entry) = removed {
+            entry.cancel.cancel();
+            entry.handle.shutdown();
+            self.emit_updated();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stops a tunnel matching ID, name, subdomain, or public URL substring.
+    pub fn stop_by_query(&self, query: &str) -> Option<ManagedTunnelSnapshot> {
+        let q = query.trim().to_ascii_lowercase();
+        let target_id = self.inner.read().ok().and_then(|guard| {
+            guard
+                .values()
+                .find(|e| {
+                    e.snapshot.id.eq_ignore_ascii_case(&q)
+                        || e.snapshot.name.eq_ignore_ascii_case(&q)
+                        || e.snapshot.scope_key.eq_ignore_ascii_case(&q)
+                        || e.snapshot
+                            .public_urls
+                            .iter()
+                            .any(|u| u.to_ascii_lowercase().contains(&q))
+                })
+                .map(|e| e.snapshot.id.clone())
+        })?;
+        let removed = self
+            .inner
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(&target_id))?;
+        removed.cancel.cancel();
+        removed.handle.shutdown();
+        self.emit_updated();
+        Some(removed.snapshot)
+    }
+
+    /// Stops all active managed tunnels cleanly.
+    pub fn stop_all(&self) {
+        let drained: Vec<ManagedEntry> = self
+            .inner
+            .write()
+            .map(|mut guard| guard.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for entry in drained {
+            entry.cancel.cancel();
+            entry.handle.shutdown();
+        }
+        self.emit_updated();
+    }
+
+    fn emit_updated(&self) {
+        let tunnels = self.list();
+        let _ = self.events_tx.send(TunnelManagerEvent::Updated { tunnels });
+    }
+}
+
+async fn resolve_cloud_region(
+    profile: &Profile,
+    requested_region: Option<&str>,
+    token: &str,
+) -> (Option<String>, Option<String>) {
+    let Ok(client) = DiscoveryClient::new() else {
+        return (None, requested_region.map(str::to_owned));
+    };
+    let requested = requested_region
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(profile.default_region.as_deref());
+    let Ok(regions) = client.regions(&profile.server_url, Some(token)).await else {
+        return (None, requested.map(str::to_owned));
+    };
+    if let Some(slug) = requested
+        && !slug.eq_ignore_ascii_case("auto")
+    {
+        if let Some(found) = regions.iter().find(|r| r.slug.eq_ignore_ascii_case(slug)) {
+            let ws = if found.ws_url.trim().is_empty() {
+                profile.websocket_connect_url().ok()
+            } else {
+                Some(found.ws_url.clone())
+            };
+            return (ws, Some(found.slug.clone()));
+        }
+        return (None, Some(slug.to_owned()));
+    }
+    if let Some(best) = client.select_best_region(&regions).await {
+        let ws = if best.region.ws_url.trim().is_empty() {
+            profile.websocket_connect_url().ok()
+        } else {
+            Some(best.region.ws_url.clone())
+        };
+        return (ws, Some(best.region.slug));
+    }
+    (None, Some("auto".to_owned()))
+}
+
+/// Renders a crisp SVG QR code for a public tunnel URL (used by Desktop QR modal).
+pub fn render_qr_svg(url: &str) -> Result<String, String> {
+    let code = QrCode::new(url.as_bytes()).map_err(|e| format!("failed generating QR: {e}"))?;
+    Ok(code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#101010"))
+        .light_color(svg::Color("#ffffff"))
+        .build())
+}
+
+/// Renders a compact terminal UTF-8 QR code for CLI `--qr` output.
+pub fn render_qr_terminal(url: &str) -> Result<String, String> {
+    let code = QrCode::new(url.as_bytes()).map_err(|e| format!("failed generating QR: {e}"))?;
+    Ok(code
+        .render::<unicode::Dense1x2>()
+        .dark_color(unicode::Dense1x2::Light)
+        .light_color(unicode::Dense1x2::Dark)
+        .build())
+}

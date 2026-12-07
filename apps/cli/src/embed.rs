@@ -27,6 +27,11 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+/// Returns just the embedded SPA fallback router (merged into `telporad`'s Inspector HTTP listener).
+pub fn inspector_spa_router() -> Router {
+    Router::new().fallback(serve_embedded_spa)
+}
+
 /// Builds the full local Inspector Axum router serving both `/_inspector/api/*`
 /// and the embedded `@telpora/inspector` Preact SPA.
 pub fn inspector_router(inspector: &Inspector, default_replay_target: Option<String>) -> Router {

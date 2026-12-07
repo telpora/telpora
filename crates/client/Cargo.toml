@@ -6,19 +6,29 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
 dirs = "7.0.0"
+ed25519-dalek = "3.0.0"
 futures-util = "0.3.34"
 hex = "0.4.3"
 http = "1.6.0"
+http-body-util = "0.1.5"
 httparse = "1.10.1"
+hyper = { version = "1.13.0", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "tokio"] }
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store", "zbus-secret-service-keyring-store"] }
+mime_guess = "2.0.5"
+notify = "9.0.0"
+qrcode = "0.15.0"
+rand = "0.10.4"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.3"
+similar = "3.2.1"
+subtle = "2.6.1"
 telpora-protocol.workspace = true
 thiserror.workspace = true
 time = { version = "0.3.55", features = ["serde", "formatting"] }

@@ -1,759 +1,411 @@
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::State;
-use telpora_client::mcp::{
-    DEFAULT_MCP_TUNNEL_TTL_SECS, HARD_BLOCKED_PORTS, McpPortPolicy, PortAllowlistEntry,
-    is_hard_blocked_port, validate_mcp_target,
-};
-use telpora_client::profile::{Profile, ProfileStore};
-use telpora_client::tunnel::TunnelHandle;
-use telpora_protocol::Edition;
-use uuid::Uuid;
+//! Telpora Desktop Workbench & Menu Bar Tray Tauri v2 entry library (`D19`).
+//!
+//! Architecture:
+//! - Pure `DaemonClient` frontend to the external `telpora daemon run` (`telporad`) process.
+//! - Zero-polling `/v1/events` WebSocket -> Tauri event push bridge (`tunnels://updated`,
+//!   `inspector://event`, `inspector://breakpoint-hit`, `profiles://updated`, `daemon://rules-changed`).
+//! - Native macOS Vibrancy / Windows Mica-Acrylic + Menu Bar Tray Popover + Bundled CLI Sidecar.
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfileRecord {
-    pub name: String,
-    pub server_url: String,
-    pub edition: Edition,
-    pub workspace_id: Option<String>,
-    pub default_region: Option<String>,
-    pub token_ref: String,
-    pub mcp_token_configured: bool,
-}
+pub mod commands;
+pub mod state;
+pub mod tray;
 
-impl From<&Profile> for ProfileRecord {
-    fn from(profile: &Profile) -> Self {
-        Self {
-            name: profile.name.clone(),
-            server_url: profile.server_url.clone(),
-            edition: profile.edition,
-            workspace_id: profile.workspace_id.map(|id| id.to_string()),
-            default_region: profile.default_region.clone(),
-            token_ref: profile.token_ref.clone(),
-            mcp_token_configured: true,
-        }
-    }
-}
+use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerCapabilities {
-    pub edition: Edition,
-    pub min_cli_version: String,
-    pub auth_methods: Vec<String>,
-    pub features: Vec<String>,
-}
+use serde_json::json;
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
+use telpora_client::cli_installer::detect_bundled_cli_path;
+use telpora_client::daemon::protocol::DaemonEvent;
+use telpora_client::inspector::InspectorEvent;
+use telpora_client::tunnel::manager::TunnelManagerEvent;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WhoamiInfo {
-    pub subject: String,
-    pub workspace_name: String,
-    pub plan: String,
-    pub token_prefix: String,
-    pub scopes: Vec<String>,
-    pub motd: Option<String>,
-}
+use crate::state::AppState;
+use crate::tray::{TrayMenuState, setup_tray, toggle_tray_popover, update_tray_tunnel_count};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfileSnapshot {
-    pub profile: ProfileRecord,
-    pub capabilities: ServerCapabilities,
-    pub whoami: WhoamiInfo,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LocalTunnel {
-    pub id: String,
-    pub profile: String,
-    pub protocol: String,
-    pub public_url: String,
-    pub local_target: String,
-    pub region: Option<String>,
-    pub status: String,
-    pub requests: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct McpPortOverride {
-    pub port: u16,
-    pub reason: String,
-    pub confirmed_out_of_band: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct McpPolicyState {
-    pub localhost_only: bool,
-    pub default_ttl_minutes: u32,
-    pub hard_blocked_ports: Vec<u16>,
-    pub overrides: Vec<McpPortOverride>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SaveProfileInput {
-    pub name: String,
-    pub server_url: String,
-    pub edition: Edition,
-    pub workspace_id: Option<String>,
-    pub default_region: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StartTunnelInput {
-    pub protocol: String,
-    pub local_port: u16,
-    pub subdomain: Option<String>,
-    pub region: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ConfirmMcpPortInput {
-    pub port: u16,
-    pub reason: String,
-    pub confirmation_phrase: String,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct AllowlistToml {
-    #[serde(default)]
-    overrides: BTreeMap<String, PortAllowlistEntry>,
-}
-
-struct ActiveTunnel {
-    info: LocalTunnel,
-    handle: Option<TunnelHandle>,
-}
-
-pub struct DesktopCore {
-    profiles_path: PathBuf,
-    allowlist_path: PathBuf,
-    oob_secret: Vec<u8>,
-    tunnels: HashMap<String, ActiveTunnel>,
-    next_tunnel_seq: u64,
-}
-
-impl DesktopCore {
-    pub fn with_paths(
-        profiles_path: PathBuf,
-        allowlist_path: PathBuf,
-        oob_secret: Vec<u8>,
-    ) -> Self {
-        Self {
-            profiles_path,
-            allowlist_path,
-            oob_secret,
-            tunnels: HashMap::new(),
-            next_tunnel_seq: 1,
-        }
-    }
-
-    pub fn default_user_core() -> Self {
-        let profiles_path = ProfileStore::default_path()
-            .unwrap_or_else(|_| PathBuf::from(".telpora-desktop/profiles.toml"));
-        let allowlist_path = McpPortPolicy::default_path()
-            .unwrap_or_else(|_| PathBuf::from(".telpora-desktop/mcp-allowlist.toml"));
-        let secret_path = allowlist_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("mcp-oob.secret");
-        let oob_secret = load_or_create_oob_secret(&secret_path);
-        Self::with_paths(profiles_path, allowlist_path, oob_secret)
-    }
-
-    fn load_store(&self) -> Result<ProfileStore, String> {
-        let mut store = ProfileStore::load(&self.profiles_path).map_err(|e| e.to_string())?;
-        if store.list().is_empty() {
-            if let Ok(cloud) = Profile::new(
-                "cloud",
-                "https://api.telpora.com",
-                Edition::Cloud,
-                None,
-                Some("auto".to_string()),
-            ) {
-                let _ = store.upsert(cloud);
-            }
-            if let Ok(server) = Profile::new(
-                "homelab",
-                "https://tunnel.example.internal",
-                Edition::Server,
-                None,
-                None,
-            ) {
-                let _ = store.upsert(server);
-            }
-            let _ = store.save();
-        }
-        Ok(store)
-    }
-
-    pub fn list_profiles(&self) -> Result<Vec<ProfileRecord>, String> {
-        let store = self.load_store()?;
-        Ok(store.list().into_iter().map(ProfileRecord::from).collect())
-    }
-
-    pub fn select_profile(&self, name: &str) -> Result<ProfileSnapshot, String> {
-        let mut store = self.load_store()?;
-        store.set_active(name).map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
-        let profile = store.resolve(Some(name)).map_err(|e| e.to_string())?;
-        Ok(snapshot_for(profile))
-    }
-
-    pub fn get_capabilities(&self, profile_name: Option<&str>) -> Result<ProfileSnapshot, String> {
-        let store = self.load_store()?;
-        let profile = store.resolve(profile_name).map_err(|e| e.to_string())?;
-        Ok(snapshot_for(profile))
-    }
-
-    pub fn save_profile(&self, input: SaveProfileInput) -> Result<ProfileRecord, String> {
-        let workspace_id = match input
-            .workspace_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(
-                Uuid::parse_str(raw)
-                    .map_err(|_| format!("workspace_id '{raw}' must be a valid UUID"))?,
-            ),
-            None => None,
-        };
-
-        let profile = Profile::new(
-            input.name.trim().to_ascii_lowercase(),
-            &input.server_url,
-            input.edition,
-            workspace_id,
-            input.default_region,
-        )
-        .map_err(|e| e.to_string())?;
-
-        let mut store = self.load_store()?;
-        store.upsert(profile.clone()).map_err(|e| e.to_string())?;
-        store.save().map_err(|e| e.to_string())?;
-        Ok(ProfileRecord::from(&profile))
-    }
-
-    pub fn delete_profile(&self, name: &str) -> Result<(), String> {
-        let mut store = self.load_store()?;
-        if store.list().len() <= 1 {
-            return Err("cannot delete the last remaining profile".to_string());
-        }
-        store
-            .remove(name)
-            .ok_or_else(|| format!("profile '{name}' not found"))?;
-        store.save().map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub fn list_tunnels(&self) -> Vec<LocalTunnel> {
-        let mut items: Vec<LocalTunnel> = self.tunnels.values().map(|t| t.info.clone()).collect();
-        items.sort_by(|a, b| a.id.cmp(&b.id));
-        items
-    }
-
-    pub fn start_tunnel(&mut self, input: StartTunnelInput) -> Result<LocalTunnel, String> {
-        let local_target = format!("127.0.0.1:{}", input.local_port);
-        validate_mcp_target(&local_target).map_err(|e| e.to_string())?;
-
-        let store = self.load_store()?;
-        let active = store.resolve(None).map_err(|e| e.to_string())?.clone();
-
-        let seq = self.next_tunnel_seq;
-        self.next_tunnel_seq += 1;
-
-        let host_part = input
-            .subdomain
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("app-{seq}"));
-
-        let domain = active
-            .server_url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_start_matches("api.")
-            .trim_end_matches('/');
-
-        let public_url = if input.protocol == "tcp" {
-            format!("tcp://{domain}:{}", 20000 + seq)
-        } else {
-            format!("https://{host_part}.{domain}")
-        };
-
-        let tunnel = LocalTunnel {
-            id: format!("tun_{seq}"),
-            profile: active.name,
-            protocol: input.protocol,
-            public_url,
-            local_target,
-            region: match active.edition {
-                Edition::Cloud => Some(input.region.unwrap_or_else(|| "auto".to_string())),
-                Edition::Server => None,
-            },
-            status: "active".to_string(),
-            requests: 0,
-        };
-
-        self.tunnels.insert(
-            tunnel.id.clone(),
-            ActiveTunnel {
-                info: tunnel.clone(),
-                handle: None,
-            },
-        );
-        Ok(tunnel)
-    }
-
-    pub fn stop_tunnel(&mut self, id: &str) -> Result<(), String> {
-        if let Some(entry) = self.tunnels.remove(id)
-            && let Some(handle) = entry.handle
-        {
-            handle.shutdown();
-        }
-        Ok(())
-    }
-
-    pub fn get_mcp_policy(&self) -> Result<McpPolicyState, String> {
-        let policy = McpPortPolicy::load(&self.allowlist_path).map_err(|e| e.to_string())?;
-        let overrides = read_verified_overrides(&self.allowlist_path, &policy, &self.oob_secret)?;
-        Ok(McpPolicyState {
-            localhost_only: true,
-            default_ttl_minutes: (DEFAULT_MCP_TUNNEL_TTL_SECS / 60) as u32,
-            hard_blocked_ports: HARD_BLOCKED_PORTS.to_vec(),
-            overrides,
-        })
-    }
-
-    pub fn confirm_mcp_port_override(
-        &self,
-        input: ConfirmMcpPortInput,
-    ) -> Result<McpPolicyState, String> {
-        McpPortPolicy::reject_project_config(&self.allowlist_path).map_err(|e| e.to_string())?;
-
-        if !is_hard_blocked_port(input.port) {
-            return Err(format!(
-                "port {} is not in the hard-blocked list",
-                input.port
-            ));
-        }
-
-        let expected = format!("ALLOW PORT {}", input.port);
-        if input.confirmation_phrase.trim() != expected {
-            return Err(format!(
-                "out-of-band confirmation phrase mismatch; expected '{expected}'"
-            ));
-        }
-
-        let reason = if input.reason.trim().is_empty() {
-            "User confirmed via Desktop workbench".to_string()
-        } else {
-            input.reason.trim().to_string()
-        };
-
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        let entry = PortAllowlistEntry::confirm(
-            input.port,
-            reason,
-            "telpora-desktop",
-            now_unix,
-            &self.oob_secret,
-        );
-
-        let mut policy = McpPortPolicy::load(&self.allowlist_path).map_err(|e| e.to_string())?;
-        policy.add_confirmed_override(entry);
-        policy.save().map_err(|e| e.to_string())?;
-        self.get_mcp_policy()
-    }
-
-    pub fn revoke_mcp_port_override(&self, port: u16) -> Result<McpPolicyState, String> {
-        McpPortPolicy::reject_project_config(&self.allowlist_path).map_err(|e| e.to_string())?;
-
-        if self.allowlist_path.exists() {
-            let raw = fs::read_to_string(&self.allowlist_path).map_err(|e| e.to_string())?;
-            let mut file: AllowlistToml = toml::from_str(&raw).map_err(|e| e.to_string())?;
-            file.overrides.retain(|_, entry| entry.port != port);
-            let encoded = toml::to_string_pretty(&file).map_err(|e| e.to_string())?;
-            fs::write(&self.allowlist_path, encoded).map_err(|e| e.to_string())?;
-        }
-
-        self.get_mcp_policy()
-    }
-}
-
-fn load_or_create_oob_secret(path: &Path) -> Vec<u8> {
-    if let Ok(existing) = fs::read(path)
-        && !existing.is_empty()
-    {
-        return existing;
-    }
-    let secret = Uuid::new_v4().as_bytes().to_vec();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, &secret);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    secret
-}
-
-fn read_verified_overrides(
-    path: &Path,
-    policy: &McpPortPolicy,
-    oob_secret: &[u8],
-) -> Result<Vec<McpPortOverride>, String> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let parsed: AllowlistToml = toml::from_str(&raw).map_err(|e| e.to_string())?;
-    let mut verified = Vec::new();
-    for entry in parsed.overrides.into_values() {
-        if policy.check_port(entry.port, oob_secret).is_ok() {
-            verified.push(McpPortOverride {
-                port: entry.port,
-                reason: entry.reason,
-                confirmed_out_of_band: true,
-            });
-        }
-    }
-    Ok(verified)
-}
-
-fn snapshot_for(profile: &Profile) -> ProfileSnapshot {
-    let record = ProfileRecord::from(profile);
-    match profile.edition {
-        Edition::Cloud => ProfileSnapshot {
-            profile: record,
-            capabilities: ServerCapabilities {
-                edition: Edition::Cloud,
-                min_cli_version: "0.1.0".to_string(),
-                auth_methods: vec!["device_flow".to_string(), "token".to_string()],
-                features: vec![
-                    "http".to_string(),
-                    "tcp".to_string(),
-                    "regions".to_string(),
-                    "inbox".to_string(),
-                    "fanout".to_string(),
-                    "teams".to_string(),
-                    "billing".to_string(),
-                ],
-            },
-            whoami: WhoamiInfo {
-                subject: "owner@telpora.dev".to_string(),
-                workspace_name: profile
-                    .workspace_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| "personal".to_string()),
-                plan: "pro".to_string(),
-                token_prefix: "tlp_usr_".to_string(),
-                scopes: vec![
-                    "tunnel:http".to_string(),
-                    "tunnel:tcp".to_string(),
-                    "domains:write".to_string(),
-                ],
-                motd: None,
-            },
-        },
-        Edition::Server => ProfileSnapshot {
-            profile: record,
-            capabilities: ServerCapabilities {
-                edition: Edition::Server,
-                min_cli_version: "0.1.0".to_string(),
-                auth_methods: vec!["device_flow".to_string(), "token".to_string()],
-                features: vec!["http".to_string(), "tcp".to_string()],
-            },
-            whoami: WhoamiInfo {
-                subject: "selfhosted-owner".to_string(),
-                workspace_name: "Personal Server".to_string(),
-                plan: "selfhosted".to_string(),
-                token_prefix: "tlp_srv_".to_string(),
-                scopes: vec!["tunnel:http".to_string(), "tunnel:tcp".to_string()],
-                motd: None,
-            },
-        },
-    }
-}
-
-#[tauri::command]
-fn list_profiles(state: State<'_, Mutex<DesktopCore>>) -> Result<Vec<ProfileRecord>, String> {
-    let guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.list_profiles()
-}
-
-#[tauri::command]
-fn select_profile(
-    name: String,
-    state: State<'_, Mutex<DesktopCore>>,
-) -> Result<ProfileSnapshot, String> {
-    let guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.select_profile(&name)
-}
-
-#[tauri::command]
-fn get_capabilities(
-    profile_name: Option<String>,
-    state: State<'_, Mutex<DesktopCore>>,
-) -> Result<ProfileSnapshot, String> {
-    let guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.get_capabilities(profile_name.as_deref())
-}
-
-#[tauri::command]
-fn save_profile(
-    input: SaveProfileInput,
-    state: State<'_, Mutex<DesktopCore>>,
-) -> Result<ProfileRecord, String> {
-    let guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.save_profile(input)
-}
-
-#[tauri::command]
-fn delete_profile(name: String, state: State<'_, Mutex<DesktopCore>>) -> Result<(), String> {
-    let guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.delete_profile(&name)
-}
-
-#[tauri::command]
-fn list_tunnels(state: State<'_, Mutex<DesktopCore>>) -> Result<Vec<LocalTunnel>, String> {
-    let guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    Ok(guard.list_tunnels())
-}
-
-#[tauri::command]
-fn start_tunnel(
-    input: StartTunnelInput,
-    state: State<'_, Mutex<DesktopCore>>,
-) -> Result<LocalTunnel, String> {
-    let mut guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.start_tunnel(input)
-}
-
-#[tauri::command]
-fn stop_tunnel(id: String, state: State<'_, Mutex<DesktopCore>>) -> Result<(), String> {
-    let mut guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.stop_tunnel(&id)
-}
-
-#[tauri::command]
-fn get_mcp_policy(state: State<'_, Mutex<DesktopCore>>) -> Result<McpPolicyState, String> {
-    let guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.get_mcp_policy()
-}
-
-#[tauri::command]
-fn confirm_mcp_port_override(
-    input: ConfirmMcpPortInput,
-    state: State<'_, Mutex<DesktopCore>>,
-) -> Result<McpPolicyState, String> {
-    let guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.confirm_mcp_port_override(input)
-}
-
-#[tauri::command]
-fn revoke_mcp_port_override(
-    port: u16,
-    state: State<'_, Mutex<DesktopCore>>,
-) -> Result<McpPolicyState, String> {
-    let guard = state
-        .lock()
-        .map_err(|_| "state lock poisoned".to_string())?;
-    guard.revoke_mcp_port_override(port)
-}
-
+/// Runs the Tauri v2 Desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let app_state = AppState::new();
+    app_state.set_bundled_cli_path(detect_bundled_cli_path());
+
     tauri::Builder::default()
+        .manage(app_state)
+        .manage(TrayMenuState::default())
         .plugin(tauri_plugin_opener::init())
-        .manage(Mutex::new(DesktopCore::default_user_core()))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_positioner::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_tray_popover(app);
+                    }
+                })
+                .build(),
+        )
+        .setup(|app| {
+            setup_tray(app.handle())?;
+            apply_native_window_effects(app.handle());
+            setup_window_behaviors(app.handle());
+            register_global_shortcut(app.handle());
+            spawn_daemon_event_bridge(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
-            list_profiles,
-            select_profile,
-            get_capabilities,
-            save_profile,
-            delete_profile,
-            list_tunnels,
-            start_tunnel,
-            stop_tunnel,
-            get_mcp_policy,
-            confirm_mcp_port_override,
-            revoke_mcp_port_override,
+            // Tunnels
+            commands::tunnels::list_tunnels,
+            commands::tunnels::start_http_tunnel,
+            commands::tunnels::start_tcp_tunnel,
+            commands::tunnels::start_static_folder_tunnel,
+            commands::tunnels::stop_tunnel,
+            commands::tunnels::stop_all_tunnels,
+            commands::tunnels::discover_local_services,
+            commands::tunnels::render_tunnel_qr,
+            // Inspector, Breakpoints, Mocks
+            commands::inspector::list_inspector_entries,
+            commands::inspector::get_inspector_entry,
+            commands::inspector::clear_inspector_entries,
+            commands::inspector::replay_inspector_entry,
+            commands::inspector::replay_inspector_modified,
+            commands::inspector::export_inspector_entry,
+            commands::inspector::diff_inspector_entries,
+            commands::inspector::get_inspector_stats,
+            commands::inspector::get_paused_captures,
+            commands::inspector::set_capture_paused,
+            commands::inspector::list_breakpoint_rules,
+            commands::inspector::upsert_breakpoint_rule,
+            commands::inspector::delete_breakpoint_rule,
+            commands::inspector::list_paused_requests,
+            commands::inspector::resolve_paused_request,
+            commands::inspector::list_mock_rules,
+            commands::inspector::upsert_mock_rule,
+            commands::inspector::delete_mock_rule,
+            // Stacks & Presets (D20)
+            commands::stacks::parse_stack_toml,
+            commands::stacks::format_stack_toml,
+            commands::stacks::load_stack_file,
+            commands::stacks::save_stack_file,
+            commands::stacks::start_stack,
+            commands::stacks::list_saved_stacks,
+            commands::stacks::save_stack,
+            commands::stacks::link_stack_file,
+            commands::stacks::detect_folder_stack,
+            commands::stacks::delete_saved_stack,
+            commands::stacks::start_saved_stack,
+            commands::stacks::stop_saved_stack,
+            commands::stacks::probe_stack_health,
+            commands::stacks::get_stack_env,
+            commands::stacks::list_presets,
+            commands::stacks::save_preset,
+            commands::stacks::delete_preset,
+            // Profiles & Auth
+            commands::profiles::list_profiles,
+            commands::profiles::get_active_profile,
+            commands::profiles::save_profile,
+            commands::profiles::select_profile,
+            commands::profiles::delete_profile,
+            commands::profiles::store_profile_token,
+            commands::profiles::delete_profile_token,
+            commands::profiles::get_profile_token_masked,
+            commands::profiles::start_device_login,
+            commands::profiles::poll_device_login,
+            // Cloud & Server Resources
+            commands::cloud::list_regions,
+            commands::cloud::list_subdomains,
+            commands::cloud::reserve_subdomain,
+            commands::cloud::delete_subdomain,
+            commands::cloud::list_domains,
+            commands::cloud::add_domain,
+            commands::cloud::verify_domain,
+            commands::cloud::delete_domain,
+            commands::cloud::list_tcp_ports,
+            commands::cloud::reserve_tcp_port,
+            commands::cloud::delete_tcp_port,
+            commands::cloud::list_inbox,
+            commands::cloud::replay_inbox,
+            // BYOK AI Copilot
+            commands::ai::get_ai_copilot_config,
+            commands::ai::save_ai_copilot_config,
+            commands::ai::test_ai_copilot_connection,
+            commands::ai::ai_explain_entry,
+            commands::ai::ai_generate_mock,
+            commands::ai::ai_generate_decoder,
+            commands::ai::ai_generate_stack,
+            // MCP & AI Clients
+            commands::mcp::get_mcp_policy,
+            commands::mcp::confirm_mcp_port,
+            commands::mcp::revoke_mcp_port,
+            commands::mcp::detect_ai_clients,
+            commands::mcp::install_ai_client_mcp,
+            commands::mcp::uninstall_ai_client_mcp,
+            commands::mcp::get_agent_skill_status,
+            commands::mcp::install_agent_skill,
+            // System, Daemon, CLI Installer, Decoders
+            commands::system::get_daemon_health,
+            commands::system::ensure_daemon_running,
+            commands::system::stop_daemon,
+            commands::system::restart_daemon,
+            commands::system::get_daemon_service_status,
+            commands::system::install_daemon_service,
+            commands::system::uninstall_daemon_service,
+            commands::system::read_daemon_logs,
+            commands::system::get_cli_install_status,
+            commands::system::install_cli_to_path,
+            commands::system::uninstall_cli_from_path,
+            commands::system::list_decoders,
+            commands::system::save_custom_decoder,
+            commands::system::delete_custom_decoder,
+            commands::system::test_custom_decoder,
+            commands::system::reload_decoders,
+            commands::system::get_desktop_prefs,
+            commands::system::save_desktop_prefs,
+            commands::system::get_autostart_enabled,
+            commands::system::set_autostart_enabled,
+            commands::system::check_cli_update,
+            commands::system::open_main_window,
+            commands::system::hide_tray_window,
+            commands::system::quit_ui_keep_tunnels,
+            commands::system::stop_all_and_quit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Telpora Desktop");
 }
 
+fn apply_native_window_effects(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy};
+        if let Some(tray_win) = app.get_webview_window("tray") {
+            let _ = apply_vibrancy(&tray_win, NSVisualEffectMaterial::Popover, None, Some(12.0));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use window_vibrancy::apply_acrylic;
+        if let Some(tray_win) = app.get_webview_window("tray") {
+            let _ = apply_acrylic(&tray_win, Some((18, 18, 18, 235)));
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+    }
+}
+
+fn setup_window_behaviors(app: &AppHandle) {
+    // Auto-hide the Menu Bar Tray popover when it loses focus.
+    if let Some(tray_win) = app.get_webview_window("tray") {
+        let win_clone = tray_win.clone();
+        tray_win.on_window_event(move |event| {
+            if let WindowEvent::Focused(false) = event {
+                let _ = win_clone.hide();
+            }
+        });
+    }
+
+    // Closing the main window hides it to the Menu Bar Tray (tunnels keep running in telporad!).
+    if let Some(main_win) = app.get_webview_window("main") {
+        let win_clone = main_win.clone();
+        main_win.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = win_clone.hide();
+            }
+        });
+    }
+}
+
+fn register_global_shortcut(app: &AppHandle) {
+    let shortcut = app
+        .try_state::<AppState>()
+        .map(|s| s.prefs().global_shortcut)
+        .unwrap_or_else(|| "CommandOrControl+Shift+T".to_owned());
+    if !shortcut.trim().is_empty() {
+        let _ = app.global_shortcut().register(shortcut.as_str());
+    }
+}
+
+/// Long-lived zero-polling `/v1/events` WebSocket bridge pushing live `telporad` updates
+/// directly to both the Main Workbench and Menu Bar Tray WebViews + smart OS notifications.
+fn spawn_daemon_event_bridge(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut backoff = Duration::from_millis(500);
+        loop {
+            let Some(state) = app.try_state::<AppState>() else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+
+            let Ok(daemon) = state.daemon().await else {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+                continue;
+            };
+
+            backoff = Duration::from_millis(500);
+
+            if let Ok(tunnels) = daemon.tunnels_list().await {
+                update_tray_tunnel_count(&app, tunnels.len());
+                let _ = app.emit("tunnels://updated", &tunnels);
+            }
+
+            let Ok(mut rx) = daemon.subscribe_events().await else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+
+            while let Some(evt) = rx.recv().await {
+                match evt {
+                    DaemonEvent::Tunnel(TunnelManagerEvent::Updated { tunnels }) => {
+                        update_tray_tunnel_count(&app, tunnels.len());
+                        let _ = app.emit("tunnels://updated", &tunnels);
+                    }
+                    DaemonEvent::Tunnel(TunnelManagerEvent::Disconnected { id, name, reason }) => {
+                        let _ = app.emit(
+                            "app://notification",
+                            json!({
+                                "kind": "disconnect",
+                                "title": format!("Tunnel '{name}' disconnected"),
+                                "body": reason,
+                                "target_id": id,
+                            }),
+                        );
+                        maybe_send_os_notification(
+                            &app,
+                            "disconnect",
+                            &format!("Tunnel '{name}' disconnected"),
+                            &reason,
+                        );
+                    }
+                    DaemonEvent::Tunnel(TunnelManagerEvent::Error { id, name, message }) => {
+                        let _ = app.emit(
+                            "app://notification",
+                            json!({
+                                "kind": "error",
+                                "title": format!("Tunnel '{name}' error"),
+                                "body": message,
+                                "target_id": id,
+                            }),
+                        );
+                    }
+                    DaemonEvent::Inspector(ref insp_evt) => {
+                        let _ = app.emit("inspector://event", insp_evt);
+                        match insp_evt {
+                            InspectorEvent::BreakpointHit { paused } => {
+                                let _ = app.emit("inspector://breakpoint-hit", paused);
+                                let title =
+                                    format!("Breakpoint paused: {} {}", paused.method, paused.path);
+                                let body = format!(
+                                    "Rule '{}' paused request on {}",
+                                    paused.rule_name, paused.scope_key
+                                );
+                                let _ = app.emit(
+                                    "app://notification",
+                                    json!({
+                                        "kind": "breakpoint",
+                                        "title": title,
+                                        "body": body,
+                                        "target_id": paused.id,
+                                    }),
+                                );
+                                maybe_send_os_notification(&app, "breakpoint", &title, &body);
+                            }
+                            InspectorEvent::EntryRecorded { entry } if entry.status >= 500 => {
+                                let title = format!(
+                                    "HTTP {} on {} {}",
+                                    entry.status, entry.method, entry.path
+                                );
+                                let body = format!(
+                                    "Local upstream returned {} ({}ms)",
+                                    entry.status, entry.duration_ms
+                                );
+                                let _ = app.emit(
+                                    "app://notification",
+                                    json!({
+                                        "kind": "5xx",
+                                        "title": title,
+                                        "body": body,
+                                        "target_id": entry.id,
+                                    }),
+                                );
+                                maybe_send_os_notification(&app, "5xx", &title, &body);
+                            }
+                            _ => {}
+                        }
+                    }
+                    DaemonEvent::ProfileChanged { active_profile } => {
+                        let _ = app.emit("profiles://updated", active_profile);
+                    }
+                    DaemonEvent::RulesChanged => {
+                        let _ = app.emit("daemon://rules-changed", true);
+                    }
+                    DaemonEvent::StacksChanged => {
+                        let _ = app.emit("stacks://updated", true);
+                    }
+                    DaemonEvent::PresetsChanged => {
+                        let _ = app.emit("presets://updated", true);
+                    }
+                    DaemonEvent::Shutdown => {
+                        state.clear_cached_daemon().await;
+                        update_tray_tunnel_count(&app, 0);
+                        break;
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    });
+}
+
+fn maybe_send_os_notification(app: &AppHandle, kind: &str, title: &str, body: &str) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let prefs = state.prefs();
+    if !prefs.notifications_enabled {
+        return;
+    }
+    let allowed = match kind {
+        "5xx" => prefs.notify_5xx,
+        "breakpoint" => prefs.notify_breakpoints,
+        "disconnect" => prefs.notify_disconnects,
+        _ => true,
+    };
+    if !allowed {
+        return;
+    }
+
+    // Suppress redundant OS toast if the main Workbench is currently focused.
+    if let Some(main_win) = app.get_webview_window("main")
+        && main_win.is_focused().unwrap_or(false)
+    {
+        return;
+    }
+
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    fn test_core() -> (TempDir, DesktopCore) {
-        let dir = TempDir::new().expect("tempdir");
-        let core = DesktopCore::with_paths(
-            dir.path().join("profiles.toml"),
-            dir.path().join("mcp-allowlist.toml"),
-            b"test-oob-desktop-secret-32-bytes".to_vec(),
-        );
-        (dir, core)
-    }
+    use crate::state::DesktopPrefs;
 
     #[test]
-    fn profile_persistence_and_capability_switching() {
-        let (dir, core) = test_core();
-
-        let initial = core.list_profiles().expect("list initial");
-        assert_eq!(initial.len(), 2);
-
-        let saved = core
-            .save_profile(SaveProfileInput {
-                name: "staging".to_string(),
-                server_url: "https://staging.example.com".to_string(),
-                edition: Edition::Server,
-                workspace_id: None,
-                default_region: None,
-            })
-            .expect("save profile");
-        assert_eq!(saved.name, "staging");
-        assert_eq!(saved.edition, Edition::Server);
-
-        // Reload from disk with a brand new DesktopCore to verify persistence.
-        let reloaded = DesktopCore::with_paths(
-            dir.path().join("profiles.toml"),
-            dir.path().join("mcp-allowlist.toml"),
-            b"test-oob-desktop-secret-32-bytes".to_vec(),
-        );
-        let snap = reloaded
-            .select_profile("staging")
-            .expect("select persisted profile");
-        assert_eq!(snap.capabilities.edition, Edition::Server);
-        assert!(!snap.capabilities.features.contains(&"billing".to_string()));
-
-        // Invalid URL is rejected by telpora_client::profile::normalize_server_url.
-        let err = reloaded
-            .save_profile(SaveProfileInput {
-                name: "bad".to_string(),
-                server_url: "ftp://bad.example.com".to_string(),
-                edition: Edition::Server,
-                workspace_id: None,
-                default_region: None,
-            })
-            .unwrap_err();
-        assert!(err.contains("http or https"));
-
-        reloaded.delete_profile("staging").expect("delete staging");
-        assert_eq!(
-            reloaded.list_profiles().expect("list after delete").len(),
-            2
-        );
-    }
-
-    #[test]
-    fn mcp_port_override_confirmation_and_revocation() {
-        let (dir, core) = test_core();
-        let secret = b"test-oob-desktop-secret-32-bytes";
-
-        // Before confirmation, PostgreSQL port 5432 is hard-blocked.
-        let policy_before =
-            McpPortPolicy::load(dir.path().join("mcp-allowlist.toml")).expect("load policy");
-        assert!(policy_before.check_port(5432, secret).is_err());
-
-        // Wrong confirmation phrase must be rejected.
-        let wrong_phrase = core.confirm_mcp_port_override(ConfirmMcpPortInput {
-            port: 5432,
-            reason: "local debug".to_string(),
-            confirmation_phrase: "ALLOW PORT 3306".to_string(),
-        });
-        assert!(wrong_phrase.is_err());
-
-        // Non-blocked port cannot be added as an override.
-        let non_blocked = core.confirm_mcp_port_override(ConfirmMcpPortInput {
-            port: 3000,
-            reason: "dev".to_string(),
-            confirmation_phrase: "ALLOW PORT 3000".to_string(),
-        });
-        assert!(non_blocked.is_err());
-
-        // Exact out-of-band confirmation unlocks port 5432 with a verified SHA-256 digest.
-        let state = core
-            .confirm_mcp_port_override(ConfirmMcpPortInput {
-                port: 5432,
-                reason: "temporary db tunnel".to_string(),
-                confirmation_phrase: "ALLOW PORT 5432".to_string(),
-            })
-            .expect("confirm port 5432");
-        assert_eq!(state.overrides.len(), 1);
-        assert_eq!(state.overrides[0].port, 5432);
-
-        let policy_after =
-            McpPortPolicy::load(dir.path().join("mcp-allowlist.toml")).expect("reload policy");
-        assert!(policy_after.check_port(5432, secret).is_ok());
-        // Wrong secret fails verification (anti-tamper).
-        assert!(policy_after.check_port(5432, b"wrong-secret").is_err());
-
-        // Revocation re-locks port 5432 on disk.
-        let revoked = core.revoke_mcp_port_override(5432).expect("revoke 5432");
-        assert!(revoked.overrides.is_empty());
-        let policy_revoked =
-            McpPortPolicy::load(dir.path().join("mcp-allowlist.toml")).expect("reload revoked");
-        assert!(policy_revoked.check_port(5432, secret).is_err());
-    }
-
-    #[test]
-    fn tunnel_lifecycle_and_port_validation() {
-        let (_dir, mut core) = test_core();
-
-        // Port 0 is rejected by telpora_client::mcp::validate_mcp_target.
-        assert!(
-            core.start_tunnel(StartTunnelInput {
-                protocol: "http".to_string(),
-                local_port: 0,
-                subdomain: None,
-                region: None,
-            })
-            .is_err()
-        );
-
-        let tun = core
-            .start_tunnel(StartTunnelInput {
-                protocol: "http".to_string(),
-                local_port: 3000,
-                subdomain: Some("demo".to_string()),
-                region: Some("auto".to_string()),
-            })
-            .expect("start tunnel");
-        assert_eq!(tun.local_target, "127.0.0.1:3000");
-        assert_eq!(core.list_tunnels().len(), 1);
-
-        core.stop_tunnel(&tun.id).expect("stop tunnel");
-        assert!(core.list_tunnels().is_empty());
+    fn desktop_prefs_default_is_sane() {
+        let prefs = DesktopPrefs::default();
+        assert!(prefs.notifications_enabled);
+        assert!(prefs.notify_5xx);
+        assert!(prefs.notify_breakpoints);
+        assert_eq!(prefs.global_shortcut, "CommandOrControl+Shift+T");
     }
 }
