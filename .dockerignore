@@ -1,8 +1,10 @@
 .git
 **/node_modules
 **/target
-apps/desktop
-apps/inspector
+apps/desktop/**
+!apps/desktop/package.json
+apps/inspector/**
+!apps/inspector/package.json
 apps/server/web/dist
 *.log
 .env
