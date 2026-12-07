@@ -10,12 +10,15 @@ ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 # Stage 1: Build embedded server web panel
 FROM ${NODE_IMAGE} AS web
-RUN corepack enable && corepack prepare pnpm@10.6.5 --activate
+RUN corepack enable && corepack prepare pnpm@12.26.0 --activate
 WORKDIR /workspace
-COPY pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY packages ./packages
 COPY apps/server/web/package.json ./apps/server/web/
-RUN pnpm install --frozen-lockfile
+COPY apps/inspector/package.json ./apps/inspector/
+COPY apps/desktop/package.json ./apps/desktop/
+RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile --filter @telpora/server-web...
 COPY apps/server/web ./apps/server/web
 RUN pnpm --dir apps/server/web run build
 
