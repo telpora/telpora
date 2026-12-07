@@ -185,7 +185,7 @@ fn apply_native_window_effects(app: &AppHandle) {
     {
         use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy};
         if let Some(tray_win) = app.get_webview_window("tray") {
-            let _ = apply_vibrancy(&tray_win, NSVisualEffectMaterial::Popover, None, Some(12.0));
+            let _ = apply_vibrancy(&tray_win, NSVisualEffectMaterial::Popover, None, Some(16.0));
         }
     }
 

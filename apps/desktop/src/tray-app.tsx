@@ -160,7 +160,7 @@ export function TrayApp() {
     cliStatus?.state === "not_installed" || cliStatus?.state === "outdated";
 
   return (
-    <div className="relative flex h-screen flex-col overflow-hidden bg-background/75 text-foreground">
+    <div className="relative flex h-screen flex-col overflow-hidden rounded-2xl border border-border/60 bg-background text-foreground">
       <Toaster position="bottom-center" />
 
       {/* Drag-and-Drop Static Folder Overlay */}
