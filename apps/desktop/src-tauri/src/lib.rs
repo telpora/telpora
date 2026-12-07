@@ -204,8 +204,11 @@ fn apply_native_window_effects(app: &AppHandle) {
 }
 
 fn setup_window_behaviors(app: &AppHandle) {
-    // Auto-hide the Menu Bar Tray popover when it loses focus.
+    // Auto-hide the Menu Bar Tray popover when it loses focus, and allow it across macOS Spaces.
     if let Some(tray_win) = app.get_webview_window("tray") {
+        #[cfg(target_os = "macos")]
+        let _ = tray_win.set_visible_on_all_workspaces(true);
+
         let win_clone = tray_win.clone();
         tray_win.on_window_event(move |event| {
             if let WindowEvent::Focused(false) = event {
