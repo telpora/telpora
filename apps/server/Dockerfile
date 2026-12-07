@@ -10,7 +10,7 @@ ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 # Stage 1: Build embedded server web panel
 FROM ${NODE_IMAGE} AS web
-RUN corepack enable && corepack prepare pnpm@12.26.0 --activate
+RUN npm install -g pnpm@12.26.0
 WORKDIR /workspace
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY packages ./packages
