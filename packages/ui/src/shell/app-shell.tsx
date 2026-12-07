@@ -109,6 +109,15 @@ export function AppShell({
           <div className="flex h-7 items-center gap-0.5">
             <button
               type="button"
+              onClick={toggleCollapsed}
+              aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              className="mr-1 flex size-7 items-center justify-center rounded-full text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+            >
+              <SidebarSimpleIcon size={15} weight={isCollapsed ? "duotone" : "regular"} />
+            </button>
+            <button
+              type="button"
               disabled={!desktopTitlebar.canGoBack}
               onClick={desktopTitlebar.onBack}
               aria-label="Go back"
@@ -134,6 +143,17 @@ export function AppShell({
           </div>
           <div className="flex h-7 items-center justify-end gap-1">
             {desktopTitlebar.right}
+            {onToggleTheme ? (
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                aria-label="Toggle color theme"
+                title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+                className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+              >
+                {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -154,7 +174,11 @@ export function AppShell({
           <div
             className={cn(
               "flex items-center px-4 py-4",
-              isCollapsed ? "flex-col gap-2.5 pb-3" : "justify-between",
+              isCollapsed
+                ? desktopTitlebar
+                  ? "justify-center px-2"
+                  : "flex-col gap-2.5 pb-3"
+                : "justify-between",
             )}
           >
             <button
@@ -174,28 +198,30 @@ export function AppShell({
               )}
             </button>
 
-            <div className={cn("flex items-center", isCollapsed ? "flex-col gap-1" : "gap-0.5")}>
-              {onToggleTheme ? (
+            {!desktopTitlebar ? (
+              <div className={cn("flex items-center", isCollapsed ? "flex-col gap-1" : "gap-0.5")}>
+                {onToggleTheme ? (
+                  <button
+                    type="button"
+                    onClick={onToggleTheme}
+                    aria-label="Toggle color theme"
+                    title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+                    className="flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+                  >
+                    {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
+                  </button>
+                ) : null}
                 <button
                   type="button"
-                  onClick={onToggleTheme}
-                  aria-label="Toggle color theme"
-                  title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+                  onClick={toggleCollapsed}
+                  aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                  title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
                   className="flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
                 >
-                  {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
+                  <SidebarSimpleIcon size={16} />
                 </button>
-              ) : null}
-              <button
-                type="button"
-                onClick={toggleCollapsed}
-                aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-                title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-                className="flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
-              >
-                <SidebarSimpleIcon size={16} />
-              </button>
-            </div>
+              </div>
+            ) : null}
           </div>
 
           <div className="mx-3 h-px bg-border/60" />
