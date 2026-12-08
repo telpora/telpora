@@ -57,6 +57,7 @@ import {
   type WorkbenchNotification,
 } from "./components/notification-bell";
 import { TunnelDrawer } from "./components/tunnel-drawer";
+import { WindowControls } from "./components/window-controls";
 import {
   ipc,
   listenEvent,
@@ -616,7 +617,8 @@ export function App() {
         onToggleTheme={toggleTheme}
         desktopTitlebar={{
           macosTrafficLights: isMac,
-          draggable: isMac,
+          draggable: true,
+          windowControls: !isMac ? <WindowControls /> : undefined,
           canGoBack,
           canGoForward,
           onBack: () => setHistoryIdx((idx) => Math.max(0, idx - 1)),

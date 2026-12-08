@@ -18,6 +18,7 @@
         "height": 840,
         "minWidth": 1120,
         "minHeight": 720,
+        "decorations": false,
         "visible": false,
         "transparent": false,
         "dragDropEnabled": true
@@ -85,6 +86,7 @@
       "nsis": {
         "installMode": "currentUser",
         "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
         "displayLanguageSelector": false
       }
     }

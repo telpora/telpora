@@ -53,6 +53,8 @@ export interface AppShellProps {
     macosTrafficLights?: boolean;
     /** Enables native window drag region (`data-tauri-drag-region`) on borderless overlay windows. */
     draggable?: boolean;
+    /** Optional native-style window controls (Minimize / Maximize / Close) for frameless Win/Linux windows. */
+    windowControls?: React.ReactNode;
   };
   renderLink?: (item: NavItem, className: string, content: React.ReactNode) => React.ReactNode;
   className?: string;
@@ -130,40 +132,53 @@ export function AppShell({
                     : "w-[220px] justify-end border-r border-border/50 bg-sidebar/75 pr-2 pl-[78px]"
                   : isCollapsed
                     ? "w-[64px] justify-center border-r border-border/50 bg-sidebar/75 pr-0 pl-0"
-                    : "w-[220px] justify-end border-r border-border/50 bg-sidebar/75 pr-2 pl-3"),
+                    : "w-[220px] justify-between border-r border-border/50 bg-sidebar/75 pr-2 pl-3.5"),
             )}
           >
-            <button
-              type="button"
-              onClick={toggleCollapsed}
-              aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-              title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-              className="flex size-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
-            >
-              <SidebarSimpleIcon size={15} weight={isCollapsed ? "duotone" : "regular"} />
-            </button>
-            {!isNative || !isCollapsed || desktopTitlebar.macosTrafficLights ? (
-              <>
-                <button
-                  type="button"
-                  disabled={!desktopTitlebar.canGoBack}
-                  onClick={desktopTitlebar.onBack}
-                  aria-label="Go back"
-                  className="flex size-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
-                >
-                  <CaretLeftIcon size={14} weight="bold" />
-                </button>
-                <button
-                  type="button"
-                  disabled={!desktopTitlebar.canGoForward}
-                  onClick={desktopTitlebar.onForward}
-                  aria-label="Go forward"
-                  className="flex size-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
-                >
-                  <CaretRightIcon size={14} weight="bold" />
-                </button>
-              </>
+            {isNative && !desktopTitlebar.macosTrafficLights && !isCollapsed ? (
+              <div
+                {...dragProps}
+                className="flex min-w-0 items-center gap-2 pr-2"
+              >
+                <TelporaMark className="size-4 shrink-0" />
+                <span className="truncate text-[13.5px] font-semibold tracking-tight text-foreground lowercase">
+                  {brandName}
+                </span>
+              </div>
             ) : null}
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={toggleCollapsed}
+                aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                className="flex size-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+              >
+                <SidebarSimpleIcon size={15} weight={isCollapsed ? "duotone" : "regular"} />
+              </button>
+              {!isNative || !isCollapsed || desktopTitlebar.macosTrafficLights ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={!desktopTitlebar.canGoBack}
+                    onClick={desktopTitlebar.onBack}
+                    aria-label="Go back"
+                    className="flex size-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
+                  >
+                    <CaretLeftIcon size={14} weight="bold" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!desktopTitlebar.canGoForward}
+                    onClick={desktopTitlebar.onForward}
+                    aria-label="Go forward"
+                    className="flex size-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
+                  >
+                    <CaretRightIcon size={14} weight="bold" />
+                  </button>
+                </>
+              ) : null}
+            </div>
           </div>
           <div
             {...dragProps}
@@ -188,6 +203,7 @@ export function AppShell({
                   {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
                 </button>
               ) : null}
+              {desktopTitlebar.windowControls}
             </div>
           </div>
         </div>

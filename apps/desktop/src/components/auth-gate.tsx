@@ -17,6 +17,7 @@ import type { CliInstallStatus, ProfileSnapshot } from "@telpora/shared";
 import { Button, TelporaMark, TextInput, cn, toast } from "@telpora/ui";
 import { ipc, type DesktopPrefs } from "../lib/ipc";
 import { isMac } from "../lib/platform";
+import { WindowControls } from "./window-controls";
 
 type GateMode = "cloud" | "selfhosted" | "token" | "waiting" | "setup";
 
@@ -165,13 +166,10 @@ export function AuthGate({
         style={{ background: "var(--brand-accent)" }}
       />
 
-      {/* Seamless borderless draggable titlebar on macOS overlay; compact corner action on Win/Linux */}
+      {/* Seamless borderless draggable titlebar across macOS, Windows, and Linux */}
       <header
-        {...(isMac ? { "data-tauri-drag-region": true } : {})}
-        className={cn(
-          "relative z-10 flex shrink-0 items-center justify-end px-4",
-          isMac ? "h-11" : "h-9 pt-1",
-        )}
+        data-tauri-drag-region
+        className="relative z-10 flex h-11 shrink-0 items-center justify-end gap-1 px-4"
       >
         <button
           type="button"
@@ -181,6 +179,7 @@ export function AuthGate({
         >
           {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
         </button>
+        {!isMac ? <WindowControls /> : null}
       </header>
 
       {/* Main centered composition */}

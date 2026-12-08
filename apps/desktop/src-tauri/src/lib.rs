@@ -316,6 +316,15 @@ pub fn normalize_theme_pref(raw: &str) -> &'static str {
 /// Applies the selected theme (`system` | `light` | `dark`) and native window surfaces
 /// across both `"main"` and `"tray"` windows, returning the resolved `"light" | "dark"` string.
 pub fn apply_window_theme_and_effects(app: &AppHandle, theme_pref: &str) -> &'static str {
+    apply_theme_impl(app, theme_pref, true, None)
+}
+
+fn apply_theme_impl(
+    app: &AppHandle,
+    theme_pref: &str,
+    apply_native_theme: bool,
+    resolved_override: Option<Theme>,
+) -> &'static str {
     let pref = normalize_theme_pref(theme_pref);
     let tauri_theme = match pref {
         "light" => Some(Theme::Light),
@@ -323,19 +332,20 @@ pub fn apply_window_theme_and_effects(app: &AppHandle, theme_pref: &str) -> &'st
         _ => None,
     };
 
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.set_theme(tauri_theme);
-    }
-    if let Some(tray_win) = app.get_webview_window("tray") {
-        let _ = tray_win.set_theme(tauri_theme);
+    if apply_native_theme {
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = main_win.set_theme(tauri_theme);
+        }
+        if let Some(tray_win) = app.get_webview_window("tray") {
+            let _ = tray_win.set_theme(tauri_theme);
+        }
     }
 
     let is_dark = match pref {
         "dark" => true,
         "light" => false,
-        _ => app
-            .get_webview_window("main")
-            .and_then(|w| w.theme().ok())
+        _ => resolved_override
+            .or_else(|| app.get_webview_window("main").and_then(|w| w.theme().ok()))
             .map(|t| t == Theme::Dark)
             .unwrap_or(true),
     };
@@ -450,21 +460,20 @@ fn setup_window_behaviors(app: &AppHandle) {
                 }
             }
             WindowEvent::ThemeChanged(new_theme) => {
+                use std::sync::atomic::AtomicU8;
+                static LAST_SYSTEM_DARK: AtomicU8 = AtomicU8::new(255);
+
                 let pref = app_handle
                     .try_state::<AppState>()
                     .map(|s| s.prefs().theme)
                     .unwrap_or_else(|| "system".to_owned());
                 if normalize_theme_pref(&pref) == "system" {
-                    let is_dark = *new_theme == Theme::Dark;
-                    apply_window_theme_and_effects(&app_handle, "system");
-                    let _ = app_handle.emit(
-                        "theme://changed",
-                        json!({
-                            "preference": "system",
-                            "resolved": if is_dark { "dark" } else { "light" },
-                            "supportsVibrancy": SUPPORTS_VIBRANCY.load(Ordering::Relaxed),
-                        }),
-                    );
+                    let next_val = u8::from(*new_theme == Theme::Dark);
+                    if LAST_SYSTEM_DARK.swap(next_val, Ordering::Relaxed) != next_val {
+                        // Refresh platform surfaces & notify WebViews without calling `set_theme`,
+                        // otherwise GTK re-emits `ThemeChanged` in an infinite synchronous loop.
+                        apply_theme_impl(&app_handle, "system", false, Some(*new_theme));
+                    }
                 }
             }
             _ => {}

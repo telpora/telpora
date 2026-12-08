@@ -9,6 +9,7 @@
         "height": 840,
         "minWidth": 1120,
         "minHeight": 720,
+        "decorations": false,
         "visible": false,
         "transparent": true,
         "dragDropEnabled": true
