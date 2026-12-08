@@ -2,6 +2,7 @@ import * as React from "react";
 import { CheckIcon, CopyIcon, EyeIcon, EyeSlashIcon } from "@phosphor-icons/react";
 import { Input } from "../primitives/input";
 import { cn } from "../lib/cn";
+import { writeClipboardText } from "../lib/clipboard";
 import { Field } from "./field";
 import { useFieldError, useFormContext } from "./form-context";
 
@@ -44,7 +45,7 @@ export function SecretInput({
   const handleCopy = async () => {
     if (!value) return;
     try {
-      await navigator.clipboard.writeText(value);
+      await writeClipboardText(value);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {

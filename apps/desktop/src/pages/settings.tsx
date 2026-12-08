@@ -42,7 +42,16 @@ import {
 } from "@telpora/ui";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { ipc, type DesktopPrefs, type UpdateCheckResult } from "../lib/ipc";
+import {
+  ipc,
+  openExternalUrl,
+  writeClipboardText,
+  type DesktopPrefs,
+  type PlatformInfo,
+  type UpdateCheckResult,
+} from "../lib/ipc";
+import { isMac } from "../lib/platform";
+import type { ThemePreference } from "../lib/theme";
 
 export type SettingsPane = "connections" | "daemon" | "mcp" | "decoders" | "general";
 
@@ -54,9 +63,12 @@ export interface SettingsPageProps {
   cliStatus: CliInstallStatus | null;
   aiConfig: AiCopilotConfig | null;
   prefs: DesktopPrefs | null;
+  platformInfo: PlatformInfo | null;
   theme: "light" | "dark";
+  themePreference: ThemePreference;
   initialDecoderToml?: string | null;
   onToggleTheme: () => void;
+  onThemePreferenceChange: (pref: ThemePreference) => void;
   onClearInitialDecoder?: () => void;
   onHydrate: () => Promise<void>;
   onPrefsChanged: (next: DesktopPrefs) => void;
@@ -72,9 +84,12 @@ export function SettingsPage({
   cliStatus,
   aiConfig,
   prefs,
+  platformInfo,
   theme,
+  themePreference,
   initialDecoderToml,
-  onToggleTheme,
+  onToggleTheme: _onToggleTheme,
+  onThemePreferenceChange,
   onClearInitialDecoder,
   onHydrate,
   onPrefsChanged,
@@ -214,7 +229,7 @@ export function SettingsPage({
   const handleCopyDiagnostics = async () => {
     try {
       const bundle = await ipc.buildDiagnosticsBundle();
-      await navigator.clipboard.writeText(bundle);
+      await writeClipboardText(bundle);
       toast.success("Diagnostics copied to clipboard");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -412,32 +427,59 @@ export function SettingsPage({
                   title="CLI Command (`telpora`)"
                   description={
                     cliStatus?.state === "installed"
-                      ? `Installed at ${cliStatus.link_path}`
-                      : "Install the bundled CLI so terminal commands share this daemon."
+                      ? `Installed at ${cliStatus.link_path}${cliStatus.in_path ? "" : " (add its folder to PATH)"}`
+                      : cliStatus?.state === "outdated"
+                        ? `Outdated symlink at ${cliStatus.link_path}. Reinstall to update.`
+                        : cliStatus?.state === "standalone_detected"
+                          ? `Standalone or package-managed CLI detected at ${cliStatus.existing_path}.`
+                          : cliStatus?.state === "bundled_missing"
+                            ? "Bundled CLI sidecar was not found in this app package."
+                            : "Install the bundled CLI so terminal commands share this daemon."
                   }
                   action={
                     cliStatus?.state === "installed" ? (
                       <Button
                         size="sm"
                         variant="outline"
+                        disabled={daemonBusy}
                         onClick={async () => {
-                          const next = await ipc.uninstallCliFromPath();
-                          onCliStatusChanged(next);
-                          toast.success("CLI removed from PATH");
+                          setDaemonBusy(true);
+                          try {
+                            const next = await ipc.uninstallCliFromPath();
+                            onCliStatusChanged(next);
+                            toast.success("CLI removed from PATH");
+                          } catch (err) {
+                            toast.error(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setDaemonBusy(false);
+                          }
                         }}
                       >
                         Uninstall
                       </Button>
+                    ) : cliStatus?.state === "standalone_detected" ||
+                      cliStatus?.state === "bundled_missing" ? (
+                      <Button size="sm" variant="outline" disabled>
+                        External
+                      </Button>
                     ) : (
                       <Button
                         size="sm"
+                        disabled={daemonBusy}
                         onClick={async () => {
-                          const next = await ipc.installCliToPath();
-                          onCliStatusChanged(next);
-                          toast.success("CLI installed to PATH");
+                          setDaemonBusy(true);
+                          try {
+                            const next = await ipc.installCliToPath();
+                            onCliStatusChanged(next);
+                            toast.success("CLI installed to PATH");
+                          } catch (err) {
+                            toast.error(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setDaemonBusy(false);
+                          }
                         }}
                       >
-                        Install to PATH
+                        {cliStatus?.state === "outdated" ? "Update CLI" : "Install to PATH"}
                       </Button>
                     )
                   }
@@ -455,10 +497,18 @@ export function SettingsPage({
                       <Button
                         size="sm"
                         variant="outline"
+                        disabled={daemonBusy}
                         onClick={async () => {
-                          const next = await ipc.uninstallDaemonService();
-                          setServiceStatus(next);
-                          toast.success("Background service removed");
+                          setDaemonBusy(true);
+                          try {
+                            const next = await ipc.uninstallDaemonService();
+                            setServiceStatus(next);
+                            toast.success("Background service removed");
+                          } catch (err) {
+                            toast.error(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setDaemonBusy(false);
+                          }
                         }}
                       >
                         Disable
@@ -467,10 +517,18 @@ export function SettingsPage({
                       <Button
                         size="sm"
                         variant="outline"
+                        disabled={daemonBusy}
                         onClick={async () => {
-                          const next = await ipc.installDaemonService();
-                          setServiceStatus(next);
-                          toast.success("Background service installed");
+                          setDaemonBusy(true);
+                          try {
+                            const next = await ipc.installDaemonService();
+                            setServiceStatus(next);
+                            toast.success("Background service installed");
+                          } catch (err) {
+                            toast.error(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setDaemonBusy(false);
+                          }
                         }}
                       >
                         Enable
@@ -814,16 +872,34 @@ export function SettingsPage({
               <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card">
                 <SettingRow
                   title="Appearance"
-                  description={`Currently using ${theme} mode.`}
+                  description={
+                    themePreference === "system"
+                      ? `Following system appearance (currently ${theme}).`
+                      : `Using ${themePreference} appearance.`
+                  }
                   action={
-                    <Button size="sm" variant="outline" onClick={onToggleTheme}>
-                      Switch to {theme === "dark" ? "Light" : "Dark"}
-                    </Button>
+                    <div className="inline-flex items-center rounded-lg border border-border/60 bg-background p-0.5">
+                      {(["system", "light", "dark"] as const).map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() => onThemePreferenceChange(option)}
+                          className={cn(
+                            "rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors",
+                            themePreference === option
+                              ? "bg-foreground text-background shadow-xs"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {option}
+                        </button>
+                      ))}
+                    </div>
                   }
                 />
                 <SettingRow
                   title="Launch at Login"
-                  description="Start Telpora silently in the menu bar when you sign in."
+                  description={`Start Telpora silently in the ${isMac ? "menu bar" : "system tray"} when you sign in.`}
                   action={
                     <SwitchInput
                       label=""
@@ -854,19 +930,23 @@ export function SettingsPage({
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-foreground">Tray Shortcut</div>
                         <div className="text-[11px] text-muted-foreground">
-                          Global hotkey to toggle the menu bar popover.
+                          {platformInfo && !platformInfo.global_shortcut_supported
+                            ? "Global shortcuts are unsupported on Linux Wayland sessions."
+                            : `Global hotkey to toggle the ${isMac ? "menu bar" : "system tray"} popover (e.g. CommandOrControl+Shift+T).`}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5">
                         <input
                           type="text"
                           value={shortcutDraft}
+                          disabled={platformInfo ? !platformInfo.global_shortcut_supported : false}
                           onChange={(e) => setShortcutDraft(e.target.value)}
-                          className="h-8 w-44 rounded-lg border border-input bg-background px-2.5 font-mono text-xs text-foreground"
+                          className="h-8 w-44 rounded-lg border border-input bg-background px-2.5 font-mono text-xs text-foreground disabled:opacity-50"
                         />
                         <Button
                           size="sm"
                           variant="outline"
+                          disabled={platformInfo ? !platformInfo.global_shortcut_supported : false}
                           onClick={() => void updatePrefs({ global_shortcut: shortcutDraft })}
                         >
                           Save
@@ -924,40 +1004,58 @@ export function SettingsPage({
                         {installingUpdate ? "Installing…" : "Install & Restart"}
                       </Button>
                     ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={checkingUpdate}
-                        onClick={async () => {
-                          setCheckingUpdate(true);
-                          try {
-                            const ota = await check();
-                            if (ota) {
-                              setPendingUpdate(ota);
-                              toast.success(`Version ${ota.version} is available`);
-                            } else {
-                              setPendingUpdate(null);
+                      <div className="flex items-center gap-1.5">
+                        {updateInfo?.update_available ? (
+                          <Button
+                            size="sm"
+                            onClick={() =>
+                              void openExternalUrl(
+                                updateInfo.download_url ??
+                                  "https://github.com/telpora/telpora/releases/latest",
+                              )
+                            }
+                          >
+                            Download Update
+                          </Button>
+                        ) : null}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={checkingUpdate}
+                          onClick={async () => {
+                            setCheckingUpdate(true);
+                            try {
+                              const ota = await check();
+                              if (ota) {
+                                setPendingUpdate(ota);
+                                toast.success(`Version ${ota.version} is available`);
+                              } else {
+                                setPendingUpdate(null);
+                                const fallback = await ipc.checkCliUpdate().catch(() => null);
+                                if (fallback) {
+                                  setUpdateInfo(fallback);
+                                  if (!fallback.update_available) {
+                                    toast.success("You’re up to date");
+                                  }
+                                } else {
+                                  toast.success("You’re up to date");
+                                }
+                              }
+                            } catch {
                               const fallback = await ipc.checkCliUpdate().catch(() => null);
                               if (fallback) {
                                 setUpdateInfo(fallback);
                               } else {
-                                toast.success("You’re up to date");
+                                toast.error("Unable to check for updates right now");
                               }
+                            } finally {
+                              setCheckingUpdate(false);
                             }
-                          } catch {
-                            const fallback = await ipc.checkCliUpdate().catch(() => null);
-                            if (fallback) {
-                              setUpdateInfo(fallback);
-                            } else {
-                              toast.error("Unable to check for updates right now");
-                            }
-                          } finally {
-                            setCheckingUpdate(false);
-                          }
-                        }}
-                      >
-                        {checkingUpdate ? "Checking…" : "Check Now"}
-                      </Button>
+                          }}
+                        >
+                          {checkingUpdate ? "Checking…" : "Check Now"}
+                        </Button>
+                      </div>
                     )
                   }
                 />

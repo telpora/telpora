@@ -2,6 +2,7 @@ import * as React from "react";
 import { CheckIcon, CopyIcon } from "@phosphor-icons/react";
 import { Button } from "../primitives/button";
 import { cn } from "../lib/cn";
+import { writeClipboardText } from "../lib/clipboard";
 
 export interface CopyButtonProps
   extends Omit<React.ComponentProps<typeof Button>, "onClick"> {
@@ -23,7 +24,7 @@ export function CopyButton({
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(value);
+      await writeClipboardText(value);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {

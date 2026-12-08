@@ -185,14 +185,7 @@ impl ProfileStore {
     /// Returns the default OS config path (`~/.config/telpora/profiles.toml`,
     /// respecting `TELPORA_CONFIG_DIR` when set).
     pub fn default_path() -> Result<PathBuf> {
-        if let Ok(override_dir) = std::env::var("TELPORA_CONFIG_DIR")
-            && !override_dir.trim().is_empty()
-        {
-            return Ok(PathBuf::from(override_dir).join(PROFILES_FILE_NAME));
-        }
-        let base = dirs::config_dir()
-            .ok_or_else(|| Error::Io(std::io::Error::other("could not resolve OS config dir")))?;
-        Ok(base.join(CONFIG_DIR_NAME).join(PROFILES_FILE_NAME))
+        Ok(crate::resolve_config_dir()?.join(PROFILES_FILE_NAME))
     }
 
     /// Loads the profile store from the default OS path.
@@ -221,14 +214,10 @@ impl ProfileStore {
         &self.path
     }
 
-    /// Persists the profile store to disk, creating parent directories if needed.
+    /// Atomically persists the profile store to disk, creating parent directories if needed.
     pub fn save(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let encoded = toml::to_string_pretty(&self.data)?;
-        fs::write(&self.path, encoded)?;
-        Ok(())
+        crate::write_config_file_atomic(&self.path, encoded.as_bytes())
     }
 
     /// Inserts or updates a profile. If no active profile is set, sets this profile active.

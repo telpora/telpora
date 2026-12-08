@@ -37,6 +37,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-process = "2.4.0"
+tauri-plugin-clipboard-manager = "2.5.0"
 
 [dev-dependencies]
 tempfile = "3"

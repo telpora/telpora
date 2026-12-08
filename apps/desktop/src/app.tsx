@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CaretUpDownIcon,
   CheckIcon,
@@ -64,8 +64,19 @@ import {
   type AppNotificationEvent,
   type DesktopPrefs,
   type InspectorEventPayload,
+  type PlatformInfo,
 } from "./lib/ipc";
 import { formatShortcut, isMac } from "./lib/platform";
+import {
+  applyDomTheme,
+  applySurfaceOpacityClass,
+  getSavedThemePreference,
+  normalizeThemePreference,
+  resolveThemePreference,
+  subscribeThemeChanges,
+  type ResolvedTheme,
+  type ThemePreference,
+} from "./lib/theme";
 import { HomePage } from "./pages/home";
 import { NetworkPage } from "./pages/network";
 import { SettingsPage, type SettingsPane } from "./pages/settings";
@@ -116,28 +127,37 @@ export function App() {
   const canGoBack = historyIdx > 0;
   const canGoForward = historyIdx < history.length - 1;
 
-  // Theme
-  const [theme, setTheme] = useState<"light" | "dark">(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const saved = localStorage.getItem("telpora-desktop-theme");
-        if (saved === "light" || saved === "dark") return saved;
-      } catch {
-        // ignore
-      }
-      return document.documentElement.classList.contains("dark") ? "dark" : "light";
-    }
-    return "dark";
-  });
+  // Theme (`"system"` | `"light"` | `"dark"` + live OS resolved theme)
+  const [themePref, setThemePref] = useState<ThemePreference>(() => getSavedThemePreference());
+  const themePrefRef = useRef<ThemePreference>(themePref);
+  themePrefRef.current = themePref;
+  const [theme, setTheme] = useState<ResolvedTheme>(() =>
+    resolveThemePreference(getSavedThemePreference()),
+  );
+  const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    try {
-      localStorage.setItem("telpora-desktop-theme", theme);
-    } catch {
-      // ignore
-    }
-  }, [theme]);
+    const resolved = applyDomTheme(themePref);
+    setTheme(resolved);
+  }, [themePref]);
+
+  useEffect(() => {
+    void ipc
+      .getPlatformInfo()
+      .then((info) => {
+        setPlatformInfo(info);
+        applySurfaceOpacityClass(info.supports_vibrancy);
+      })
+      .catch(() => {});
+
+    return subscribeThemeChanges(
+      () => themePrefRef.current,
+      (nextPref, nextResolved) => {
+        setThemePref(nextPref);
+        setTheme(nextResolved);
+      },
+    );
+  }, []);
 
   // Live Daemon State
   const [hydrating, setHydrating] = useState(true);
@@ -210,6 +230,11 @@ export function App() {
       setCliStatus(cli);
       setAiConfig(ai);
       setPrefs(pr);
+      if (pr?.theme) {
+        const pref = normalizeThemePreference(pr.theme);
+        setThemePref(pref);
+        setTheme(applyDomTheme(pref));
+      }
       setSavedStacks(stks);
       setPresets(prs);
     } finally {
@@ -303,11 +328,14 @@ export function App() {
     }
   }, [isAuthenticated]);
 
-  // Global Desktop Keyboard Shortcuts (Cmd+1..6, Cmd+N, Cmd+,, Cmd+K)
+  // Global Desktop Keyboard Shortcuts (Cmd/Ctrl+1..6, N, ,, K)
   useEffect(() => {
     if (!isAuthenticated || showFirstTimeSetup) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
+      const mod = isMac
+        ? e.metaKey && !e.ctrlKey && !e.altKey
+        : e.ctrlKey && !e.metaKey && !e.altKey;
+      if (!mod) return;
       const key = e.key.toLowerCase();
       if (key === "k") {
         e.preventDefault();
@@ -499,7 +527,26 @@ export function App() {
     return items;
   }, [tunnels, navigate]);
 
-  const toggleTheme = () => setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  const handleThemePreferenceChange = useCallback(
+    async (nextPref: ThemePreference) => {
+      setThemePref(nextPref);
+      const localResolved = applyDomTheme(nextPref);
+      setTheme(localResolved);
+      try {
+        const resolved = await ipc.setWindowTheme(nextPref);
+        setTheme(applyDomTheme(nextPref, resolved));
+        setPrefs((prev) => (prev ? { ...prev, theme: nextPref } : prev));
+      } catch {
+        // Offline / non-Tauri browser preview still retains DOM theme.
+      }
+    },
+    [],
+  );
+
+  const toggleTheme = useCallback(() => {
+    const nextPref: ThemePreference = theme === "dark" ? "light" : "dark";
+    void handleThemePreferenceChange(nextPref);
+  }, [theme, handleThemePreferenceChange]);
 
   // Strict 3-State AuthGate: never render an empty workbench shell when unauthenticated
   if (hydrating || !isAuthenticated || showFirstTimeSetup) {
@@ -569,6 +616,7 @@ export function App() {
         onToggleTheme={toggleTheme}
         desktopTitlebar={{
           macosTrafficLights: isMac,
+          draggable: isMac,
           canGoBack,
           canGoForward,
           onBack: () => setHistoryIdx((idx) => Math.max(0, idx - 1)),
@@ -851,9 +899,12 @@ export function App() {
             cliStatus={cliStatus}
             aiConfig={aiConfig}
             prefs={prefs}
+            platformInfo={platformInfo}
             theme={theme}
+            themePreference={themePref}
             initialDecoderToml={generatedDecoderToml}
             onToggleTheme={toggleTheme}
+            onThemePreferenceChange={(next) => void handleThemePreferenceChange(next)}
             onClearInitialDecoder={() => setGeneratedDecoderToml(null)}
             onHydrate={hydrate}
             onPrefsChanged={setPrefs}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowSquareOutIcon,
   CloudIcon,
@@ -16,6 +16,13 @@ import type {
 } from "@telpora/shared";
 import { Button, CopyButton, TelporaMark, cn } from "@telpora/ui";
 import { ipc, isTauriRuntime, listenEvent, openExternalUrl } from "./lib/ipc";
+import { isLinux } from "./lib/platform";
+import {
+  applyDomTheme,
+  getSavedThemePreference,
+  subscribeThemeChanges,
+  type ThemePreference,
+} from "./lib/theme";
 
 export function TrayApp() {
   const [hydrating, setHydrating] = useState(true);
@@ -27,6 +34,7 @@ export function TrayApp() {
   const [starting, setStarting] = useState(false);
   const [draggingFolder, setDraggingFolder] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const themePrefRef = useRef<ThemePreference>(getSavedThemePreference());
 
   const hydrate = useCallback(async () => {
     try {
@@ -47,16 +55,17 @@ export function TrayApp() {
   }, []);
 
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem("telpora-desktop-theme");
-      document.documentElement.classList.toggle("dark", saved !== "light");
-    } catch {
-      document.documentElement.classList.add("dark");
-    }
+    applyDomTheme(themePrefRef.current);
+    const unsubTheme = subscribeThemeChanges(
+      () => themePrefRef.current,
+      (nextPref) => {
+        themePrefRef.current = nextPref;
+      },
+    );
 
     void hydrate();
 
-    const unsubs: Array<() => void> = [];
+    const unsubs: Array<() => void> = [unsubTheme];
     void listenEvent<ManagedTunnel[]>("tunnels://updated", setTunnels).then((u) => unsubs.push(u));
     void listenEvent<string>("profiles://updated", () => {
       void hydrate();
@@ -118,7 +127,12 @@ export function TrayApp() {
   // Strict Unauthenticated Tray Gate: zero empty tunnel shell or dead controls
   if (!hydrating && !isAuthenticated) {
     return (
-      <div className="flex h-dvh w-full flex-col justify-between overflow-hidden rounded-2xl border border-border/60 bg-popover/92 p-5 text-popover-foreground select-none">
+      <div
+        className={cn(
+          "flex h-dvh w-full flex-col justify-between overflow-hidden border border-border/60 bg-popover/92 p-5 text-popover-foreground select-none",
+          !isLinux && "rounded-2xl",
+        )}
+      >
         <div className="flex flex-1 flex-col items-center justify-center text-center">
           <div className="mb-3.5 flex size-11 items-center justify-center rounded-2xl border border-border/60 bg-card shadow-xs">
             <TelporaMark className="size-5" />
@@ -173,7 +187,8 @@ export function TrayApp() {
   return (
     <div
       className={cn(
-        "relative flex h-dvh w-full flex-col overflow-hidden rounded-2xl border border-border/60 bg-popover/92 text-popover-foreground select-none",
+        "relative flex h-dvh w-full flex-col overflow-hidden border border-border/60 bg-popover/92 text-popover-foreground select-none",
+        !isLinux && "rounded-2xl",
         draggingFolder && "ring-2 ring-brand-accent",
       )}
     >
@@ -329,7 +344,7 @@ export function TrayApp() {
                     disabled={starting}
                     onClick={() =>
                       void handleExpose(
-                        `127.0.0.1:${svc.port}`,
+                        svc.target_url || `localhost:${svc.port}`,
                         svc.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
                       )
                     }

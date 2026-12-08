@@ -58,6 +58,8 @@ Use the connected `telpora` MCP server tools and resources whenever the user wan
 
 fn config_path_for(client_id: &str) -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or_else(|| "Unable to determine home directory".to_owned())?;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let xdg_or_home_cfg = || dirs::config_dir().unwrap_or_else(|| home.join(".config"));
     let path = match client_id {
         "antigravity" => home.join(".gemini/antigravity/mcp_config.json"),
         "claude-desktop" => {
@@ -73,7 +75,7 @@ fn config_path_for(client_id: &str) -> Result<PathBuf, String> {
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
-                home.join(".config/Claude/claude_desktop_config.json")
+                xdg_or_home_cfg().join("Claude/claude_desktop_config.json")
             }
         }
         "claude-code" => home.join(".claude.json"),
@@ -92,7 +94,7 @@ fn config_path_for(client_id: &str) -> Result<PathBuf, String> {
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
-                home.join(".config/Code/User/mcp.json")
+                xdg_or_home_cfg().join("Code/User/mcp.json")
             }
         }
         other => {
@@ -124,13 +126,141 @@ pub fn detect_mcp_clients() -> Vec<McpClientStatus> {
         .collect()
 }
 
+/// Strips `//` and `/* ... */` JSONC comments plus trailing commas while respecting string literals.
+fn strip_jsonc(raw: &str) -> String {
+    let mut no_comments = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_str {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            no_comments.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        no_comments.push(ch);
+        i += 1;
+    }
+
+    // Remove trailing commas before `}` or `]`.
+    let out_chars: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_str = false;
+    escaped = false;
+    while j < out_chars.len() {
+        let ch = out_chars[j];
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            j += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut k = j + 1;
+            while k < out_chars.len() && out_chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < out_chars.len() && (out_chars[k] == '}' || out_chars[k] == ']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        j += 1;
+    }
+    out
+}
+
+fn parse_json_or_jsonc(raw: &str) -> std::result::Result<Value, serde_json::Error> {
+    serde_json::from_str(raw).or_else(|_| serde_json::from_str(&strip_jsonc(raw)))
+}
+
+fn resolve_mcp_command() -> String {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(stem) = exe.file_stem().and_then(|s| s.to_str())
+        && stem.eq_ignore_ascii_case("telpora")
+        && !crate::cli_installer::is_ephemeral_appimage_path(&exe)
+    {
+        return crate::clean_canonical(exe).display().to_string();
+    }
+
+    // Check already-installed PATH locations first so we prefer a stable PATH binary over an app bundle.
+    for cand in crate::cli_installer::preferred_install_paths() {
+        if cand.exists() {
+            return crate::clean_canonical(cand).display().to_string();
+        }
+    }
+
+    if let Some(bundled) = crate::cli_installer::detect_bundled_cli_path()
+        && bundled.exists()
+    {
+        if crate::cli_installer::is_ephemeral_appimage_path(&bundled)
+            && let Ok(installed) = crate::cli_installer::install_bundled_cli()
+        {
+            return crate::clean_canonical(installed).display().to_string();
+        }
+        return crate::clean_canonical(bundled).display().to_string();
+    }
+
+    "telpora".to_owned()
+}
+
 /// Inspects a specific client config file path (used both in production and isolated tests).
 #[must_use]
 pub fn inspect_client_at(client_id: &str, display_name: &str, path: &Path) -> McpClientStatus {
-    let detected = path.exists() || path.parent().is_some_and(Path::exists);
+    let detected = if client_id == "claude-code" {
+        path.exists()
+            || dirs::home_dir()
+                .map(|h| h.join(".claude").is_dir())
+                .unwrap_or(false)
+    } else {
+        path.exists() || path.parent().is_some_and(Path::exists)
+    };
     let (installed, read_only) = fs::read_to_string(path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|raw| parse_json_or_jsonc(&raw).ok())
         .and_then(|root| {
             let entry = root.get(root_key_for(client_id))?.get("telpora")?;
             let ro = entry
@@ -176,7 +306,7 @@ pub fn install_mcp_client_at(
         if raw.trim().is_empty() {
             json!({})
         } else {
-            serde_json::from_str(&raw)
+            parse_json_or_jsonc(&raw)
                 .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?
         }
     } else {
@@ -198,25 +328,24 @@ pub fn install_mcp_client_at(
         args.push("--read-only");
     }
 
+    let command = resolve_mcp_command();
     let entry = if client_id == "vscode" {
         json!({
             "type": "stdio",
-            "command": "telpora",
+            "command": command,
             "args": args
         })
     } else {
         json!({
-            "command": "telpora",
+            "command": command,
             "args": args
         })
     };
     servers.insert("telpora".to_owned(), entry);
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    fs::write(path, format!("{pretty}\n")).map_err(|e| e.to_string())?;
+    crate::write_config_file_atomic(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| e.to_string())?;
     Ok(inspect_client_at(client_id, display_name, path))
 }
 
@@ -240,14 +369,15 @@ pub fn uninstall_mcp_client_at(
 ) -> Result<McpClientStatus, String> {
     if path.exists() {
         let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        if let Ok(mut root) = serde_json::from_str::<Value>(&raw)
+        if let Ok(mut root) = parse_json_or_jsonc(&raw)
             && let Some(servers) = root
                 .get_mut(root_key_for(client_id))
                 .and_then(Value::as_object_mut)
         {
             servers.remove("telpora");
             let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-            fs::write(path, format!("{pretty}\n")).map_err(|e| e.to_string())?;
+            crate::write_config_file_atomic(path, format!("{pretty}\n").as_bytes())
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(inspect_client_at(client_id, display_name, path))

@@ -16,11 +16,12 @@ use telpora_client::inspector::{DEFAULT_INSPECTOR_CAPACITY, Inspector, Inspector
 use telpora_client::keychain::{FileFallback, Keychain, TokenSlot};
 use telpora_client::profile::{Profile, ProfileStore};
 use telpora_client::tunnel::config::{ProjectConfig, TunnelPolicyConfig};
+use telpora_client::tunnel::forwarder::{HostHeaderMode, LocalTarget};
 use telpora_client::tunnel::manager::{
     ManagedTunnelSnapshot, StartHttpTunnelRequest, StartStackRequest, StartStaticFolderRequest,
-    StartTcpTunnelRequest, TunnelOrigin, render_qr_terminal,
+    StartTcpTunnelRequest, TunnelOrigin, profile_host_domain, render_qr_terminal,
 };
-use telpora_client::tunnel::{ReconnectPolicy, TunnelConfig, TunnelEvent, connect};
+use telpora_client::tunnel::{ReconnectPolicy, TunnelConfig, TunnelEvent};
 use telpora_client::updater::{apply_update, check_for_update};
 use telpora_protocol::{Edition, RouteKind, RouteRequest};
 use tokio::net::TcpListener;
@@ -517,11 +518,6 @@ fn resolve_config_dir(override_dir: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(dir) = override_dir {
         return Ok(dir.to_path_buf());
     }
-    if let Ok(env_dir) = std::env::var("TELPORA_DAEMON_DIR")
-        && !env_dir.trim().is_empty()
-    {
-        return Ok(PathBuf::from(env_dir));
-    }
     let profiles_path = ProfileStore::default_path().map_err(|e| e.to_string())?;
     Ok(profiles_path
         .parent()
@@ -530,11 +526,7 @@ fn resolve_config_dir(override_dir: Option<&Path>) -> Result<PathBuf, String> {
 
 fn open_keychain(config_dir: &Path) -> Keychain {
     let fallback = config_dir.join("credentials.toml");
-    if std::env::var("TELPORA_CONFIG_DIR").is_ok() {
-        Keychain::file_only(fallback)
-    } else {
-        Keychain::default_system().unwrap_or_else(|_| Keychain::file_only(fallback))
-    }
+    Keychain::with_backend(Box::new(FileFallback::new(fallback)), true)
 }
 
 fn load_store(config_dir: &Path) -> Result<ProfileStore, String> {
@@ -597,7 +589,7 @@ async fn run_share(
                             first.hint.as_deref().unwrap_or("http")
                         );
                     }
-                    first.port.to_string()
+                    first.addr.to_string()
                 } else {
                     return Err(
                         "no local server or project detected — pass a port, URL, or folder (e.g. `telpora share 3000`)"
@@ -634,7 +626,7 @@ async fn run_share(
     let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
     let maybe_dir = PathBuf::from(&resolved_target);
     let snap = if maybe_dir.is_dir() {
-        let abs = maybe_dir.canonicalize().unwrap_or(maybe_dir);
+        let abs = telpora_client::clean_canonical(maybe_dir);
         daemon
             .tunnels_start_static(&StartStaticFolderRequest {
                 profile: profile_override.map(str::to_owned),
@@ -652,6 +644,11 @@ async fn run_share(
                 ttl_secs: None,
             })
             .await?
+    } else if telpora_client::looks_like_filesystem_path(&resolved_target) {
+        return Err(format!(
+            "static directory '{}' does not exist",
+            maybe_dir.display()
+        ));
     } else {
         daemon
             .tunnels_start_http(&StartHttpTunnelRequest {
@@ -724,15 +721,15 @@ async fn run_up(
     json_out: bool,
 ) -> Result<(), String> {
     let config = ProjectConfig::load(&args.config).map_err(|e| e.to_string())?;
-    let base_dir = args
-        .config
+    let canonical_file_path = telpora_client::clean_canonical(args.config.clone());
+    let base_dir = canonical_file_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.display().to_string())
         .or_else(|| {
             std::env::current_dir()
                 .ok()
-                .map(|d| d.display().to_string())
+                .map(|d| telpora_client::clean_canonical(d).display().to_string())
         });
     let name = config.name.clone().unwrap_or_else(|| {
         args.config
@@ -742,10 +739,7 @@ async fn run_up(
             .to_owned()
     });
 
-    let canonical_file = std::fs::canonicalize(&args.config)
-        .unwrap_or_else(|_| args.config.clone())
-        .display()
-        .to_string();
+    let canonical_file = canonical_file_path.display().to_string();
 
     let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
     let snap = daemon
@@ -822,7 +816,7 @@ async fn stream_foreground_tunnel(daemon: &DaemonClient, snap: &ManagedTunnelSna
     if let Ok(mut rx) = daemon.subscribe_events().await {
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => break,
+                () = telpora_client::shutdown_signal() => break,
                 maybe_evt = rx.recv() => {
                     let Some(evt) = maybe_evt else {
                         break;
@@ -844,7 +838,7 @@ async fn stream_foreground_tunnel(daemon: &DaemonClient, snap: &ManagedTunnelSna
             }
         }
     } else {
-        let _ = tokio::signal::ctrl_c().await;
+        telpora_client::shutdown_signal().await;
     }
 
     let _ = daemon.tunnels_stop(&tunnel_id).await;
@@ -867,14 +861,45 @@ async fn run_standalone_http(
         .ok_or_else(|| format!("no interactive token stored for profile '{}'", profile.name))?;
 
     let edge_ws_url = profile.websocket_connect_url().map_err(|e| e.to_string())?;
-    let target_addr = if let Ok(port) = target.parse::<u16>() {
-        format!("127.0.0.1:{port}")
+    let maybe_dir = PathBuf::from(target);
+    let (_static_guard, effective_target) = if maybe_dir.is_dir() {
+        let srv = telpora_client::static_server::start_static_server(
+            telpora_client::static_server::StaticServerOptions {
+                root: telpora_client::clean_canonical(maybe_dir),
+                spa: args.spa,
+                dir_listing: args.dir_listing,
+            },
+        )
+        .await
+        .map_err(|e| format!("failed starting static server: {e}"))?;
+        let url = srv.local_url();
+        (Some(srv), url)
+    } else if telpora_client::looks_like_filesystem_path(target) {
+        return Err(format!("static directory '{target}' does not exist"));
     } else {
-        target
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .to_owned()
+        (None, target.to_owned())
     };
+
+    let host_mode = HostHeaderMode::parse(args.host_header.as_deref());
+    let req_headers: Vec<(String, String)> = args
+        .request_headers
+        .iter()
+        .map(|h| telpora_client::tunnel::forwarder::parse_header_pair(h))
+        .collect::<Result<Vec<_>, _>>()?;
+    let resp_headers: Vec<(String, String)> = args
+        .response_headers
+        .iter()
+        .map(|h| telpora_client::tunnel::forwarder::parse_header_pair(h))
+        .collect::<Result<Vec<_>, _>>()?;
+    let local_target = std::sync::Arc::new(LocalTarget::parse_with_options(
+        &effective_target,
+        host_mode,
+        req_headers,
+        resp_headers,
+        args.prevent_cors,
+    )?);
+    let local_display = local_target.base_url();
+    let target_addr = local_target.connect_addr();
 
     let inspector = if args.no_inspector {
         None
@@ -883,7 +908,7 @@ async fn run_standalone_http(
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.inspector_port);
         if let Ok(listener) = TcpListener::bind(addr).await {
             let bound = listener.local_addr().map_err(|e| e.to_string())?;
-            let router = inspector_router(&insp, Some(format!("http://{target_addr}")));
+            let router = inspector_router(&insp, Some(local_display.clone()));
             tokio::spawn(async move {
                 let _ = axum::serve(listener, router).await;
             });
@@ -893,43 +918,70 @@ async fn run_standalone_http(
     };
 
     let route_policy = policy_cfg.to_public_policy().map_err(|e| e.to_string())?;
-    let handle = connect(TunnelConfig {
-        edge_ws_url,
-        token,
-        token_provider: None,
-        workspace_id: profile.workspace_id,
-        client_version: telpora_client::BUILD_VERSION.to_owned(),
-        requested_region: args
-            .region
-            .clone()
-            .or_else(|| profile.default_region.clone()),
-        routes: vec![RouteRequest {
-            id: "http_0".to_owned(),
-            kind: RouteKind::Http,
-            subdomain: args.subdomain.clone(),
-            domain: args.domain.clone(),
-            port: None,
-            target: target_addr.clone(),
-            policy: route_policy,
-            extra: None,
-        }],
-        reconnect: ReconnectPolicy::default(),
-        inspector,
-    })
+    let mut routing = std::collections::HashMap::new();
+    routing.insert(
+        "http_0".to_owned(),
+        telpora_client::tunnel::forwarder::TunnelRouteTable::single(
+            "http_0",
+            std::sync::Arc::clone(&local_target),
+        ),
+    );
+    let handle = telpora_client::tunnel::connect_with_routing(
+        TunnelConfig {
+            edge_ws_url,
+            token,
+            token_provider: None,
+            workspace_id: profile.workspace_id,
+            client_version: telpora_client::BUILD_VERSION.to_owned(),
+            requested_region: args
+                .region
+                .clone()
+                .or_else(|| profile.default_region.clone()),
+            routes: vec![RouteRequest {
+                id: "http_0".to_owned(),
+                kind: RouteKind::Http,
+                subdomain: args.subdomain.clone(),
+                domain: args.domain.clone(),
+                port: None,
+                target: target_addr,
+                policy: route_policy,
+                extra: None,
+            }],
+            reconnect: ReconnectPolicy::default(),
+            inspector,
+        },
+        routing,
+    )
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut events = handle.subscribe();
     let mut printed_qr = false;
+    if let Some(grant) = handle.current_grant() {
+        for route in &grant.routes {
+            if let Some(ref host) = route.host {
+                let url = format!("https://{host}");
+                println!("Forwarding  {url}  ->  {local_display}");
+                if args.qr
+                    && !printed_qr
+                    && let Ok(qr) = render_qr_terminal(&url)
+                {
+                    printed_qr = true;
+                    println!("\n{qr}");
+                }
+            }
+        }
+    }
+
+    let mut events = handle.subscribe();
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            () = telpora_client::shutdown_signal() => break,
             Ok(ev) = events.recv() => {
                 if let TunnelEvent::Connected(grant) = ev {
                     for route in &grant.routes {
                         if let Some(ref host) = route.host {
                             let url = format!("https://{host}");
-                            println!("Forwarding  {url}  ->  http://{target_addr}");
+                            println!("Forwarding  {url}  ->  {local_display}");
                             if args.qr && !printed_qr && let Ok(qr) = render_qr_terminal(&url) {
                                 printed_qr = true;
                                 println!("\n{qr}");
@@ -958,11 +1010,8 @@ async fn run_standalone_tcp(
         .ok_or_else(|| format!("no interactive token stored for profile '{}'", profile.name))?;
 
     let edge_ws_url = profile.websocket_connect_url().map_err(|e| e.to_string())?;
-    let target_addr = if let Ok(port) = args.target.parse::<u16>() {
-        format!("127.0.0.1:{port}")
-    } else {
-        args.target.clone()
-    };
+    let local_target = std::sync::Arc::new(LocalTarget::parse(&args.target, false)?);
+    let target_addr = local_target.connect_addr();
 
     let policy_cfg = TunnelPolicyConfig {
         allow_cidrs: args.allow_ip.clone(),
@@ -970,42 +1019,66 @@ async fn run_standalone_tcp(
         ..Default::default()
     };
     let route_policy = policy_cfg.to_public_policy().map_err(|e| e.to_string())?;
+    let mut routing = std::collections::HashMap::new();
+    routing.insert(
+        "tcp_0".to_owned(),
+        telpora_client::tunnel::forwarder::TunnelRouteTable::single("tcp_0", local_target),
+    );
 
-    let handle = connect(TunnelConfig {
-        edge_ws_url,
-        token,
-        token_provider: None,
-        workspace_id: profile.workspace_id,
-        client_version: telpora_client::BUILD_VERSION.to_owned(),
-        requested_region: args
-            .region
-            .clone()
-            .or_else(|| profile.default_region.clone()),
-        routes: vec![RouteRequest {
-            id: "tcp_0".to_owned(),
-            kind: RouteKind::Tcp,
-            subdomain: None,
-            domain: None,
-            port: args.remote_port,
-            target: target_addr.clone(),
-            policy: route_policy,
-            extra: None,
-        }],
-        reconnect: ReconnectPolicy::default(),
-        inspector: None,
-    })
+    let handle = telpora_client::tunnel::connect_with_routing(
+        TunnelConfig {
+            edge_ws_url,
+            token,
+            token_provider: None,
+            workspace_id: profile.workspace_id,
+            client_version: telpora_client::BUILD_VERSION.to_owned(),
+            requested_region: args
+                .region
+                .clone()
+                .or_else(|| profile.default_region.clone()),
+            routes: vec![RouteRequest {
+                id: "tcp_0".to_owned(),
+                kind: RouteKind::Tcp,
+                subdomain: None,
+                domain: None,
+                port: args.remote_port,
+                target: target_addr.clone(),
+                policy: route_policy,
+                extra: None,
+            }],
+            reconnect: ReconnectPolicy::default(),
+            inspector: None,
+        },
+        routing,
+    )
     .await
     .map_err(|e| e.to_string())?;
+
+    let edge_host = profile_host_domain(&profile.server_url);
+
+    if let Some(grant) = handle.current_grant() {
+        for route in &grant.routes {
+            if let Some(port) = route.port {
+                println!(
+                    "Forwarding  tcp://{}:{port}  ->  {target_addr}",
+                    route.host.as_deref().unwrap_or(&edge_host)
+                );
+            }
+        }
+    }
 
     let mut events = handle.subscribe();
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            () = telpora_client::shutdown_signal() => break,
             Ok(ev) = events.recv() => {
                 if let TunnelEvent::Connected(grant) = ev {
                     for route in &grant.routes {
                         if let Some(port) = route.port {
-                            println!("Forwarding  tcp://{}:{port}  ->  {target_addr}", route.host.as_deref().unwrap_or("edge"));
+                            println!(
+                                "Forwarding  tcp://{}:{port}  ->  {target_addr}",
+                                route.host.as_deref().unwrap_or(&edge_host)
+                            );
                         }
                     }
                 }
@@ -1112,9 +1185,8 @@ async fn run_login(
         }
         None => {
             let cancel = telpora_client::oauth::CancellationToken::new();
-            let device_label = std::env::var("HOSTNAME")
-                .or_else(|_| std::env::var("COMPUTERNAME"))
-                .unwrap_or_else(|_| "Telpora CLI".to_owned());
+            let device_label =
+                telpora_client::os_hostname().unwrap_or_else(|| "Telpora CLI".to_owned());
             let bundle = telpora_client::oauth::run_oauth_loopback_login(
                 &server_url,
                 telpora_client::oauth::OAUTH_CLIENT_CLI,
@@ -1244,8 +1316,12 @@ fn open_browser_url(url: &str) -> std::io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // `rundll32 url.dll,FileProtocolHandler` avoids `cmd /C start` splitting URLs on `&`.
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
         Ok(())
     }

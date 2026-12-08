@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::profile::CONFIG_DIR_NAME;
 use crate::{Error, Result};
 
 /// Built-in webhook & AI protocol TOML decoder catalog (16 providers: 11 webhooks + 5 AI/Agent).
@@ -230,9 +229,7 @@ pub struct DecoderRegistry {
 impl DecoderRegistry {
     /// Default directory for user-supplied custom decoders (`<config_dir>/telpora/decoders/`).
     pub fn default_custom_dir() -> Result<PathBuf> {
-        let base = dirs::config_dir()
-            .ok_or_else(|| Error::Io(std::io::Error::other("could not resolve OS config dir")))?;
-        Ok(base.join(CONFIG_DIR_NAME).join("decoders"))
+        Ok(crate::resolve_config_dir()?.join("decoders"))
     }
 
     /// Creates an empty registry.
@@ -305,13 +302,25 @@ impl DecoderRegistry {
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
             .filter_map(std::result::Result::ok)
             .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+            })
             .collect();
         entries.sort();
 
         for path in entries {
-            let raw = fs::read_to_string(&path)?;
-            loaded += self.load_toml_str(&raw)?;
+            let Ok(raw) = fs::read_to_string(&path) else {
+                tracing::warn!(path = %path.display(), "skipping unreadable custom decoder file");
+                continue;
+            };
+            match self.load_toml_str(&raw) {
+                Ok(n) => loaded += n,
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "skipping malformed custom decoder file");
+                }
+            }
         }
         Ok(loaded)
     }
@@ -323,9 +332,8 @@ impl DecoderRegistry {
         if specs.is_empty() {
             return Err(Error::Decoder("TOML contains no decoder specs".into()));
         }
-        fs::create_dir_all(dir)?;
         let target = dir.join(format!("{safe}.toml"));
-        fs::write(&target, toml_src)?;
+        crate::write_config_file_atomic(&target, toml_src.as_bytes())?;
         Ok(target)
     }
 
@@ -355,9 +363,35 @@ impl DecoderRegistry {
             .map(|spec| {
                 let builtin = self.builtin_names.iter().any(|b| b == &spec.name);
                 let raw_toml = if !builtin {
-                    custom_dir
-                        .map(|d| d.join(format!("{}.toml", spec.name)))
-                        .and_then(|p| fs::read_to_string(p).ok())
+                    custom_dir.and_then(|d| {
+                        let safe = sanitize_decoder_filename(&spec.name).ok();
+                        let candidates = [
+                            Some(d.join(format!("{}.toml", spec.name))),
+                            safe.map(|s| d.join(format!("{s}.toml"))),
+                        ];
+                        for cand in candidates.into_iter().flatten() {
+                            if let Ok(text) = fs::read_to_string(&cand) {
+                                return Some(text);
+                            }
+                        }
+                        if let Ok(entries) = fs::read_dir(d) {
+                            for entry in entries.flatten() {
+                                let p = entry.path();
+                                let ext_ok = p
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+                                if ext_ok
+                                    && let Ok(text) = fs::read_to_string(&p)
+                                    && let Ok(specs) = Self::parse_toml_str(&text)
+                                    && specs.iter().any(|s| s.name == spec.name)
+                                {
+                                    return Some(text);
+                                }
+                            }
+                        }
+                        None
+                    })
                 } else {
                     toml::to_string_pretty(spec).ok()
                 };

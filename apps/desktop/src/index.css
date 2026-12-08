@@ -17,14 +17,22 @@
     background: transparent !important;
   }
 
-  /* Linux renders opaque windows (no macOS vibrancy / Windows Mica). */
+  /* Linux and Windows 10 (no Mica) render opaque windows instead of transparent blur. */
   html.platform-linux,
   html.platform-linux body,
   html.platform-linux #root,
   html.platform-linux #tray-root,
   html.platform-linux:has(#tray-root),
-  html.platform-linux:has(#tray-root) body {
+  html.platform-linux:has(#tray-root) body,
+  html.platform-opaque,
+  html.platform-opaque body,
+  html.platform-opaque #root {
     background: var(--background) !important;
+  }
+
+  html.platform-linux [data-slot="app-sidebar"],
+  html.platform-opaque [data-slot="app-sidebar"] {
+    background: var(--sidebar) !important;
   }
 
   body {

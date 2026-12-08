@@ -112,7 +112,7 @@ async fn serve_static_request(State(state): State<Arc<StaticState>>, req: Reques
             return serve_file(&state.root, &index).await;
         }
         if state.dir_listing {
-            return render_dir_listing(raw_path, &candidate).await;
+            return render_dir_listing(&state.root, raw_path, &candidate).await;
         }
     }
 
@@ -126,14 +126,60 @@ async fn serve_static_request(State(state): State<Arc<StaticState>>, req: Reques
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
+fn percent_decode_utf8(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(u8::try_from((hi << 4) | lo).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn percent_encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(b));
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn sanitize_url_path(raw_path: &str) -> Option<PathBuf> {
-    let trimmed = raw_path.trim_start_matches('/');
+    let decoded = percent_decode_utf8(raw_path)?;
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return None;
+    }
+    let trimmed = decoded.trim_start_matches('/');
     let mut out = PathBuf::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            Component::Normal(seg) => out.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains('\0') || seg.contains('\\') {
+            return None;
+        }
+        for comp in Path::new(seg).components() {
+            match comp {
+                Component::Normal(s) => out.push(s),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
         }
     }
     Some(out)
@@ -158,19 +204,40 @@ async fn serve_file(root: &Path, path: &Path) -> Response {
     resp
 }
 
-async fn render_dir_listing(url_path: &str, dir: &Path) -> Response {
-    let Ok(mut rd) = fs::read_dir(dir).await else {
+async fn render_dir_listing(root: &Path, url_path: &str, dir: &Path) -> Response {
+    let Ok(canon) = fs::canonicalize(dir).await else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if !canon.starts_with(root) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    let Ok(mut rd) = fs::read_dir(&canon).await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "failed reading dir").into_response();
     };
     let mut entries = Vec::new();
     while let Ok(Some(entry)) = rd.next_entry().await {
+        let Ok(entry_canon) = fs::canonicalize(entry.path()).await else {
+            continue;
+        };
+        if !entry_canon.starts_with(root) {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
-        let is_dir = entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
+        let is_dir = fs::metadata(&entry_canon)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
         entries.push((name, is_dir));
     }
     entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let base = if url_path.ends_with('/') {
+    let decoded_base = percent_decode_utf8(url_path).unwrap_or_else(|| url_path.to_owned());
+    let base_display = if decoded_base.ends_with('/') {
+        decoded_base
+    } else {
+        format!("{decoded_base}/")
+    };
+    let base_href = if url_path.ends_with('/') {
         url_path.to_owned()
     } else {
         format!("{url_path}/")
@@ -181,17 +248,18 @@ async fn render_dir_listing(url_path: &str, dir: &Path) -> Response {
          <style>body{{font-family:ui-monospace,monospace;padding:24px;background:#101010;color:#f9f9f9}}\
          a{{color:#c4e58a;text-decoration:none}}li{{margin:6px 0}}</style></head><body>\
          <h1>Index of {escaped_base}</h1><ul>",
-        escaped_base = escape_html(&base)
+        escaped_base = escape_html(&base_display)
     );
-    if base != "/" {
+    if base_href != "/" {
         html.push_str("<li><a href=\"../\">../</a></li>");
     }
     for (name, is_dir) in entries {
         let suffix = if is_dir { "/" } else { "" };
         let label = format!("{name}{suffix}");
+        let encoded = format!("{}{suffix}", percent_encode_segment(&name));
         html.push_str(&format!(
             "<li><a href=\"{href}\">{text}</a></li>",
-            href = escape_html(&format!("{base}{label}")),
+            href = escape_html(&format!("{base_href}{encoded}")),
             text = escape_html(&label)
         ));
     }

@@ -332,7 +332,7 @@ pub async fn run_mcp_expose(
         println!("Press Ctrl+C to stop.");
     }
 
-    let _ = tokio::signal::ctrl_c().await;
+    telpora_client::shutdown_signal().await;
     let _ = daemon.tunnels_stop(&snap.id).await;
     bridge.shutdown();
     Ok(())
@@ -480,7 +480,11 @@ pub async fn run_decoders_action(
                 fs::read_dir(&custom_dir)
                     .map_err(|e| e.to_string())?
                     .filter_map(|e| e.ok().map(|d| d.path()))
-                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                    })
                     .collect()
             } else {
                 Vec::new()

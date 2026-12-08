@@ -50,8 +50,13 @@ pub async fn run_daemon_action(
             inspector_port,
             no_inspector,
         } => {
+            let effective_daemon_dir = std::env::var("TELPORA_DAEMON_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| config_dir.to_path_buf());
             let options = DaemonStartOptions {
-                daemon_dir: Some(config_dir.to_path_buf()),
+                daemon_dir: Some(effective_daemon_dir),
                 profiles_path: Some(config_dir.join("profiles.toml")),
                 credentials_path: Some(config_dir.join("credentials.toml")),
                 allowlist_path: Some(config_dir.join("mcp-allowlist.toml")),
@@ -99,9 +104,15 @@ pub async fn run_daemon_action(
         DaemonAction::Restart => {
             if let Some(client) = DaemonClient::try_connect_in(config_dir).await? {
                 let _ = client.shutdown().await;
+                let lock_path = config_dir.join("telporad.lock");
                 for _ in 0..30 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    if DaemonClient::try_connect_in(config_dir).await?.is_none() {
+                    let lock_free = fs::OpenOptions::new()
+                        .read(true)
+                        .open(&lock_path)
+                        .ok()
+                        .is_none_or(|f| f.try_lock().is_ok());
+                    if lock_free && DaemonClient::try_connect_in(config_dir).await?.is_none() {
                         break;
                     }
                 }
@@ -317,7 +328,12 @@ pub async fn run_inspect(
 }
 
 pub async fn run_logs(config_dir: &Path, follow: bool, lines: usize) -> Result<(), String> {
-    let log_path = config_dir.join("logs").join("telporad.log");
+    let effective_daemon_dir = std::env::var("TELPORA_DAEMON_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| config_dir.to_path_buf());
+    let log_path = effective_daemon_dir.join("logs").join("telporad.log");
     if !log_path.exists() {
         return Err(format!(
             "No daemon log found at {}. Start the daemon first with `telpora daemon start`.",
@@ -339,7 +355,7 @@ pub async fn run_logs(config_dir: &Path, follow: bool, lines: usize) -> Result<(
     let mut pos = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            () = telpora_client::shutdown_signal() => break,
             () = tokio::time::sleep(Duration::from_millis(250)) => {
                 if let Ok(mut file) = fs::File::open(&log_path) {
                     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -371,7 +387,12 @@ fn open_in_browser(url: &str) {
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
 }

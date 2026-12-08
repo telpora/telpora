@@ -43,11 +43,7 @@ fn derive_connection_name(server_url: &str, edition: Edition) -> String {
 }
 
 fn device_display_name() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    telpora_client::os_hostname()
         .unwrap_or_else(|| format!("Telpora Desktop ({})", std::env::consts::OS))
 }
 

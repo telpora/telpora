@@ -2,6 +2,7 @@
 //! and right-click quick-actions menu.
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -9,6 +10,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, Rect, Wry};
 #[cfg(target_os = "macos")]
 use tauri::{LogicalPosition, LogicalSize, Monitor, WebviewWindow};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_positioner::{Position, WindowExt};
 use telpora_client::cli_installer::install_bundled_cli;
 
@@ -16,22 +18,29 @@ use crate::state::AppState;
 
 const TRAY_ID: &str = "telpora-tray";
 const MENU_OPEN: &str = "tray_open";
+#[cfg(target_os = "linux")]
+const MENU_POPOVER: &str = "tray_popover";
 const MENU_STATUS: &str = "tray_status";
 const MENU_STOP_ALL: &str = "tray_stop_all";
 const MENU_INSTALL_CLI: &str = "tray_install_cli";
 const MENU_QUIT_UI: &str = "tray_quit_ui";
 const MENU_STOP_QUIT: &str = "tray_stop_quit";
 
-/// Managed holder for the dynamic "Active Tunnels: N" tray menu item and latest tray rect.
+/// Managed holder for dynamic tray menu state, latest tray rect, and blur/click debounce.
 #[derive(Default)]
 pub struct TrayMenuState {
     pub status_item: Mutex<Option<MenuItem<Wry>>>,
     pub last_rect: Mutex<Option<Rect>>,
+    pub last_shown_at: Mutex<Option<Instant>>,
+    pub last_blur_hidden_at: Mutex<Option<Instant>>,
 }
 
 /// Initializes the Menu Bar Tray icon, popover positioning, and context menu.
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, MENU_OPEN, "Open Workbench", true, None::<&str>)?;
+    #[cfg(target_os = "linux")]
+    let popover_item =
+        MenuItem::with_id(app, MENU_POPOVER, "Quick Tray Popover", true, None::<&str>)?;
     let status_item =
         MenuItem::with_id(app, MENU_STATUS, "Active Tunnels: 0", false, None::<&str>)?;
     let stop_all = MenuItem::with_id(app, MENU_STOP_ALL, "Stop All Tunnels", true, None::<&str>)?;
@@ -54,6 +63,22 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
 
+    #[cfg(target_os = "linux")]
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open_item,
+            &popover_item,
+            &status_item,
+            &sep1,
+            &stop_all,
+            &install_cli,
+            &sep2,
+            &quit_ui,
+            &stop_quit,
+        ],
+    )?;
+    #[cfg(not(target_os = "linux"))]
     let menu = Menu::with_items(
         app,
         &[
@@ -74,7 +99,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         *guard = Some(status_item);
     }
 
+    #[cfg(target_os = "macos")]
     let icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
+    #[cfg(not(target_os = "macos"))]
+    let icon = Image::from_bytes(include_bytes!("../icons/tray-icon-color.png"))?;
 
     let builder = TrayIconBuilder::with_id(TRAY_ID);
     #[cfg(target_os = "macos")]
@@ -91,6 +119,8 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             let handle = app.clone();
             match id.as_str() {
                 MENU_OPEN => show_main_window(&handle),
+                #[cfg(target_os = "linux")]
+                MENU_POPOVER => toggle_tray_popover(&handle),
                 MENU_STOP_ALL => {
                     tauri::async_runtime::spawn(async move {
                         if let Some(state) = handle.try_state::<AppState>()
@@ -101,8 +131,33 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     });
                 }
                 MENU_INSTALL_CLI => {
-                    let _ = install_bundled_cli();
-                    show_main_window(&handle);
+                    let handle_task = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let res = tauri::async_runtime::spawn_blocking(install_bundled_cli).await;
+                        match res {
+                            Ok(Ok(_path)) => {
+                                show_main_window(&handle_task);
+                                let _ = handle_task.emit("cli://installed", true);
+                            }
+                            Ok(Err(err)) => {
+                                let _ = handle_task
+                                    .notification()
+                                    .builder()
+                                    .title("Telpora CLI Install Failed")
+                                    .body(&err)
+                                    .show();
+                                show_main_window(&handle_task);
+                            }
+                            Err(err) => {
+                                let _ = handle_task
+                                    .notification()
+                                    .builder()
+                                    .title("Telpora CLI Install Failed")
+                                    .body(err.to_string())
+                                    .show();
+                            }
+                        }
+                    });
                 }
                 MENU_QUIT_UI => {
                     // External `telporad` keeps running untouched!
@@ -142,7 +197,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                toggle_tray_popover_with_rect(tray.app_handle(), Some(rect));
+                toggle_tray_popover_inner(tray.app_handle(), Some(rect), true);
             }
         })
         .build(app)?;
@@ -186,10 +241,10 @@ pub fn toggle_tray_popover(app: &AppHandle) {
     let cached_rect = app
         .try_state::<TrayMenuState>()
         .and_then(|s| s.last_rect.lock().ok().and_then(|g| *g));
-    toggle_tray_popover_with_rect(app, cached_rect);
+    toggle_tray_popover_inner(app, cached_rect, false);
 }
 
-fn toggle_tray_popover_with_rect(app: &AppHandle, click_rect: Option<Rect>) {
+fn toggle_tray_popover_inner(app: &AppHandle, click_rect: Option<Rect>, from_tray_click: bool) {
     let Some(win) = app.get_webview_window("tray") else {
         show_main_window(app);
         return;
@@ -197,20 +252,38 @@ fn toggle_tray_popover_with_rect(app: &AppHandle, click_rect: Option<Rect>) {
 
     if win.is_visible().unwrap_or(false) {
         let _ = win.hide();
-    } else {
-        #[cfg(target_os = "macos")]
-        position_tray_popover_macos(&win, click_rect);
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = click_rect;
-            if win.move_window_constrained(Position::TrayCenter).is_err() {
-                let _ = win.center();
-            }
-        }
-        let _ = win.show();
-        let _ = win.set_focus();
-        let _ = app.emit("tray://opened", true);
+        return;
     }
+
+    // Prevent blur-on-mousedown -> re-open-on-mouseup flicker loop when clicking the tray icon
+    // to dismiss the currently open popover.
+    if from_tray_click
+        && let Some(tray_state) = app.try_state::<TrayMenuState>()
+        && let Ok(mut guard) = tray_state.last_blur_hidden_at.lock()
+        && let Some(hidden_at) = guard.take()
+        && hidden_at.elapsed() < Duration::from_millis(260)
+    {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    position_tray_popover_macos(&win, click_rect);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = click_rect;
+        if win.move_window_constrained(Position::TrayCenter).is_err() {
+            let _ = win.center();
+        }
+    }
+
+    if let Some(tray_state) = app.try_state::<TrayMenuState>()
+        && let Ok(mut guard) = tray_state.last_shown_at.lock()
+    {
+        *guard = Some(Instant::now());
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = app.emit("tray://opened", true);
 }
 
 /// Computes the tray popover position purely in macOS global logical coordinates so mixed-DPI

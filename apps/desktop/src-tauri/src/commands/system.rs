@@ -23,6 +23,10 @@ use telpora_client::updater::{UpdateCheckResult, check_for_update};
 
 use crate::state::{AppState, DesktopPrefs};
 use crate::tray::show_main_window;
+use crate::{
+    PlatformInfo, apply_window_theme_and_effects, current_platform_info, is_linux_wayland,
+    normalize_theme_pref,
+};
 
 #[tauri::command]
 pub async fn get_daemon_health(
@@ -64,18 +68,24 @@ pub async fn restart_daemon(state: State<'_, AppState>) -> Result<DaemonHealthRe
 }
 
 #[tauri::command]
-pub fn get_daemon_service_status() -> Result<ServiceStatus, String> {
-    service_status()
+pub async fn get_daemon_service_status() -> Result<ServiceStatus, String> {
+    tokio::task::spawn_blocking(service_status)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn install_daemon_service() -> Result<ServiceStatus, String> {
-    install_service()
+pub async fn install_daemon_service() -> Result<ServiceStatus, String> {
+    tokio::task::spawn_blocking(install_service)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn uninstall_daemon_service() -> Result<ServiceStatus, String> {
-    uninstall_service()
+pub async fn uninstall_daemon_service() -> Result<ServiceStatus, String> {
+    tokio::task::spawn_blocking(uninstall_service)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn read_daemon_log_tail(tail_lines: usize) -> Result<String, String> {
@@ -134,20 +144,30 @@ pub async fn build_diagnostics_bundle(state: State<'_, AppState>) -> Result<Stri
 }
 
 #[tauri::command]
-pub fn get_cli_install_status() -> CliInstallStatus {
-    check_cli_status()
+pub async fn get_cli_install_status() -> CliInstallStatus {
+    tokio::task::spawn_blocking(check_cli_status)
+        .await
+        .unwrap_or(CliInstallStatus::BundledMissing)
 }
 
 #[tauri::command]
-pub fn install_cli_to_path() -> Result<CliInstallStatus, String> {
-    install_bundled_cli()?;
-    Ok(check_cli_status())
+pub async fn install_cli_to_path() -> Result<CliInstallStatus, String> {
+    tokio::task::spawn_blocking(|| {
+        install_bundled_cli()?;
+        Ok(check_cli_status())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn uninstall_cli_from_path() -> Result<CliInstallStatus, String> {
-    uninstall_bundled_cli()?;
-    Ok(check_cli_status())
+pub async fn uninstall_cli_from_path() -> Result<CliInstallStatus, String> {
+    tokio::task::spawn_blocking(|| {
+        uninstall_bundled_cli()?;
+        Ok(check_cli_status())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -195,15 +215,38 @@ pub fn get_desktop_prefs(state: State<'_, AppState>) -> DesktopPrefs {
 }
 
 #[tauri::command]
+pub fn get_platform_info() -> PlatformInfo {
+    current_platform_info()
+}
+
+#[tauri::command]
+pub fn set_window_theme(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    theme: String,
+) -> Result<String, String> {
+    let pref = normalize_theme_pref(&theme).to_owned();
+    let mut prefs = state.prefs();
+    if prefs.theme != pref {
+        prefs.theme = pref.clone();
+        state.save_prefs(prefs)?;
+    }
+    let resolved = apply_window_theme_and_effects(&app, &pref);
+    Ok(resolved.to_owned())
+}
+
+#[tauri::command]
 pub fn save_desktop_prefs(
     app: AppHandle,
     state: State<'_, AppState>,
-    prefs: DesktopPrefs,
+    mut prefs: DesktopPrefs,
 ) -> Result<DesktopPrefs, String> {
-    let prev_shortcut = state.prefs().global_shortcut;
+    let prev = state.prefs();
+    let prev_shortcut = prev.global_shortcut;
     let next_shortcut = prefs.global_shortcut.trim().to_owned();
+    prefs.theme = normalize_theme_pref(&prefs.theme).to_owned();
 
-    if prev_shortcut.trim() != next_shortcut {
+    if prev_shortcut.trim() != next_shortcut && !is_linux_wayland() {
         let gs = app.global_shortcut();
         let _ = gs.unregister_all();
         if !next_shortcut.is_empty()
@@ -216,7 +259,11 @@ pub fn save_desktop_prefs(
         }
     }
 
-    state.save_prefs(prefs)
+    let saved = state.save_prefs(prefs)?;
+    if saved.theme != prev.theme {
+        apply_window_theme_and_effects(&app, &saved.theme);
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -236,8 +283,9 @@ pub fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, Stri
 }
 
 #[tauri::command]
-pub async fn check_cli_update() -> Result<UpdateCheckResult, String> {
-    check_for_update(telpora_client::BUILD_VERSION).await
+pub async fn check_cli_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let app_version = app.package_info().version.to_string();
+    check_for_update(&app_version).await
 }
 
 #[tauri::command]

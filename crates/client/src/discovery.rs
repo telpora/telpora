@@ -121,7 +121,7 @@ impl DiscoveryClient {
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
-            .user_agent(format!("telpora-client/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("telpora-client/{}", crate::BUILD_VERSION))
             .build()?;
         Ok(Self {
             http,

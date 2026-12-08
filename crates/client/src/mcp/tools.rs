@@ -480,19 +480,16 @@ pub async fn call_tool(
         }
         "traffic_replay" => {
             let id = parse_uuid(req_str(args, "id")?)?;
-            let target = opt_str(args, "target");
+            let target = match opt_str(args, "target") {
+                Some(raw) => Some(validate_mcp_replay_url(daemon, &raw).await?),
+                None => None,
+            };
             let replayed = daemon.inspector_replay(id, target.as_deref()).await?;
             json!(replayed.for_ai())
         }
         "traffic_replay_modified" => {
-            let target_base_url = req_str(args, "target_base_url")?;
-            // Enforce localhost-only replay target for MCP agents.
-            let stripped = target_base_url
-                .trim()
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .trim_end_matches('/');
-            crate::mcp::validate_mcp_target(stripped).map_err(|e| e.to_string())?;
+            let raw_target = req_str(args, "target_base_url")?;
+            let target_base_url = validate_mcp_replay_url(daemon, &raw_target).await?;
             let headers: Vec<(String, String)> = args
                 .get("headers")
                 .and_then(Value::as_array)
@@ -654,6 +651,54 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+async fn validate_mcp_replay_url(
+    daemon: &DaemonClient,
+    raw_target: &str,
+) -> Result<String, String> {
+    let trimmed = raw_target.trim().trim_end_matches('/');
+    let with_scheme = if let Ok(port) = trimmed.parse::<u16>() {
+        format!("http://127.0.0.1:{port}")
+    } else if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = url::Url::parse(&with_scheme)
+        .map_err(|e| format!("invalid MCP replay target '{raw_target}': {e}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "unsupported MCP replay scheme '{scheme}' (must be http or https)"
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("MCP replay URL must not contain embedded credentials".to_owned());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "MCP replay target is missing host".to_owned())?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "MCP replay target is missing port".to_owned())?;
+    let host_check = if host == "[::1]" { "127.0.0.1" } else { host };
+    let host_port = format!("{host_check}:{port}");
+    crate::mcp::validate_mcp_target(&host_port).map_err(|e| e.to_string())?;
+    if crate::mcp::is_hard_blocked_port(port) {
+        let pol = daemon.mcp_policy_get().await?;
+        if !pol.overrides.iter().any(|o| o.port == port) {
+            return Err(format!(
+                "port {port} is hard-blocked for MCP replay (require out-of-band human confirmation)"
+            ));
+        }
+    }
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    Ok(format!("{scheme}://{formatted_host}:{port}"))
 }
 
 fn parse_uuid(raw: String) -> Result<Uuid, String> {

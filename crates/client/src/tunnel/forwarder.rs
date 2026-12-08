@@ -100,20 +100,27 @@ impl LocalTarget {
             return Err("local target must not be empty".to_owned());
         }
 
-        // Plain port number (e.g. "3000")
+        // Plain port number (e.g. "3000") -> resolve dual-stack via `localhost` so both
+        // IPv4 (127.0.0.1) and IPv6-only ([::1], e.g. Vite/Next.js/Node 18+) dev servers work.
         if let Ok(port) = trimmed.parse::<u16>() {
             if port == 0 {
                 return Err("port must be >= 1".to_owned());
             }
             return Ok(Self {
                 scheme: "http".to_owned(),
-                host: "127.0.0.1".to_owned(),
+                host: "localhost".to_owned(),
                 port,
                 host_header,
                 request_headers,
                 response_headers,
                 prevent_cors,
             });
+        }
+
+        if crate::looks_like_filesystem_path(trimmed) {
+            return Err(format!(
+                "local target '{trimmed}' is a filesystem path, not an HTTP/TCP address"
+            ));
         }
 
         let candidate = if trimmed.contains("://") {
@@ -157,17 +164,27 @@ impl LocalTarget {
     /// Returns `host:port` string suitable for TCP connections and protocol `RouteRequest.target`.
     #[must_use]
     pub fn connect_addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        format!("{host_fmt}:{}", self.port)
     }
 
-    /// Returns the base URL (`http://127.0.0.1:3000` or `https://myapp.test`).
+    /// Returns the base URL (`http://localhost:3000` or `https://myapp.test`).
     #[must_use]
     pub fn base_url(&self) -> String {
         let default_port = if self.scheme == "https" { 443 } else { 80 };
-        if self.port == default_port {
-            format!("{}://{}", self.scheme, self.host)
+        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
         } else {
-            format!("{}://{}:{}", self.scheme, self.host, self.port)
+            self.host.clone()
+        };
+        if self.port == default_port {
+            format!("{}://{host_fmt}", self.scheme)
+        } else {
+            format!("{}://{host_fmt}:{}", self.scheme, self.port)
         }
     }
 
@@ -679,12 +696,20 @@ async fn forward_http_request(
                     Ok(Some(chunk)) => {
                         if let Some(ref insp) = insp_clone {
                             pending_text.push_str(&String::from_utf8_lossy(&chunk));
+                            if pending_text.contains('\r') {
+                                pending_text = pending_text.replace("\r\n", "\n");
+                            }
                             while let Some(idx) = pending_text.find("\n\n") {
                                 let block = pending_text[..idx].to_owned();
                                 pending_text.drain(..idx + 2);
                                 if let Some(evt) = parse_sse_block(&block, &mut seq) {
                                     insp.push_sse_event(entry_id, evt);
                                 }
+                            }
+                            if pending_text.len() > 1024 * 1024 {
+                                let keep_from = pending_text.len().saturating_sub(64 * 1024);
+                                let boundary = pending_text.ceil_char_boundary(keep_from);
+                                pending_text.drain(..boundary);
                             }
                         }
                         if tx.send(Ok(Frame::data(chunk))).await.is_err() {

@@ -1,5 +1,6 @@
 // Utility
 export { cn } from "./lib/cn";
+export { registerClipboardWriter, writeClipboardText } from "./lib/clipboard";
 
 // Layer 1 simple leaf primitives (multi-part primitives stay encapsulated in Layer 2)
 export { Button, buttonVariants } from "./primitives/button";

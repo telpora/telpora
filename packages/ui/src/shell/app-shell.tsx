@@ -51,6 +51,8 @@ export interface AppShellProps {
     right?: React.ReactNode;
     /** Adds left clearance for macOS Overlay traffic-light window controls. */
     macosTrafficLights?: boolean;
+    /** Enables native window drag region (`data-tauri-drag-region`) on borderless overlay windows. */
+    draggable?: boolean;
   };
   renderLink?: (item: NavItem, className: string, content: React.ReactNode) => React.ReactNode;
   className?: string;
@@ -89,6 +91,8 @@ export function AppShell({
   };
 
   const isNative = variant === "native";
+  const dragEnabled = desktopTitlebar ? (desktopTitlebar.draggable ?? true) : false;
+  const dragProps = dragEnabled ? { "data-tauri-drag-region": true } : {};
   const renderedCta =
     typeof sidebarCta === "function" ? sidebarCta(isCollapsed) : sidebarCta;
   const renderedFooter =
@@ -102,12 +106,13 @@ export function AppShell({
         className,
       )}
     >
-      {/* Seamless Borderless Desktop Titlebar (44px drag strip aligned to trafficLightPosition y=21) */}
+      {/* Desktop Top Bar (44px overlay drag strip on macOS; compact nav toolbar on Windows/Linux) */}
       {desktopTitlebar ? (
         <div
-          data-tauri-drag-region
+          {...dragProps}
           className={cn(
-            "flex h-11 shrink-0 items-center select-none",
+            "flex shrink-0 items-center select-none",
+            dragEnabled ? "h-11" : "h-10",
             isNative
               ? "border-b border-border/50 bg-background/95"
               : "bg-background pr-3 pl-4",
@@ -115,15 +120,17 @@ export function AppShell({
           )}
         >
           <div
-            data-tauri-drag-region
+            {...dragProps}
             className={cn(
-              "flex h-full shrink-0 items-center gap-0.5",
+              "flex h-full shrink-0 items-center gap-0.5 transition-[width] duration-200",
               isNative &&
-                cn(
-                  "border-r border-border/50 bg-sidebar/75 pr-2 transition-[width] duration-200",
-                  desktopTitlebar.macosTrafficLights ? "pl-[78px]" : "pl-3",
-                  isCollapsed ? "w-[64px] justify-center pl-0 pr-0" : "w-[220px] justify-end",
-                ),
+                (desktopTitlebar.macosTrafficLights
+                  ? isCollapsed
+                    ? "w-auto bg-transparent pr-2 pl-[78px]"
+                    : "w-[220px] justify-end border-r border-border/50 bg-sidebar/75 pr-2 pl-[78px]"
+                  : isCollapsed
+                    ? "w-[64px] justify-center border-r border-border/50 bg-sidebar/75 pr-0 pl-0"
+                    : "w-[220px] justify-end border-r border-border/50 bg-sidebar/75 pr-2 pl-3"),
             )}
           >
             <button
@@ -135,7 +142,7 @@ export function AppShell({
             >
               <SidebarSimpleIcon size={15} weight={isCollapsed ? "duotone" : "regular"} />
             </button>
-            {!isNative || !isCollapsed ? (
+            {!isNative || !isCollapsed || desktopTitlebar.macosTrafficLights ? (
               <>
                 <button
                   type="button"
@@ -159,13 +166,13 @@ export function AppShell({
             ) : null}
           </div>
           <div
-            data-tauri-drag-region
+            {...dragProps}
             className={cn(
               "flex h-full flex-1 items-center",
               isNative ? "justify-between px-4" : "justify-center",
             )}
           >
-            <div data-tauri-drag-region className="flex min-w-0 items-center">
+            <div {...dragProps} className="flex min-w-0 items-center">
               {desktopTitlebar.center}
             </div>
             <div className="flex h-7 items-center justify-end gap-1.5">

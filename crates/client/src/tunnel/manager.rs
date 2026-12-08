@@ -565,7 +565,7 @@ impl TunnelManager {
                 token,
                 token_provider,
                 workspace_id: profile.workspace_id,
-                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                client_version: crate::BUILD_VERSION.to_owned(),
                 requested_region: selected_region.clone(),
                 routes: vec![RouteRequest {
                     id: route_id.clone(),
@@ -646,7 +646,14 @@ impl TunnelManager {
             stack_id: None,
         };
 
-        self.register_entry(snapshot.clone(), handle, Vec::new(), vite_guard, ttl_secs);
+        self.register_entry(
+            snapshot.clone(),
+            handle,
+            Vec::new(),
+            vite_guard,
+            ttl_secs,
+            None,
+        );
         Ok(snapshot)
     }
 
@@ -705,7 +712,7 @@ impl TunnelManager {
                 token,
                 token_provider,
                 workspace_id: profile.workspace_id,
-                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                client_version: crate::BUILD_VERSION.to_owned(),
                 requested_region: selected_region.clone(),
                 routes: vec![RouteRequest {
                     id: route_id,
@@ -725,13 +732,7 @@ impl TunnelManager {
         .await
         .map_err(|e| e.to_string())?;
 
-        let host_domain = profile
-            .server_url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .split(':')
-            .next()
-            .unwrap_or("localhost");
+        let host_domain = profile_host_domain(&profile.server_url);
 
         let public_urls: Vec<String> = handle
             .current_grant()
@@ -775,7 +776,14 @@ impl TunnelManager {
             stack_id: None,
         };
 
-        self.register_entry(snapshot.clone(), handle, Vec::new(), None, ttl_secs);
+        self.register_entry(
+            snapshot.clone(),
+            handle,
+            Vec::new(),
+            None,
+            ttl_secs,
+            Some(host_domain),
+        );
         Ok(snapshot)
     }
 
@@ -867,7 +875,7 @@ impl TunnelManager {
                 token,
                 token_provider,
                 workspace_id: profile.workspace_id,
-                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                client_version: crate::BUILD_VERSION.to_owned(),
                 requested_region: selected_region.clone(),
                 routes: compiled.routes,
                 reconnect: ReconnectPolicy::default(),
@@ -878,6 +886,7 @@ impl TunnelManager {
         .await
         .map_err(|e| e.to_string())?;
 
+        let host_domain = profile_host_domain(&profile.server_url);
         let public_urls: Vec<String> = handle
             .current_grant()
             .map(|g| {
@@ -887,7 +896,7 @@ impl TunnelManager {
                         r.host
                             .as_ref()
                             .map(|h| format!("https://{h}"))
-                            .or_else(|| r.port.map(|p| format!("tcp://:{p}")))
+                            .or_else(|| r.port.map(|p| format!("tcp://{host_domain}:{p}")))
                     })
                     .collect()
             })
@@ -928,6 +937,7 @@ impl TunnelManager {
             compiled.static_servers,
             None,
             None,
+            Some(host_domain),
         );
         Ok(snapshot)
     }
@@ -939,6 +949,7 @@ impl TunnelManager {
         static_servers: Vec<StaticServerHandle>,
         vite_guard: Option<ViteHotGuard>,
         ttl_secs: Option<u64>,
+        tcp_host_domain: Option<String>,
     ) {
         let id = snapshot.id.clone();
         let name = snapshot.name.clone();
@@ -964,6 +975,7 @@ impl TunnelManager {
         let watch_cancel = cancel.clone();
         let watch_id = id.clone();
         let watch_name = name.clone();
+        let fallback_host = tcp_host_domain.unwrap_or_else(|| "localhost".to_owned());
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -973,7 +985,7 @@ impl TunnelManager {
                             Ok(TunnelEvent::Connected(grant)) => {
                                 let urls: Vec<String> = grant.routes.iter().filter_map(|r| {
                                     r.host.as_ref().map(|h| format!("https://{h}"))
-                                        .or_else(|| r.port.map(|p| format!("tcp://:{p}")))
+                                        .or_else(|| r.port.map(|p| format!("tcp://{fallback_host}:{p}")))
                                 }).collect();
                                 manager.update_status(&watch_id, "connected", Some(urls), None);
                             }
@@ -1162,9 +1174,41 @@ pub fn render_qr_svg(url: &str) -> Result<String, String> {
         .build())
 }
 
-/// Renders a compact terminal UTF-8 QR code for CLI `--qr` output.
+pub fn profile_host_domain(server_url: &str) -> String {
+    url::Url::parse(server_url)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|h| {
+                if h.contains(':') && !h.starts_with('[') {
+                    format!("[{h}]")
+                } else {
+                    h.to_owned()
+                }
+            })
+        })
+        .unwrap_or_else(|| "localhost".to_owned())
+}
+
+/// Renders a compact terminal QR code for CLI `--qr` output (pure ASCII fallback on
+/// legacy Windows console sessions that lack UTF-8 half-block font support).
 pub fn render_qr_terminal(url: &str) -> Result<String, String> {
     let code = QrCode::new(url.as_bytes()).map_err(|e| format!("failed generating QR: {e}"))?;
+    #[cfg(windows)]
+    {
+        let modern_term = std::env::var_os("WT_SESSION").is_some()
+            || std::env::var_os("TERM").is_some()
+            || std::env::var_os("TERM_PROGRAM").is_some()
+            || std::env::var_os("ConEmuANSI").is_some();
+        if !modern_term {
+            return Ok(code
+                .render::<char>()
+                .quiet_zone(true)
+                .module_dimensions(2, 1)
+                .dark_color('#')
+                .light_color(' ')
+                .build());
+        }
+    }
     Ok(code
         .render::<unicode::Dense1x2>()
         .dark_color(unicode::Dense1x2::Light)

@@ -57,7 +57,9 @@ import {
   openExternalUrl,
   pickFolderDialog,
   pickTomlFileDialog,
+  writeClipboardText,
 } from "../lib/ipc";
+import { isWindows } from "../lib/platform";
 
 const STARTER_TOML = `name = "my-app"
 
@@ -274,11 +276,13 @@ export function StacksPage({
     if (!folder) return;
     try {
       const detected = await ipc.detectFolderStack(folder);
+      const sep = isWindows ? "\\" : "/";
+      const cleanBase = detected.base_dir.replace(/[\\/]+$/, "");
       const saved = await ipc.saveStack({
         name: detected.name,
         description: detected.description,
         toml: detected.toml,
-        file_path: `${detected.base_dir}/telpora.toml`,
+        file_path: `${cleanBase}${sep}telpora.toml`,
         profile: null,
         write_to_disk: false,
       });
@@ -344,7 +348,7 @@ export function StacksPage({
         toast.info("Start this stack first to copy live .env URLs");
         return;
       }
-      await navigator.clipboard.writeText(resp.env);
+      await writeClipboardText(resp.env);
       toast.success("Copied live .env exports to clipboard");
     } catch (err) {
       toast.error(String(err));
@@ -710,8 +714,9 @@ export function StacksPage({
                                   type="button"
                                   title="Copy URL"
                                   onClick={() => {
-                                    void navigator.clipboard.writeText(url);
-                                    toast.success("Copied URL");
+                                    void writeClipboardText(url)
+                                      .then(() => toast.success("Copied URL"))
+                                      .catch((err) => toast.error(String(err)));
                                   }}
                                   className="text-muted-foreground hover:text-foreground"
                                 >

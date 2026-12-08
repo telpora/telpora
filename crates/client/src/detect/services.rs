@@ -35,7 +35,7 @@ pub async fn discover_local_services(extra_dirs: &[PathBuf]) -> Vec<DiscoveredSe
                 .clone()
                 .unwrap_or_else(|| format!("Localhost :{}", srv.port)),
             source: "localhost".to_owned(),
-            target_url: format!("http://127.0.0.1:{}", srv.port),
+            target_url: format!("http://{}", srv.addr),
             port: Some(srv.port),
             hint: srv.hint,
         });

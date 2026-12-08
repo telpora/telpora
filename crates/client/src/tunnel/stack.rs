@@ -95,6 +95,11 @@ pub async fn compile_project_stack(
             let url = handle.local_url();
             static_servers.push(handle);
             url
+        } else if crate::looks_like_filesystem_path(&cfg.target) {
+            return Err(format!(
+                "tunnels.{key}: static folder '{}' does not exist",
+                resolved_dir.display()
+            ));
         } else {
             cfg.target.clone()
         };

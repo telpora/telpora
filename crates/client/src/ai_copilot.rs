@@ -14,7 +14,6 @@ use crate::inspector::CapturedExchange;
 use crate::inspector::export::to_ai_markdown;
 use crate::inspector::mocks::MockRule;
 use crate::keychain::Keychain;
-use crate::profile::CONFIG_DIR_NAME;
 
 const AI_CONFIG_FILE: &str = "ai-copilot.toml";
 const AI_KEYCHAIN_ACCOUNT: &str = "copilot-api-key";
@@ -76,9 +75,9 @@ pub struct AiCopilotConfigUpdate {
 }
 
 fn config_path() -> Result<PathBuf, String> {
-    let base =
-        dirs::config_dir().ok_or_else(|| "Unable to resolve OS config directory".to_owned())?;
-    Ok(base.join(CONFIG_DIR_NAME).join(AI_CONFIG_FILE))
+    crate::resolve_config_dir()
+        .map(|d| d.join(AI_CONFIG_FILE))
+        .map_err(|e| e.to_string())
 }
 
 /// Loads non-secret AI Copilot configuration and checks whether an API key is stored in Keychain.
@@ -123,11 +122,8 @@ pub fn save_config(update: AiCopilotConfigUpdate) -> Result<AiCopilotConfig, Str
     };
 
     let path = config_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let encoded = toml::to_string_pretty(&persisted).map_err(|e| e.to_string())?;
-    fs::write(&path, encoded).map_err(|e| e.to_string())?;
+    crate::write_config_file_atomic(&path, encoded.as_bytes()).map_err(|e| e.to_string())?;
     Ok(load_config())
 }
 
@@ -172,13 +168,14 @@ async fn invoke_llm(system_prompt: &str, user_prompt: &str) -> Result<String, St
             }
             let resp = req.send().await.map_err(|e| e.to_string())?;
             let status = resp.status();
-            let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let raw_body = resp.text().await.map_err(|e| e.to_string())?;
             if !status.is_success() {
                 return Err(format!(
-                    "AI provider error (HTTP {}): {val}",
+                    "AI provider error (HTTP {}): {raw_body}",
                     status.as_u16()
                 ));
             }
+            let val: Value = serde_json::from_str(&raw_body).map_err(|e| e.to_string())?;
             val.pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
@@ -205,10 +202,14 @@ async fn invoke_llm(system_prompt: &str, user_prompt: &str) -> Result<String, St
                 .await
                 .map_err(|e| e.to_string())?;
             let status = resp.status();
-            let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let raw_body = resp.text().await.map_err(|e| e.to_string())?;
             if !status.is_success() {
-                return Err(format!("Anthropic error (HTTP {}): {val}", status.as_u16()));
+                return Err(format!(
+                    "Anthropic error (HTTP {}): {raw_body}",
+                    status.as_u16()
+                ));
             }
+            let val: Value = serde_json::from_str(&raw_body).map_err(|e| e.to_string())?;
             val.pointer("/content/0/text")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
@@ -232,10 +233,14 @@ async fn invoke_llm(system_prompt: &str, user_prompt: &str) -> Result<String, St
                 .await
                 .map_err(|e| e.to_string())?;
             let status = resp.status();
-            let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let raw_body = resp.text().await.map_err(|e| e.to_string())?;
             if !status.is_success() {
-                return Err(format!("Gemini error (HTTP {}): {val}", status.as_u16()));
+                return Err(format!(
+                    "Gemini error (HTTP {}): {raw_body}",
+                    status.as_u16()
+                ));
             }
+            let val: Value = serde_json::from_str(&raw_body).map_err(|e| e.to_string())?;
             val.pointer("/candidates/0/content/parts/0/text")
                 .and_then(Value::as_str)
                 .map(str::to_owned)

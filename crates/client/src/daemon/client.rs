@@ -49,12 +49,19 @@ enum Endpoint {
     Tcp(String),
 }
 
-/// Pure client handle bound to a running `telporad` instance.
 #[derive(Debug, Clone)]
-pub struct DaemonClient {
+struct DaemonConn {
     endpoint: Endpoint,
     auth_token: String,
     metadata: DaemonMetadata,
+}
+
+/// Pure client handle bound to a running `telporad` instance.
+#[derive(Debug, Clone)]
+pub struct DaemonClient {
+    dir: Option<PathBuf>,
+    metadata: DaemonMetadata,
+    conn: std::sync::Arc<tokio::sync::RwLock<DaemonConn>>,
 }
 
 impl DaemonClient {
@@ -62,6 +69,42 @@ impl DaemonClient {
     #[must_use]
     pub fn metadata(&self) -> &DaemonMetadata {
         &self.metadata
+    }
+
+    async fn from_dir(dir: &Path) -> Option<Self> {
+        let meta_file = dir.join("telporad.json");
+        let raw = fs::read_to_string(&meta_file).ok()?;
+        let metadata = serde_json::from_str::<DaemonMetadata>(&raw).ok()?;
+
+        let endpoint = if let Some(ref sock) = metadata.socket_path {
+            #[cfg(unix)]
+            {
+                let p = PathBuf::from(sock);
+                if !p.exists() {
+                    return None;
+                }
+                Endpoint::Unix(p)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock;
+                return None;
+            }
+        } else {
+            let addr = metadata.bind_addr.as_ref()?;
+            Endpoint::Tcp(addr.clone())
+        };
+
+        let conn = DaemonConn {
+            endpoint,
+            auth_token: metadata.auth_token.clone(),
+            metadata: metadata.clone(),
+        };
+        Some(Self {
+            dir: Some(dir.to_path_buf()),
+            metadata,
+            conn: std::sync::Arc::new(tokio::sync::RwLock::new(conn)),
+        })
     }
 
     /// Attempts to connect to a running `telporad` using the default daemon directory.
@@ -72,41 +115,16 @@ impl DaemonClient {
 
     /// Attempts to connect to a running `telporad` whose `telporad.json` lives in `dir`.
     pub async fn try_connect_in(dir: &Path) -> Result<Option<Self>, String> {
-        let meta_file = dir.join("telporad.json");
-        let Ok(raw) = fs::read_to_string(&meta_file) else {
-            return Ok(None);
-        };
-        let Ok(metadata) = serde_json::from_str::<DaemonMetadata>(&raw) else {
+        let Some(client) = Self::from_dir(dir).await else {
             return Ok(None);
         };
 
-        let endpoint = if let Some(ref sock) = metadata.socket_path {
-            #[cfg(unix)]
-            {
-                let p = PathBuf::from(sock);
-                if !p.exists() {
-                    return Ok(None);
-                }
-                Endpoint::Unix(p)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = sock;
-                return Ok(None);
-            }
-        } else if let Some(ref addr) = metadata.bind_addr {
-            Endpoint::Tcp(addr.clone())
+        let probe_timeout = if cfg!(windows) {
+            Duration::from_millis(300)
         } else {
-            return Ok(None);
+            Duration::from_millis(800)
         };
-
-        let client = Self {
-            endpoint,
-            auth_token: metadata.auth_token.clone(),
-            metadata,
-        };
-
-        match tokio::time::timeout(Duration::from_millis(800), client.health()).await {
+        match tokio::time::timeout(probe_timeout, client.health()).await {
             Ok(Ok(h)) if h.ok => Ok(Some(client)),
             _ => Ok(None),
         }
@@ -147,10 +165,11 @@ impl DaemonClient {
 
     /// Subscribes to the live zero-polling `/v1/events` WebSocket stream.
     pub async fn subscribe_events(&self) -> Result<mpsc::UnboundedReceiver<DaemonEvent>, String> {
+        let conn_snapshot = self.conn.read().await.clone();
         let mut req = "ws://telporad.local/v1/events"
             .into_client_request()
             .map_err(|e| format!("failed building WS request: {e}"))?;
-        let token_val = self
+        let token_val = conn_snapshot
             .auth_token
             .parse()
             .map_err(|e: http::header::InvalidHeaderValue| e.to_string())?;
@@ -158,7 +177,7 @@ impl DaemonClient {
 
         let (tx, rx) = mpsc::unbounded_channel();
 
-        match &self.endpoint {
+        match &conn_snapshot.endpoint {
             #[cfg(unix)]
             Endpoint::Unix(sock_path) => {
                 let stream = tokio::net::UnixStream::connect(sock_path)
@@ -201,6 +220,78 @@ impl DaemonClient {
         Ok(rx)
     }
 
+    async fn send_once(
+        conn: &DaemonConn,
+        method: &Method,
+        path: &str,
+        payload: &[u8],
+        has_body: bool,
+    ) -> Result<(StatusCode, Bytes), String> {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header("host", "telporad.local")
+            .header(HEADER_DAEMON_TOKEN, &conn.auth_token);
+        if has_body {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(payload.to_vec())))
+            .map_err(|e| e.to_string())?;
+
+        match &conn.endpoint {
+            #[cfg(unix)]
+            Endpoint::Unix(sock_path) => {
+                let stream = tokio::net::UnixStream::connect(sock_path)
+                    .await
+                    .map_err(|e| format!("daemon IPC connect failed: {e}"))?;
+                let io = TokioIo::new(stream);
+                let (mut sender, conn_fut) = http1::handshake(io)
+                    .await
+                    .map_err(|e| format!("daemon IPC handshake failed: {e}"))?;
+                tokio::spawn(async move {
+                    let _ = conn_fut.await;
+                });
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("daemon IPC request failed: {e}"))?;
+                let status = resp.status();
+                let bytes = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .to_bytes();
+                Ok((status, bytes))
+            }
+            Endpoint::Tcp(addr) => {
+                let stream = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| format!("daemon IPC connect failed: {e}"))?;
+                let io = TokioIo::new(stream);
+                let (mut sender, conn_fut) = http1::handshake(io)
+                    .await
+                    .map_err(|e| format!("daemon IPC handshake failed: {e}"))?;
+                tokio::spawn(async move {
+                    let _ = conn_fut.await;
+                });
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("daemon IPC request failed: {e}"))?;
+                let status = resp.status();
+                let bytes = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .to_bytes();
+                Ok((status, bytes))
+            }
+        }
+    }
+
     async fn request_json<B: Serialize, R: DeserializeOwned>(
         &self,
         method: Method,
@@ -211,70 +302,31 @@ impl DaemonClient {
             Some(b) => serde_json::to_vec(b).map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
+        let has_body = body.is_some();
 
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "telporad.local")
-            .header(HEADER_DAEMON_TOKEN, &self.auth_token);
-        if body.is_some() {
-            builder = builder.header("content-type", "application/json");
-        }
-        let req = builder
-            .body(Full::new(Bytes::from(payload)))
-            .map_err(|e| e.to_string())?;
+        let conn_snapshot = self.conn.read().await.clone();
+        let mut outcome = Self::send_once(&conn_snapshot, &method, path, &payload, has_body).await;
 
-        let (status, resp_bytes) = match &self.endpoint {
-            #[cfg(unix)]
-            Endpoint::Unix(sock_path) => {
-                let stream = tokio::net::UnixStream::connect(sock_path)
-                    .await
-                    .map_err(|e| format!("daemon IPC connect failed: {e}"))?;
-                let io = TokioIo::new(stream);
-                let (mut sender, conn) = http1::handshake(io)
-                    .await
-                    .map_err(|e| format!("daemon IPC handshake failed: {e}"))?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| format!("daemon IPC request failed: {e}"))?;
-                let status = resp.status();
-                let bytes = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .to_bytes();
-                (status, bytes)
-            }
-            Endpoint::Tcp(addr) => {
-                let stream = tokio::net::TcpStream::connect(addr)
-                    .await
-                    .map_err(|e| format!("daemon IPC connect failed: {e}"))?;
-                let io = TokioIo::new(stream);
-                let (mut sender, conn) = http1::handshake(io)
-                    .await
-                    .map_err(|e| format!("daemon IPC handshake failed: {e}"))?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| format!("daemon IPC request failed: {e}"))?;
-                let status = resp.status();
-                let bytes = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .to_bytes();
-                (status, bytes)
-            }
+        let should_refresh = match &outcome {
+            Err(_) => true,
+            Ok((status, _)) => *status == StatusCode::UNAUTHORIZED,
         };
+        if should_refresh
+            && let Some(ref dir) = self.dir
+            && path != "/v1/shutdown"
+            && !path.starts_with("/v1/health")
+            && let Some(fresh) = Self::from_dir(dir).await
+        {
+            let next_conn = fresh.conn.read().await.clone();
+            if next_conn.auth_token != conn_snapshot.auth_token
+                || next_conn.metadata.pid != conn_snapshot.metadata.pid
+            {
+                *self.conn.write().await = next_conn.clone();
+                outcome = Self::send_once(&next_conn, &method, path, &payload, has_body).await;
+            }
+        }
+
+        let (status, resp_bytes) = outcome?;
 
         if !status.is_success() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
@@ -900,11 +952,11 @@ fn spawn_detached_daemon(bin: &Path, dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Prevent console window flash and detach from parent console/process group.
+        // Hide child console window and isolate process group (CREATE_NO_WINDOW and
+        // DETACHED_PROCESS are mutually exclusive in CreateProcessW).
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
     cmd.spawn()

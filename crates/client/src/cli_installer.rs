@@ -49,6 +49,36 @@ pub fn detect_bundled_cli_path() -> Option<PathBuf> {
     detect_bundled_cli_near(exe_dir)
 }
 
+/// Canonicalizes `path` while stripping Windows' verbatim `\\?\` prefix so paths remain
+/// compatible with external shells and UI display.
+#[must_use]
+fn clean_canonical(path: PathBuf) -> PathBuf {
+    crate::clean_canonical(path)
+}
+
+fn is_executable_cli_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "d" | "pdb" | "rlib" | "rmeta" | "so" | "dylib" | "dll" | "a" | "lib" | "txt"
+        ) {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            return meta.permissions().mode() & 0o111 != 0;
+        }
+    }
+    true
+}
+
 /// Locates the bundled `telpora` CLI binary relative to an executable directory.
 #[must_use]
 pub fn detect_bundled_cli_near(exe_dir: &Path) -> Option<PathBuf> {
@@ -65,8 +95,8 @@ pub fn detect_bundled_cli_near(exe_dir: &Path) -> Option<PathBuf> {
     ];
 
     for candidate in candidates {
-        if candidate.is_file() {
-            return Some(candidate.canonicalize().unwrap_or(candidate));
+        if is_executable_cli_file(&candidate) {
+            return Some(clean_canonical(candidate));
         }
     }
 
@@ -75,13 +105,13 @@ pub fn detect_bundled_cli_near(exe_dir: &Path) -> Option<PathBuf> {
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
+                let path = entry.path();
                 if name.starts_with("telpora-")
                     && !name.contains("desktop")
                     && !name.contains("server")
-                    && entry.path().is_file()
+                    && is_executable_cli_file(&path)
                 {
-                    let path = entry.path();
-                    return Some(path.canonicalize().unwrap_or(path));
+                    return Some(clean_canonical(path));
                 }
             }
         }
@@ -125,10 +155,40 @@ pub fn check_cli_status() -> CliInstallStatus {
     )
 }
 
+fn is_homebrew_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("/cellar/") || lower.contains("/homebrew/") || lower.contains("/.linuxbrew/")
+}
+
+#[cfg(unix)]
+fn resolve_symlink_target(link_path: &Path, raw_target: &Path) -> PathBuf {
+    let joined = if raw_target.is_relative() {
+        link_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(raw_target)
+    } else {
+        raw_target.to_path_buf()
+    };
+    clean_canonical(joined)
+}
+
+#[cfg(unix)]
+fn is_desktop_symlink_target(target_canon: &Path) -> bool {
+    let lower = target_canon.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("telpora.app/") {
+        return true;
+    }
+    target_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("telpora-"))
+}
+
 /// Deterministic status check accepting explicit bundled binary and candidate paths (for tests).
 #[must_use]
 pub fn check_cli_status_for(bundled: Option<&Path>, install_paths: &[PathBuf]) -> CliInstallStatus {
-    let bundled_canon = bundled.map(|b| b.canonicalize().unwrap_or_else(|_| b.to_path_buf()));
+    let bundled_canon = bundled.map(|b| clean_canonical(b.to_path_buf()));
 
     for path in install_paths {
         if !path.exists() && path.symlink_metadata().is_err() {
@@ -138,7 +198,7 @@ pub fn check_cli_status_for(bundled: Option<&Path>, install_paths: &[PathBuf]) -
         if let Some(ref b) = bundled_canon {
             #[cfg(unix)]
             if let Ok(target) = fs::read_link(path) {
-                let target_canon = target.canonicalize().unwrap_or_else(|_| target.clone());
+                let target_canon = resolve_symlink_target(path, &target);
                 if &target_canon == b {
                     return CliInstallStatus::Installed {
                         link_path: path.display().to_string(),
@@ -146,13 +206,15 @@ pub fn check_cli_status_for(bundled: Option<&Path>, install_paths: &[PathBuf]) -
                         in_path: is_dir_in_path(path.parent().unwrap_or(Path::new("/"))),
                     };
                 }
-                let target_str = target.display().to_string();
-                if target_str.contains("Telpora") || target_str.contains("telpora") {
+                if !is_homebrew_path(&target_canon) && is_desktop_symlink_target(&target_canon) {
                     return CliInstallStatus::Outdated {
                         link_path: path.display().to_string(),
                         bundled_path: b.display().to_string(),
                     };
                 }
+                return CliInstallStatus::StandaloneDetected {
+                    existing_path: path.display().to_string(),
+                };
             }
 
             if is_managed_copy(path) {
@@ -173,6 +235,22 @@ pub fn check_cli_status_for(bundled: Option<&Path>, install_paths: &[PathBuf]) -
         return CliInstallStatus::StandaloneDetected {
             existing_path: path.display().to_string(),
         };
+    }
+
+    if let Some(ref b) = bundled_canon {
+        // System package installs (.deb / .rpm) place `telpora` directly in `/usr/bin` on PATH.
+        if !is_ephemeral_appimage_path(b)
+            && b.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "telpora" || n == "telpora.exe")
+            && b.parent().is_some_and(is_dir_in_path)
+        {
+            return CliInstallStatus::Installed {
+                link_path: b.display().to_string(),
+                target_path: b.display().to_string(),
+                in_path: true,
+            };
+        }
     }
 
     match bundled_canon {
@@ -211,7 +289,7 @@ pub fn install_cli_from_to_candidates(
             Ok(()) => {
                 #[cfg(windows)]
                 if let Some(parent) = dest.parent() {
-                    let _ = ensure_windows_user_path(parent);
+                    ensure_windows_user_path(parent)?;
                 }
                 return Ok(dest.clone());
             }
@@ -237,9 +315,7 @@ pub fn uninstall_cli_from_candidates(
     bundled: &Path,
     candidates: &[PathBuf],
 ) -> Result<Option<PathBuf>, String> {
-    let bundled_canon = bundled
-        .canonicalize()
-        .unwrap_or_else(|_| bundled.to_path_buf());
+    let bundled_canon = clean_canonical(bundled.to_path_buf());
 
     for dest in candidates {
         if dest.symlink_metadata().is_err() {
@@ -247,11 +323,9 @@ pub fn uninstall_cli_from_candidates(
         }
         #[cfg(unix)]
         if let Ok(target) = fs::read_link(dest) {
-            let target_canon = target.canonicalize().unwrap_or_else(|_| target.clone());
-            let target_str = target.display().to_string();
-            if target_canon == bundled_canon
-                || target_str.contains("Telpora")
-                || target_str.contains("telpora")
+            let target_canon = resolve_symlink_target(dest, &target);
+            if !is_homebrew_path(&target_canon)
+                && (target_canon == bundled_canon || is_desktop_symlink_target(&target_canon))
             {
                 fs::remove_file(dest)
                     .map_err(|e| format!("Failed removing {}: {e}", dest.display()))?;
@@ -272,16 +346,35 @@ pub fn uninstall_cli_from_candidates(
     Ok(None)
 }
 
+fn write_managed_marker(dest: &Path, binary_path: &Path) {
+    if let Some(parent) = dest.parent()
+        && let Ok(bytes) = fs::read(binary_path)
+    {
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let _ = fs::write(
+            parent.join(MANAGED_MARKER_FILE),
+            format!("sha256:{digest}\n"),
+        );
+    }
+}
+
 fn install_single_link(bundled: &Path, dest: &Path) -> Result<(), String> {
     if dest.symlink_metadata().is_ok() {
         #[cfg(unix)]
-        let removable = fs::read_link(dest).is_ok() || is_managed_copy(dest);
+        let removable = if let Ok(target) = fs::read_link(dest) {
+            let target_canon = resolve_symlink_target(dest, &target);
+            let bundled_canon = clean_canonical(bundled.to_path_buf());
+            !is_homebrew_path(&target_canon)
+                && (target_canon == bundled_canon || is_desktop_symlink_target(&target_canon))
+        } else {
+            is_managed_copy(dest)
+        };
         #[cfg(not(unix))]
         let removable = is_managed_copy(dest);
 
         if !removable {
             return Err(format!(
-                "Refusing to overwrite standalone binary at {}",
+                "Refusing to overwrite standalone or package-managed binary at {}",
                 dest.display()
             ));
         }
@@ -296,12 +389,7 @@ fn install_single_link(bundled: &Path, dest: &Path) -> Result<(), String> {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(dest, fs::Permissions::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
-            if let Some(parent) = dest.parent() {
-                let _ = fs::write(
-                    parent.join(MANAGED_MARKER_FILE),
-                    b"managed-by-telpora-desktop\n",
-                );
-            }
+            write_managed_marker(dest, dest);
             return Ok(());
         }
         std::os::unix::fs::symlink(bundled, dest).map_err(|e| e.to_string())?;
@@ -310,20 +398,28 @@ fn install_single_link(bundled: &Path, dest: &Path) -> Result<(), String> {
     #[cfg(not(unix))]
     {
         fs::copy(bundled, dest).map_err(|e| e.to_string())?;
-        if let Some(parent) = dest.parent() {
-            let _ = fs::write(
-                parent.join(MANAGED_MARKER_FILE),
-                b"managed-by-telpora-desktop\n",
-            );
-        }
+        write_managed_marker(dest, dest);
         Ok(())
     }
 }
 
 fn is_managed_copy(path: &Path) -> bool {
-    path.parent()
-        .map(|p| p.join(MANAGED_MARKER_FILE).is_file())
-        .unwrap_or(false)
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let marker = parent.join(MANAGED_MARKER_FILE);
+    let Ok(raw) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if let Some(expected_hex) = trimmed.strip_prefix("sha256:") {
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        let actual = hex::encode(Sha256::digest(&bytes));
+        return actual.eq_ignore_ascii_case(expected_hex.trim());
+    }
+    trimmed == "managed-by-telpora-desktop"
 }
 
 fn files_have_same_sha256(a: &Path, b: &Path) -> bool {
@@ -336,35 +432,134 @@ fn files_have_same_sha256(a: &Path, b: &Path) -> bool {
     Sha256::digest(&bytes_a) == Sha256::digest(&bytes_b)
 }
 
+#[cfg(windows)]
+fn expand_win_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if let Ok(val) = std::env::var(var_name) {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            out.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn is_dir_in_path(dir: &Path) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let target = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    std::env::split_paths(&path_var).any(|p| p.canonicalize().unwrap_or(p) == target)
+    let target = crate::normalize_path_for_cmp(dir);
+    if let Some(path_var) = std::env::var_os("PATH")
+        && std::env::split_paths(&path_var).any(|p| {
+            #[cfg(windows)]
+            let expanded = PathBuf::from(expand_win_env_vars(&p.to_string_lossy()));
+            #[cfg(not(windows))]
+            let expanded = p;
+            crate::normalize_path_for_cmp(&expanded) == target
+        })
+    {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+        if let Ok(env_key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment")
+            && let Ok(user_path) = env_key.get_value::<String, _>("Path")
+        {
+            for entry in user_path.split(';').filter(|s| !s.trim().is_empty()) {
+                let expanded = PathBuf::from(expand_win_env_vars(entry.trim()));
+                if crate::normalize_path_for_cmp(&expanded) == target {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(windows)]
+fn encode_utf16_reg_sz(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((s.len() + 1) * 2);
+    for unit in s.encode_utf16().chain(std::iter::once(0)) {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
 }
 
 #[cfg(windows)]
 fn ensure_windows_user_path(dir: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, RegType};
+    use winreg::{RegKey, RegValue};
 
-    let dir_str = dir.display().to_string();
-    let script = format!(
-        "$p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
-         $parts = @(); \
-         if (-not [string]::IsNullOrEmpty($p)) {{ \
-           $parts = @($p -split ';' | Where-Object {{ -not [string]::IsNullOrWhiteSpace($_) }}); \
-         }}; \
-         if ($parts -notcontains '{dir}') {{ \
-           $next = ($parts + '{dir}') -join ';'; \
-           [Environment]::SetEnvironmentVariable('Path', $next, 'User'); \
-         }}",
-        dir = dir_str.replace('\'', "''")
-    );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (env_key, _) = hkcu
+        .create_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
+        .map_err(|e| format!("Failed opening HKCU\\Environment: {e}"))?;
+
+    let (existing, reg_type) = match env_key.get_raw_value("Path") {
+        Ok(val) => {
+            let decoded: String = env_key.get_value("Path").unwrap_or_default();
+            (decoded, val.vtype)
+        }
+        Err(_) => (String::new(), RegType::REG_EXPAND_SZ),
+    };
+
+    let target_norm = crate::normalize_path_for_cmp(dir);
+    let mut parts: Vec<String> = existing
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let already_present = parts.iter().any(|p| {
+        let exp = PathBuf::from(expand_win_env_vars(p));
+        crate::normalize_path_for_cmp(&exp) == target_norm
+    });
+
+    let dir_clean = crate::clean_path_str(&dir.to_string_lossy());
+    if !already_present {
+        parts.push(dir_clean.clone());
+        let next = parts.join(";");
+        let target_type = match reg_type {
+            RegType::REG_SZ | RegType::REG_EXPAND_SZ => reg_type,
+            _ => RegType::REG_EXPAND_SZ,
+        };
+        let raw_val = RegValue {
+            bytes: encode_utf16_reg_sz(&next),
+            vtype: target_type,
+        };
+        env_key
+            .set_raw_value("Path", &raw_val)
+            .map_err(|e| format!("Failed updating HKCU\\Environment\\Path: {e}"))?;
+    }
+
+    // Update current process PATH too so `check_cli_status` immediately reports `in_path: true`.
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    if let Ok(joined) = std::env::join_paths(
+        std::env::split_paths(&current).chain(std::iter::once(dir.to_path_buf())),
+    ) {
+        // Note: setting process PATH in single-threaded CLI/Tauri install flow.
+        unsafe {
+            std::env::set_var("PATH", joined);
+        }
+    }
+
     Ok(())
 }

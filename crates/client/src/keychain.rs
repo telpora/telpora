@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use telpora_protocol::{Edition, TokenPrefix};
 
 use crate::daemon::{ensure_private_dir, write_private_file_atomic};
-use crate::profile::{CONFIG_DIR_NAME, Profile};
+use crate::profile::Profile;
 use crate::{Error, Result};
 
 /// Environment variable used by CI/CD pipelines (`tlp_ci_`) for non-interactive auth.
@@ -44,6 +44,8 @@ pub struct StoredSecretBundle {
     pub expires_at_unix_ms: Option<i64>,
     #[serde(default = "default_bearer")]
     pub token_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 fn default_bearer() -> String {
@@ -59,6 +61,7 @@ impl StoredSecretBundle {
             refresh_token: None,
             expires_at_unix_ms: None,
             token_type: "Bearer".to_owned(),
+            client_id: None,
         }
     }
 
@@ -82,6 +85,13 @@ impl StoredSecretBundle {
             return false;
         };
         self.refresh_token.is_some() && exp <= now_unix_ms + lead_ms
+    }
+
+    /// Returns `true` when the bundle's `expires_at_unix_ms` timestamp has already passed.
+    #[must_use]
+    pub fn is_expired(&self, now_unix_ms: i64) -> bool {
+        self.expires_at_unix_ms
+            .is_some_and(|exp| exp <= now_unix_ms)
     }
 }
 
@@ -113,14 +123,7 @@ impl FileFallback {
     /// Returns the default credentials path (`~/.config/telpora/credentials.toml`,
     /// respecting `TELPORA_CONFIG_DIR` when set).
     pub fn default_path() -> Result<PathBuf> {
-        if let Ok(override_dir) = std::env::var("TELPORA_CONFIG_DIR")
-            && !override_dir.trim().is_empty()
-        {
-            return Ok(PathBuf::from(override_dir).join(CREDENTIALS_FILE_NAME));
-        }
-        let base = dirs::config_dir()
-            .ok_or_else(|| Error::Io(std::io::Error::other("could not resolve OS config dir")))?;
-        Ok(base.join(CONFIG_DIR_NAME).join(CREDENTIALS_FILE_NAME))
+        Ok(crate::resolve_config_dir()?.join(CREDENTIALS_FILE_NAME))
     }
 
     /// Creates a file store at an explicit path.
@@ -442,11 +445,19 @@ impl Keychain {
     #[must_use]
     pub fn mask_token(token: &str) -> String {
         let trimmed = token.trim();
-        if trimmed.len() <= 16 {
+        let count = trimmed.chars().count();
+        if count <= 16 {
             return "****".to_owned();
         }
-        let head = &trimmed[..12];
-        let tail = &trimmed[trimmed.len() - 4..];
+        let head: String = trimmed.chars().take(12).collect();
+        let tail: String = trimmed
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         format!("{head}…{tail}")
     }
 }

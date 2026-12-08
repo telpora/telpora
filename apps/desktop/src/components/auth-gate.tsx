@@ -16,6 +16,7 @@ import {
 import type { CliInstallStatus, ProfileSnapshot } from "@telpora/shared";
 import { Button, TelporaMark, TextInput, cn, toast } from "@telpora/ui";
 import { ipc, type DesktopPrefs } from "../lib/ipc";
+import { isMac } from "../lib/platform";
 
 type GateMode = "cloud" | "selfhosted" | "token" | "waiting" | "setup";
 
@@ -164,10 +165,13 @@ export function AuthGate({
         style={{ background: "var(--brand-accent)" }}
       />
 
-      {/* Seamless borderless draggable titlebar */}
+      {/* Seamless borderless draggable titlebar on macOS overlay; compact corner action on Win/Linux */}
       <header
-        data-tauri-drag-region
-        className="relative z-10 flex h-11 shrink-0 items-center justify-end px-4"
+        {...(isMac ? { "data-tauri-drag-region": true } : {})}
+        className={cn(
+          "relative z-10 flex shrink-0 items-center justify-end px-4",
+          isMac ? "h-11" : "h-9 pt-1",
+        )}
       >
         <button
           type="button"

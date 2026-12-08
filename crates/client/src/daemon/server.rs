@@ -191,6 +191,7 @@ impl DaemonRuntime {
 pub struct DaemonServerHandle {
     pub runtime: Arc<DaemonRuntime>,
     pub metadata: DaemonMetadata,
+    lock_file: std::sync::Mutex<Option<std::fs::File>>,
     inspector_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     server_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     bridge_tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
@@ -200,11 +201,35 @@ impl DaemonServerHandle {
     /// Boots `telporad`, recovers Vite journals, hydrates persisted rules/traffic, binds the
     /// authenticated IPC listener, starts the optional Local Web Inspector, and writes `telporad.json`.
     pub async fn start(options: DaemonStartOptions) -> Result<Self, String> {
+        let explicit_daemon_dir = options.daemon_dir.is_some();
         let dir = match options.daemon_dir {
             Some(d) => d,
             None => daemon_dir()?,
         };
         ensure_private_dir(&dir)?;
+
+        // Acquire an exclusive advisory lock before probing or mutating socket/metadata files so
+        // concurrent `telpora` / Desktop auto-spawns can never race into duplicate instances.
+        let lock_path = dir.join("telporad.lock");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("Failed opening daemon lock {}: {e}", lock_path.display()))?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err("Another telporad instance is already running.".to_owned());
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(format!(
+                    "Failed locking daemon lock {}: {e}",
+                    lock_path.display()
+                ));
+            }
+        }
 
         let meta_path = dir.join("telporad.json");
         let state_path = dir.join("state.json");
@@ -221,22 +246,37 @@ impl DaemonServerHandle {
             );
         }
 
-        let profiles_path = options
-            .profiles_path
-            .or_else(|| ProfileStore::default_path().ok())
-            .unwrap_or_else(|| dir.join("profiles.toml"));
-        let credentials_path = options
-            .credentials_path
-            .or_else(|| FileFallback::default_path().ok())
-            .unwrap_or_else(|| dir.join("credentials.toml"));
-        let allowlist_path = options
-            .allowlist_path
-            .or_else(|| McpPortPolicy::default_path().ok())
-            .unwrap_or_else(|| dir.join("mcp-allowlist.toml"));
-        let custom_decoders_dir = options
-            .custom_decoders_dir
-            .or_else(|| DecoderRegistry::default_custom_dir().ok())
-            .unwrap_or_else(|| dir.join("decoders"));
+        let default_for_dir = |file: &str| dir.join(file);
+        let profiles_path = options.profiles_path.unwrap_or_else(|| {
+            if explicit_daemon_dir {
+                default_for_dir("profiles.toml")
+            } else {
+                ProfileStore::default_path().unwrap_or_else(|_| default_for_dir("profiles.toml"))
+            }
+        });
+        let credentials_path = options.credentials_path.unwrap_or_else(|| {
+            if explicit_daemon_dir {
+                default_for_dir("credentials.toml")
+            } else {
+                FileFallback::default_path().unwrap_or_else(|_| default_for_dir("credentials.toml"))
+            }
+        });
+        let allowlist_path = options.allowlist_path.unwrap_or_else(|| {
+            if explicit_daemon_dir {
+                default_for_dir("mcp-allowlist.toml")
+            } else {
+                McpPortPolicy::default_path()
+                    .unwrap_or_else(|_| default_for_dir("mcp-allowlist.toml"))
+            }
+        });
+        let custom_decoders_dir = options.custom_decoders_dir.unwrap_or_else(|| {
+            if explicit_daemon_dir {
+                default_for_dir("decoders")
+            } else {
+                DecoderRegistry::default_custom_dir()
+                    .unwrap_or_else(|_| default_for_dir("decoders"))
+            }
+        });
 
         let oob_secret_path = allowlist_path
             .parent()
@@ -269,10 +309,11 @@ impl DaemonServerHandle {
 
         let (inspector_url, inspector_task) = if options.enable_inspector {
             let bind_addr = format!("127.0.0.1:{}", options.inspector_port);
-            match TcpListener::bind(&bind_addr)
-                .await
-                .or(TcpListener::bind("127.0.0.1:0").await)
-            {
+            let listener_res = match TcpListener::bind(&bind_addr).await {
+                Ok(l) => Ok(l),
+                Err(_) => TcpListener::bind("127.0.0.1:0").await,
+            };
+            match listener_res {
                 Ok(listener) => {
                     let addr = listener.local_addr().map_err(|e| e.to_string())?;
                     let mut router = inspector.router(None);
@@ -478,35 +519,20 @@ impl DaemonServerHandle {
         Ok(Self {
             runtime,
             metadata,
+            lock_file: std::sync::Mutex::new(Some(lock_file)),
             inspector_task: tokio::sync::Mutex::new(inspector_task),
             server_task: tokio::sync::Mutex::new(Some(server_task)),
             bridge_tasks: std::sync::Mutex::new(bridge_tasks),
         })
     }
 
-    /// Blocks until `SIGINT`, `SIGTERM`, or `/v1/shutdown` is triggered, then shuts down cleanly.
+    /// Blocks until `SIGINT`, `SIGTERM`, Windows console close/logoff/shutdown, or `/v1/shutdown`
+    /// is triggered, then shuts down cleanly.
     pub async fn wait_until_shutdown(self) {
         let mut shutdown_rx = self.runtime.shutdown_tx.subscribe();
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
-
-        #[cfg(unix)]
-        let terminate = async {
-            if let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                sig.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        #[cfg(not(unix))]
-        let terminate = std::future::pending::<()>();
 
         tokio::select! {
-            () = ctrl_c => {}
-            () = terminate => {}
+            () = crate::shutdown_signal() => {}
             () = async {
                 while shutdown_rx.changed().await.is_ok() {
                     if *shutdown_rx.borrow() {
@@ -545,6 +571,9 @@ impl DaemonServerHandle {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
         cleanup_daemon_files(&self.runtime.meta_path, self.metadata.pid);
+        if let Ok(mut guard) = self.lock_file.lock() {
+            drop(guard.take());
+        }
         append_log_to(&self.runtime.log_path, "INFO", "telporad shut down cleanly");
     }
 }
@@ -695,6 +724,7 @@ async fn api_health(State(rt): State<Arc<DaemonRuntime>>) -> Json<DaemonHealthRe
 }
 
 async fn api_shutdown(State(rt): State<Arc<DaemonRuntime>>) -> Json<OkResponse> {
+    cleanup_daemon_files(&rt.meta_path, std::process::id());
     let _ = rt.shutdown_tx.send(true);
     Json(OkResponse { ok: true })
 }
@@ -705,15 +735,23 @@ async fn api_events_ws(ws: WebSocketUpgrade, State(rt): State<Arc<DaemonRuntime>
 
 async fn pump_events_ws(mut socket: WebSocket, rt: Arc<DaemonRuntime>) {
     let mut rx = rt.subscribe();
-    while let Ok(evt) = rx.recv().await {
-        let is_shutdown = matches!(evt, DaemonEvent::Shutdown);
-        if let Ok(text) = serde_json::to_string(&evt)
-            && socket.send(Message::Text(text.into())).await.is_err()
-        {
-            break;
-        }
-        if is_shutdown {
-            break;
+    loop {
+        match rx.recv().await {
+            Ok(evt) => {
+                let is_shutdown = matches!(evt, DaemonEvent::Shutdown);
+                if let Ok(text) = serde_json::to_string(&evt)
+                    && socket.send(Message::Text(text.into())).await.is_err()
+                {
+                    break;
+                }
+                if is_shutdown {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(skipped, "daemon event WS subscriber lagged; continuing");
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -1096,19 +1134,22 @@ async fn api_profiles_logout(
     State(rt): State<Arc<DaemonRuntime>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    let mut store = match ProfileStore::load(&rt.profiles_path) {
-        Ok(s) => s,
-        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-
-    let Some(profile) = store.get(&name).cloned() else {
-        return err_json(StatusCode::NOT_FOUND, format!("profile '{name}' not found"));
+    let profile = {
+        let store = match ProfileStore::load(&rt.profiles_path) {
+            Ok(s) => s,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        let Some(profile) = store.get(&name).cloned() else {
+            return err_json(StatusCode::NOT_FOUND, format!("profile '{name}' not found"));
+        };
+        profile
     };
 
     // 1. Stop any active tunnels belonging to this connection.
     rt.tunnels.stop_by_profile(&profile.name);
 
-    // 2. Best-effort RFC 7009 revocation on the server for interactive & MCP tokens.
+    // 2. Best-effort RFC 7009 revocation on the server for interactive & MCP tokens
+    // without holding a stale ProfileStore snapshot across network awaits.
     let kc = rt.keychain();
     if let Ok(Some(bundle)) = kc.resolve_bundle(&profile, &profile.server_url) {
         let revoke_target = bundle
@@ -1121,10 +1162,14 @@ async fn api_profiles_logout(
         crate::oauth::revoke_oauth_token(&profile.server_url, &mcp_tok).await;
     }
 
-    // 3. Clear local credentials, refresh state, and profile entry.
+    // 3. Reload fresh ProfileStore, clear local credentials, refresh state, and profile entry.
     rt.refresh.clear_reauth(&profile.name);
     let _ = kc.delete_token(&profile, TokenSlot::Interactive);
     let _ = kc.delete_token(&profile, TokenSlot::Mcp);
+    let mut store = match ProfileStore::load(&rt.profiles_path) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     store.remove(&profile.name);
     if let Err(e) = store.save() {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -1150,9 +1195,14 @@ async fn api_profiles_delete(
             "cannot delete the last remaining profile".into(),
         );
     }
-    if store.remove(&name).is_none() {
+    let Some(removed) = store.remove(&name) else {
         return err_json(StatusCode::NOT_FOUND, format!("profile '{name}' not found"));
-    }
+    };
+    rt.tunnels.stop_by_profile(&removed.name);
+    rt.refresh.clear_reauth(&removed.name);
+    let kc = rt.keychain();
+    let _ = kc.delete_token(&removed, TokenSlot::Interactive);
+    let _ = kc.delete_token(&removed, TokenSlot::Mcp);
     if let Err(e) = store.save() {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -1702,7 +1752,7 @@ async fn api_stacks_link(
     Json(req): Json<LinkStackFileRequest>,
 ) -> Response {
     let path = PathBuf::from(req.file_path.trim());
-    let abs = fs::canonicalize(&path).unwrap_or(path);
+    let abs = crate::clean_canonical(path);
     let raw = match fs::read_to_string(&abs) {
         Ok(c) => c,
         Err(e) => {
@@ -1897,13 +1947,20 @@ async fn api_presets_list(
             cached.as_ref().and_then(|c| c.etag.as_deref())
         };
 
-        let fetch_res =
-            match ControlPlaneApi::from_profile(&profile, &rt.keychain(), TokenSlot::Interactive) {
-                Ok(api) => api.fetch_presets(cached_etag).await,
-                Err(_) => {
-                    ControlPlaneApi::fetch_public_presets(&profile.server_url, cached_etag).await
-                }
-            };
+        let kc = rt.keychain();
+        let fetch_res = match rt
+            .refresh
+            .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
+            .await
+        {
+            Ok(token) => {
+                ControlPlaneApi::new(&profile.server_url, token)
+                    .with_workspace(profile.workspace_id)
+                    .fetch_presets(cached_etag)
+                    .await
+            }
+            Err(_) => ControlPlaneApi::fetch_public_presets(&profile.server_url, cached_etag).await,
+        };
 
         match fetch_res {
             Ok(PresetCatalogFetch::Updated { etag, presets }) => {
@@ -1989,14 +2046,17 @@ async fn api_presets_save(
                     "workspace presets require an active Telpora Cloud profile".to_owned(),
                 );
             };
-            let api = match ControlPlaneApi::from_profile(
-                &profile,
-                &rt.keychain(),
-                TokenSlot::Interactive,
-            ) {
-                Ok(a) => a,
-                Err(e) => return err_json(StatusCode::UNAUTHORIZED, e),
+            let kc = rt.keychain();
+            let token = match rt
+                .refresh
+                .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => return err_json(StatusCode::UNAUTHORIZED, e.to_string()),
             };
+            let api = ControlPlaneApi::new(&profile.server_url, token)
+                .with_workspace(profile.workspace_id);
             let body = serde_json::json!({
                 "slug": slug,
                 "name": name,
@@ -2064,14 +2124,17 @@ async fn api_presets_delete(
                     "workspace presets require an active Telpora Cloud profile".to_owned(),
                 );
             };
-            let api = match ControlPlaneApi::from_profile(
-                &profile,
-                &rt.keychain(),
-                TokenSlot::Interactive,
-            ) {
-                Ok(a) => a,
-                Err(e) => return err_json(StatusCode::UNAUTHORIZED, e),
+            let kc = rt.keychain();
+            let token = match rt
+                .refresh
+                .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => return err_json(StatusCode::UNAUTHORIZED, e.to_string()),
             };
+            let api = ControlPlaneApi::new(&profile.server_url, token)
+                .with_workspace(profile.workspace_id);
             match api.delete_workspace_preset(&id).await {
                 Ok(_) => {
                     let cache_key = format!("{}::{}", profile.server_url, profile.name);

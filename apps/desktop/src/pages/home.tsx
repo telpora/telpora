@@ -21,6 +21,7 @@ import type {
 } from "@telpora/shared";
 import { Button, CopyButton, cn, toast } from "@telpora/ui";
 import { ipc, openExternalUrl, pickFolderDialog } from "../lib/ipc";
+import { isWindows } from "../lib/platform";
 
 export interface HomePageProps {
   snapshot: ProfileSnapshot | null;
@@ -200,7 +201,9 @@ export function HomePage({
               onChange={(e) => setTarget(e.target.value)}
               placeholder={
                 mode === "static"
-                  ? "/path/to/folder"
+                  ? isWindows
+                    ? "C:\\path\\to\\folder"
+                    : "/path/to/folder"
                   : mode === "tcp"
                     ? "5432 or 127.0.0.1:5432"
                     : "3000 or http://localhost:8000"

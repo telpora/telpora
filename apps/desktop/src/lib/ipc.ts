@@ -46,6 +46,20 @@ export interface DesktopPrefs {
   theme: string;
 }
 
+export interface PlatformInfo {
+  os: string;
+  supports_vibrancy: boolean;
+  global_shortcut_supported: boolean;
+  has_tray_host: boolean;
+  is_wayland: boolean;
+}
+
+export interface ThemeChangedPayload {
+  preference: "system" | "light" | "dark";
+  resolved: "light" | "dark";
+  supportsVibrancy?: boolean;
+}
+
 export interface UpdateCheckResult {
   current_version: string;
   latest_version: string;
@@ -160,6 +174,19 @@ export async function openExternalUrl(url: string): Promise<void> {
   } else {
     window.open(url, "_blank", "noopener,noreferrer");
   }
+}
+
+export async function writeClipboardText(text: string): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+      await writeText(text);
+      return;
+    } catch {
+      // Fall back to browser clipboard API if plugin call fails.
+    }
+  }
+  await navigator.clipboard.writeText(text);
 }
 
 export async function pickFolderDialog(title = "Select folder to share"): Promise<string | null> {
@@ -400,6 +427,9 @@ export const ipc = {
   reloadDecoders: () => call<boolean>("reload_decoders"),
   getDesktopPrefs: () => call<DesktopPrefs>("get_desktop_prefs"),
   saveDesktopPrefs: (prefs: DesktopPrefs) => call<DesktopPrefs>("save_desktop_prefs", { prefs }),
+  getPlatformInfo: () => call<PlatformInfo>("get_platform_info"),
+  setWindowTheme: (theme: "system" | "light" | "dark") =>
+    call<"light" | "dark">("set_window_theme", { theme }),
   getAutostartEnabled: () => call<boolean>("get_autostart_enabled"),
   setAutostartEnabled: (enabled: boolean) =>
     call<boolean>("set_autostart_enabled", { enabled }),

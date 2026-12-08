@@ -127,30 +127,52 @@ impl TokenRefreshCoordinator {
         };
 
         let now_ms = now_unix_ms();
-        if !current.needs_refresh(now_ms, REFRESH_LEAD_MS) {
-            return Ok(current.access_token);
-        }
-
-        let Some(refresh_token) = current.refresh_token.as_deref() else {
-            // Non-refreshable token (manual API token or self-hosted device token).
-            if current.needs_refresh(now_ms, 0) {
+        if current.refresh_token.is_none() {
+            if current.is_expired(now_ms) {
                 let reason = "Session expired — please sign in again.".to_owned();
                 self.mark_reauth_required(&profile.name, reason.clone());
                 return Err(TokenResolveError::ReauthRequired(reason));
             }
             return Ok(current.access_token);
+        }
+        if !current.needs_refresh(now_ms, REFRESH_LEAD_MS) {
+            return Ok(current.access_token);
+        }
+
+        let Some(refresh_token) = current.refresh_token.as_deref() else {
+            return Ok(current.access_token);
         };
 
-        // Try desktop client ID first, falling back to CLI client ID if needed.
-        let client_id = OAUTH_CLIENT_DESKTOP;
-        let refreshed =
-            match refresh_oauth_token(&profile.server_url, client_id, refresh_token).await {
-                Ok(resp) => Ok(resp),
-                Err(err) if err.to_string().contains("invalid_client") => {
-                    refresh_oauth_token(&profile.server_url, OAUTH_CLIENT_CLI, refresh_token).await
+        // Use the persisted OAuth `client_id` when present; for legacy bundles stored before
+        // `client_id` tracking, try Desktop first and fall back to CLI on client/grant mismatch.
+        let refreshed = match current.client_id.as_deref() {
+            Some(client_id) => {
+                refresh_oauth_token(&profile.server_url, client_id, refresh_token).await
+            }
+            None => {
+                match refresh_oauth_token(&profile.server_url, OAUTH_CLIENT_DESKTOP, refresh_token)
+                    .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("invalid_client")
+                            || msg.contains("invalid_grant")
+                            || msg.contains("HTTP 400")
+                        {
+                            refresh_oauth_token(
+                                &profile.server_url,
+                                OAUTH_CLIENT_CLI,
+                                refresh_token,
+                            )
+                            .await
+                        } else {
+                            Err(err)
+                        }
+                    }
                 }
-                Err(err) => Err(err),
-            };
+            }
+        };
 
         match refreshed {
             Ok(next_bundle) => {

@@ -482,10 +482,8 @@ async fn probe_single_target(
 ) -> TargetHealth {
     let trimmed = target.trim();
 
-    // Check static directory targets first
-    if !kind.eq_ignore_ascii_case("tcp")
-        && (trimmed.starts_with('.') || trimmed.starts_with('/') || trimmed.contains('\\'))
-    {
+    // Check static directory targets first (including Windows C:\ / C:/ and relative paths).
+    if !kind.eq_ignore_ascii_case("tcp") && crate::looks_like_filesystem_path(trimmed) {
         let candidate = {
             let p = Path::new(trimmed);
             if p.is_absolute() {
@@ -510,7 +508,8 @@ async fn probe_single_target(
         };
     }
 
-    let Some(addr) = resolve_probe_addr(trimmed) else {
+    let addrs = resolve_probe_addrs(trimmed);
+    if addrs.is_empty() {
         return TargetHealth {
             key,
             kind,
@@ -518,40 +517,52 @@ async fn probe_single_target(
             reachable: false,
             detail: "Invalid local target address".to_owned(),
         };
-    };
+    }
 
-    match timeout(Duration::from_millis(150), TcpStream::connect(&addr)).await {
-        Ok(Ok(_)) => TargetHealth {
-            key,
-            kind,
-            target,
-            reachable: true,
-            detail: format!("Listening on {addr}"),
-        },
-        _ => TargetHealth {
-            key,
-            kind,
-            target,
-            reachable: false,
-            detail: format!("Not listening on {addr}"),
-        },
+    for addr in &addrs {
+        if let Ok(Ok(_)) = timeout(Duration::from_millis(150), TcpStream::connect(addr)).await {
+            return TargetHealth {
+                key,
+                kind,
+                target,
+                reachable: true,
+                detail: format!("Listening on {addr}"),
+            };
+        }
+    }
+
+    TargetHealth {
+        key,
+        kind,
+        target,
+        reachable: false,
+        detail: format!("Not listening on {}", addrs[0]),
     }
 }
 
-fn resolve_probe_addr(raw: &str) -> Option<String> {
+fn resolve_probe_addrs(raw: &str) -> Vec<String> {
     if let Ok(port) = raw.parse::<u16>() {
-        return Some(format!("127.0.0.1:{port}"));
+        return vec![format!("127.0.0.1:{port}"), format!("[::1]:{port}")];
     }
     if let Ok(url) = url::Url::parse(raw)
         && let Some(host) = url.host_str()
+        && let Some(port) = url.port_or_known_default()
     {
-        let port = url.port_or_known_default()?;
-        return Some(format!("{host}:{port}"));
+        return vec![format!("{host}:{port}")];
+    }
+    let host_only = raw.split('/').next().unwrap_or(raw).trim();
+    if !host_only.contains(':') && !host_only.is_empty() {
+        let port = if crate::detect::herd::has_local_tls_cert(host_only) {
+            443
+        } else {
+            80
+        };
+        return vec![format!("{host_only}:{port}")];
     }
     if raw.contains(':') {
-        return Some(raw.to_owned());
+        return vec![raw.to_owned()];
     }
-    None
+    Vec::new()
 }
 
 /// Formats ready-to-paste `.env` export lines for a running stack's public URLs.

@@ -280,3 +280,17 @@ async fn daemon_ipc_auth_zero_polling_ws_push_state_persistence_and_vite_recover
 
     handle2.shutdown().await;
 }
+
+#[test]
+fn default_daemon_dir_matches_profile_and_credentials_dir() {
+    if std::env::var_os("TELPORA_DAEMON_DIR").is_some()
+        || std::env::var_os("TELPORA_CONFIG_DIR").is_some()
+    {
+        return;
+    }
+    let daemon = telpora_client::daemon::daemon_dir().unwrap();
+    let profiles = telpora_client::profile::ProfileStore::default_path().unwrap();
+    let creds = telpora_client::keychain::FileFallback::default_path().unwrap();
+    assert_eq!(daemon, profiles.parent().unwrap());
+    assert_eq!(daemon, creds.parent().unwrap());
+}

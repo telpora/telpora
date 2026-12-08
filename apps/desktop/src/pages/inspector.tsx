@@ -56,7 +56,7 @@ import {
   formatUnixMs,
   tryPrettyJson,
 } from "../lib/format";
-import { ipc } from "../lib/ipc";
+import { ipc, writeClipboardText } from "../lib/ipc";
 
 interface InspectorPageProps {
   entries: CapturedExchange[];
@@ -328,7 +328,7 @@ export function InspectorPage({
   const handleExport = async (entryId: string, format: string, label: string) => {
     try {
       const res = await ipc.exportInspectorEntry(entryId, format);
-      await navigator.clipboard.writeText(res.body);
+      await writeClipboardText(res.body);
       toast.success(`Copied ${label} to clipboard`);
     } catch (err) {
       toast.error((err as Error).message || String(err));

@@ -16,22 +16,41 @@ pub struct DetectedHerdSite {
     pub path: PathBuf,
 }
 
+fn herd_valet_locations(home: &Path) -> Vec<(PathBuf, PathBuf)> {
+    vec![
+        // 1. Laravel Herd (macOS)
+        (
+            home.join("Library/Application Support/Herd/config/valet/config.json"),
+            home.join("Library/Application Support/Herd/config/valet/Certificates"),
+        ),
+        // 2. Laravel Herd (Windows: %USERPROFILE%\.config\herd\config\valet\config.json)
+        (
+            home.join(".config/herd/config/valet/config.json"),
+            home.join(".config/herd/config/valet/Certificates"),
+        ),
+        // 3. Laravel Valet / Valet Linux (~/.config/valet)
+        (
+            home.join(".config/valet/config.json"),
+            home.join(".config/valet/Certificates"),
+        ),
+        // 4. Legacy Valet (~/.valet)
+        (
+            home.join(".valet/config.json"),
+            home.join(".valet/Certificates"),
+        ),
+    ]
+}
+
 /// Detects whether `cwd` is served by Laravel Herd or Laravel Valet.
 #[must_use]
 pub fn detect_herd_or_valet(cwd: &Path) -> Option<DetectedHerdSite> {
     let home = dirs::home_dir()?;
-
-    // 1. Laravel Herd (macOS & Windows standard config locations)
-    let herd_config = home.join("Library/Application Support/Herd/config/valet/config.json");
-    let herd_certs = home.join("Library/Application Support/Herd/config/valet/Certificates");
-    if let Some(site) = detect_from_config(cwd, &herd_config, &herd_certs) {
-        return Some(site);
+    for (config_path, certs_dir) in herd_valet_locations(&home) {
+        if let Some(site) = detect_from_config(cwd, &config_path, &certs_dir) {
+            return Some(site);
+        }
     }
-
-    // 2. Laravel Valet (~/.config/valet/config.json)
-    let valet_config = home.join(".config/valet/config.json");
-    let valet_certs = home.join(".config/valet/Certificates");
-    detect_from_config(cwd, &valet_config, &valet_certs)
+    None
 }
 
 /// Reads the configured TLD from a Herd/Valet `config.json` (defaults to `"test"`).
@@ -75,7 +94,7 @@ pub fn detect_from_config(
     certs_dir: &Path,
 ) -> Option<DetectedHerdSite> {
     let (tld, parked_paths) = read_valet_config(config_path)?;
-    let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd_canon = crate::clean_canonical(cwd.to_path_buf());
 
     // Check symlinked sites under sibling `Sites/` directory first.
     if let Some(sites_dir) = config_path.parent().map(|p| p.join("Sites"))
@@ -83,18 +102,19 @@ pub fn detect_from_config(
     {
         for entry in entries.flatten() {
             let link_path = entry.path();
-            if let Ok(target) = fs::canonicalize(&link_path)
-                && target == cwd_canon
-            {
-                let site_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                return Some(build_site(&site_name, &tld, certs_dir, cwd_canon));
+            if fs::canonicalize(&link_path).is_ok() {
+                let target = crate::clean_canonical(link_path);
+                if target == cwd_canon {
+                    let site_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    return Some(build_site(&site_name, &tld, certs_dir, cwd_canon));
+                }
             }
         }
     }
 
     // Check parked directories (direct child of any parked path).
     for parked in parked_paths {
-        let parked_canon = parked.canonicalize().unwrap_or(parked);
+        let parked_canon = crate::clean_canonical(parked);
         if cwd_canon.parent() == Some(parked_canon.as_path())
             && let Some(dir_name) = cwd_canon.file_name().and_then(|n| n.to_str())
         {
@@ -112,16 +132,7 @@ pub fn list_all_herd_sites() -> Vec<DetectedHerdSite> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    let configs = [
-        (
-            home.join("Library/Application Support/Herd/config/valet/config.json"),
-            home.join("Library/Application Support/Herd/config/valet/Certificates"),
-        ),
-        (
-            home.join(".config/valet/config.json"),
-            home.join(".config/valet/Certificates"),
-        ),
-    ];
+    let configs = herd_valet_locations(&home);
 
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -135,7 +146,7 @@ pub fn list_all_herd_sites() -> Vec<DetectedHerdSite> {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                 if seen.insert(name.clone()) {
-                    let target = fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
+                    let target = crate::clean_canonical(entry.path());
                     out.push(build_site(&name, &tld, &certs, target));
                 }
             }
@@ -146,7 +157,8 @@ pub fn list_all_herd_sites() -> Vec<DetectedHerdSite> {
                     if entry.path().is_dir() {
                         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                         if !name.starts_with('.') && seen.insert(name.clone()) {
-                            out.push(build_site(&name, &tld, &certs, entry.path()));
+                            let target = crate::clean_canonical(entry.path());
+                            out.push(build_site(&name, &tld, &certs, target));
                         }
                     }
                 }
@@ -174,11 +186,9 @@ pub fn has_local_tls_cert(host: &str) -> bool {
     let Some(home) = dirs::home_dir() else {
         return false;
     };
-    let cert_dirs = [
-        home.join("Library/Application Support/Herd/config/valet/Certificates"),
-        home.join(".config/valet/Certificates"),
-    ];
-    cert_dirs.iter().any(|dir| has_local_tls_cert_in(dir, host))
+    herd_valet_locations(&home)
+        .into_iter()
+        .any(|(_, dir)| has_local_tls_cert_in(&dir, host))
 }
 
 fn build_site(site_name: &str, tld: &str, certs_dir: &Path, path: PathBuf) -> DetectedHerdSite {

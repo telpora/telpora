@@ -129,13 +129,16 @@ fn parse_port_mapping(spec: &str) -> Option<(u16, u16)> {
 
 fn split_colon_outside_braces(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
-    let mut depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut start = 0usize;
     for (idx, ch) in s.char_indices() {
         match ch {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 => {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ':' if brace_depth == 0 && bracket_depth == 0 => {
                 parts.push(&s[start..idx]);
                 start = idx + 1;
             }

@@ -94,21 +94,26 @@ pub fn detect_vite_hot(cwd: &Path) -> Option<ViteHotInfo> {
 pub fn watch_vite_hot(
     cwd: &Path,
 ) -> Result<(RecommendedWatcher, mpsc::UnboundedReceiver<ViteHotInfo>), notify::Error> {
-    let public_dir = cwd.join("public");
+    let cwd_canon = crate::clean_canonical(cwd.to_path_buf());
+    let public_dir = cwd_canon.join("public");
     let hot_path = public_dir.join("hot");
     let (tx, rx) = mpsc::unbounded_channel();
 
-    let watch_target = if public_dir.is_dir() {
-        public_dir
+    let (watch_target, recursive_mode) = if public_dir.is_dir() {
+        (public_dir, RecursiveMode::NonRecursive)
     } else {
-        cwd.to_path_buf()
+        (cwd_canon, RecursiveMode::Recursive)
     };
 
     let hot_clone = hot_path.clone();
+    let expected_norm = crate::normalize_path_for_cmp(&hot_clone);
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res
             && matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
-            && event.paths.iter().any(|p| p == &hot_clone)
+            && event
+                .paths
+                .iter()
+                .any(|p| crate::normalize_path_for_cmp(p) == expected_norm)
             && let Ok(raw) = fs::read_to_string(&hot_clone)
         {
             let url = raw.trim().to_owned();
@@ -121,7 +126,7 @@ pub fn watch_vite_hot(
         }
     })?;
 
-    watcher.watch(&watch_target, RecursiveMode::NonRecursive)?;
+    watcher.watch(&watch_target, recursive_mode)?;
     Ok((watcher, rx))
 }
 

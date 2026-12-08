@@ -93,14 +93,40 @@ pub fn detect_managed_install(exe: &Path) -> Option<String> {
             );
         }
 
-        if lower.contains("telpora.app/")
-            || path
-                .parent()
-                .map(|p| p.join(MANAGED_MARKER_FILE).is_file())
-                .unwrap_or(false)
-        {
+        let marker_matches = path.parent().is_some_and(|p| {
+            let marker = p.join(MANAGED_MARKER_FILE);
+            let Ok(raw) = fs::read_to_string(marker) else {
+                return false;
+            };
+            let trimmed = raw.trim();
+            if let Some(expected_hex) = trimmed.strip_prefix("sha256:") {
+                let Ok(bytes) = fs::read(path) else {
+                    return false;
+                };
+                let actual = hex::encode(Sha256::digest(&bytes));
+                return actual.eq_ignore_ascii_case(expected_hex.trim());
+            }
+            trimmed == "managed-by-telpora-desktop"
+        });
+
+        #[cfg(windows)]
+        let sibling_desktop = path
+            .parent()
+            .is_some_and(|p| p.join("Telpora.exe").is_file());
+        #[cfg(not(windows))]
+        let sibling_desktop = false;
+
+        if lower.contains("telpora.app/") || marker_matches || sibling_desktop {
             return Some(
                 "telpora CLI is managed by Telpora Desktop. Update Telpora Desktop via Settings -> General -> Updates."
+                    .to_owned(),
+            );
+        }
+
+        #[cfg(windows)]
+        if lower.contains(r"\program files\") || lower.contains(r"\program files (x86)\") {
+            return Some(
+                "telpora is installed in Program Files. Update via an elevated terminal or reinstall Telpora Desktop."
                     .to_owned(),
             );
         }
@@ -355,27 +381,40 @@ pub fn atomic_replace_binary(target_path: &Path, new_bytes: &[u8]) -> std::io::R
 
         #[cfg(windows)]
         {
-            let backup_path = target_path.with_extension("exe.old");
-            if backup_path.exists() {
-                let _ = fs::remove_file(&backup_path);
+            if let Some(parent) = target_path.parent()
+                && let Ok(entries) = fs::read_dir(parent)
+            {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("telpora.") && name.ends_with(".old") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
             }
+            let backup_name = format!(
+                "telpora.{}.{}.old",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            );
+            let backup_path = target_path.with_file_name(backup_name);
             let moved_old = if target_path.exists() {
-                fs::rename(target_path, &backup_path)?;
+                crate::rename_with_retry(target_path, &backup_path)?;
                 true
             } else {
                 false
             };
-            if let Err(err) = fs::rename(&tmp_path, target_path) {
+            if let Err(err) = crate::rename_with_retry(&tmp_path, target_path) {
                 if moved_old {
-                    let _ = fs::rename(&backup_path, target_path);
+                    let _ = crate::rename_with_retry(&backup_path, target_path);
                 }
                 return Err(err);
             }
+            let _ = fs::remove_file(&backup_path);
         }
 
         #[cfg(not(windows))]
         {
-            fs::rename(&tmp_path, target_path)?;
+            crate::rename_with_retry(&tmp_path, target_path)?;
         }
 
         Ok(())
@@ -539,8 +578,9 @@ pub async fn apply_update(
 
     let binary_bytes = extract_binary_from_asset(&check.asset_name, &asset_bytes)?;
 
-    atomic_replace_binary(&exe, &binary_bytes)
-        .map_err(|e| format!("failed replacing binary {}: {e}", exe.display()))?;
+    let target_exe = crate::clean_canonical(exe);
+    atomic_replace_binary(&target_exe, &binary_bytes)
+        .map_err(|e| format!("failed replacing binary {}: {e}", target_exe.display()))?;
 
     Ok(format!(
         "Updated telpora {} -> {}",

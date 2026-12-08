@@ -165,13 +165,16 @@ impl DaemonStateStore {
     }
 
     /// Upserts a saved stack (matching by `id` or identical `file_path`) and persists atomically.
-    pub fn upsert_saved_stack(&self, stack: SavedStack) -> Result<SavedStack, String> {
+    pub fn upsert_saved_stack(&self, mut stack: SavedStack) -> Result<SavedStack, String> {
+        stack.file_path = stack.file_path.map(|p| crate::clean_path_str(&p));
         let mut guard = self
             .state
             .lock()
             .map_err(|_| "daemon state lock poisoned".to_owned())?;
         if let Some(existing) = guard.saved_stacks.iter_mut().find(|s| {
-            s.id == stack.id || (stack.file_path.is_some() && s.file_path == stack.file_path)
+            s.id == stack.id
+                || (stack.file_path.is_some()
+                    && s.file_path.as_deref().map(crate::clean_path_str) == stack.file_path)
         }) {
             let preserved_id = existing.id.clone();
             *existing = stack;

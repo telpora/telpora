@@ -13,7 +13,8 @@ use telpora_client::daemon::client::DaemonClient;
 use telpora_client::daemon::daemon_dir;
 use telpora_client::keychain::Keychain;
 use telpora_client::oauth::CancellationToken;
-use telpora_client::profile::{CONFIG_DIR_NAME, ProfileStore};
+use telpora_client::profile::ProfileStore;
+use telpora_client::{resolve_config_dir, write_config_file_atomic};
 use tokio::sync::Mutex;
 
 /// Persisted Desktop UI preferences stored in `<config_dir>/telpora/desktop.toml`.
@@ -63,9 +64,9 @@ impl Default for DesktopPrefs {
 
 impl DesktopPrefs {
     fn path() -> Result<PathBuf, String> {
-        let base =
-            dirs::config_dir().ok_or_else(|| "Unable to resolve OS config directory".to_owned())?;
-        Ok(base.join(CONFIG_DIR_NAME).join("desktop.toml"))
+        resolve_config_dir()
+            .map(|dir| dir.join("desktop.toml"))
+            .map_err(|e| e.to_string())
     }
 
     #[must_use]
@@ -79,11 +80,8 @@ impl DesktopPrefs {
 
     pub fn save(&self) -> Result<(), String> {
         let path = Self::path()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let encoded = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, encoded).map_err(|e| e.to_string())
+        write_config_file_atomic(&path, encoded.as_bytes()).map_err(|e| e.to_string())
     }
 }
 

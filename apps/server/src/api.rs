@@ -100,12 +100,17 @@ impl ApiState {
 // Public & CLI Discovery API (`/api/v1/*`)
 // =============================================================================
 
+const BUILD_VERSION: &str = match option_env!("TELPORA_BUILD_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 pub async fn capabilities() -> Json<Capabilities> {
     Json(Capabilities {
         edition: Edition::Server,
         protocol_version: VERSION,
-        min_cli_version: "0.1.0".into(),
-        recommended_cli_version: "0.1.0".into(),
+        min_cli_version: env!("CARGO_PKG_VERSION").into(),
+        recommended_cli_version: BUILD_VERSION.into(),
         auth_methods: vec![AuthMethod::Password, AuthMethod::Oauth, AuthMethod::Device],
         features: ApiState::features_map(),
     })

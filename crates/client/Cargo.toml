@@ -13,6 +13,7 @@ dirs = "7.0.0"
 ed25519-dalek = "3.0.0"
 flate2 = "1.1.11"
 futures-util = "0.3.34"
+gethostname = "1.1.0"
 hex = "0.4.3"
 http = "1.6.0"
 http-body-util = "0.1.5"
@@ -47,3 +48,6 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 async-trait = "0.1.92"
 telpora-edge.workspace = true
 tempfile = "3.27.0"
+
+[target."cfg(windows)".dependencies]
+winreg = "0.56.0"

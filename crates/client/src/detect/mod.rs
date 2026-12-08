@@ -127,23 +127,34 @@ pub async fn detect_local_servers(timeout: Duration) -> Vec<DetectedServer> {
     detect_ports(DEFAULT_DEV_PORTS, timeout).await
 }
 
-/// Probes a custom slice of localhost ports concurrently on `127.0.0.1`.
+/// Probes a custom slice of localhost ports concurrently on `127.0.0.1` and `[::1]`.
 pub async fn detect_ports(ports: &[u16], timeout: Duration) -> Vec<DetectedServer> {
+    use std::net::Ipv6Addr;
+
     let futures = ports.iter().copied().map(|port| async move {
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
         let started = Instant::now();
-        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(_stream)) => {
-                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                Some(DetectedServer {
-                    port,
-                    addr,
-                    hint: port_hint(port).map(str::to_owned),
-                    latency_ms,
-                })
+        let (r4, r6) = tokio::join!(
+            tokio::time::timeout(timeout, TcpStream::connect(v4)),
+            tokio::time::timeout(timeout, TcpStream::connect(v6)),
+        );
+        let winner = if matches!(r4, Ok(Ok(_))) {
+            Some(v4)
+        } else if matches!(r6, Ok(Ok(_))) {
+            Some(v6)
+        } else {
+            None
+        };
+        winner.map(|addr| {
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            DetectedServer {
+                port,
+                addr,
+                hint: port_hint(port).map(str::to_owned),
+                latency_ms,
             }
-            _ => None,
-        }
+        })
     });
 
     let mut found: Vec<DetectedServer> = join_all(futures).await.into_iter().flatten().collect();

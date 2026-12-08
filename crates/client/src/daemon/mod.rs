@@ -32,15 +32,9 @@ pub fn daemon_dir() -> Result<PathBuf, String> {
         return Ok(PathBuf::from(config_dir));
     }
 
-    #[cfg(target_os = "linux")]
-    let base = dirs::state_dir()
+    let base = dirs::config_dir()
         .or_else(dirs::data_local_dir)
-        .or_else(dirs::config_dir)
-        .ok_or_else(|| "Unable to determine local state directory.".to_owned())?;
-
-    #[cfg(not(target_os = "linux"))]
-    let base = dirs::data_local_dir()
-        .or_else(dirs::config_dir)
+        .or_else(dirs::state_dir)
         .ok_or_else(|| "Unable to determine local state directory.".to_owned())?;
 
     Ok(base.join("telpora"))
@@ -54,9 +48,26 @@ pub fn socket_path_in(dir: &Path) -> PathBuf {
     {
         if candidate.as_os_str().len() > 96 {
             use sha2::{Digest, Sha256};
-            let hash = hex::encode(Sha256::digest(dir.to_string_lossy().as_bytes()));
+            let user_tag = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_else(|_| "user".to_owned());
+            let mut hasher = Sha256::new();
+            hasher.update(dir.to_string_lossy().as_bytes());
+            hasher.update(b":");
+            hasher.update(user_tag.as_bytes());
+            let hash = hex::encode(hasher.finalize());
             let short = &hash[..12];
-            return PathBuf::from(format!("/tmp/telpora-{short}")).join("telporad.sock");
+            let runtime_base = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(dirs::runtime_dir)
+                .unwrap_or_else(std::env::temp_dir);
+            let subdir = runtime_base.join(format!("telpora-{short}"));
+            let sock = subdir.join("t.sock");
+            if sock.as_os_str().len() <= 96 {
+                return sock;
+            }
+            return PathBuf::from(format!("/tmp/tlp-{short}.sock"));
         }
     }
     candidate
@@ -142,7 +153,7 @@ pub fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), Stri
             .map_err(|e| format!("Failed syncing {}: {e}", tmp_path.display()))?;
         drop(file);
 
-        fs::rename(&tmp_path, path)
+        crate::rename_with_retry(&tmp_path, path)
             .map_err(|e| format!("Failed replacing {}: {e}", path.display()))?;
         Ok(())
     })();

@@ -30,7 +30,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::daemon::client::DaemonClient;
-use crate::profile::CONFIG_DIR_NAME;
 use crate::{Error, Result};
 
 /// Default auto-close TTL (30 minutes) for agent-opened tunnels.
@@ -236,9 +235,7 @@ pub struct McpPortPolicy {
 impl McpPortPolicy {
     /// Returns the default user-level allowlist path outside any project workspace.
     pub fn default_path() -> Result<PathBuf> {
-        let base = dirs::config_dir()
-            .ok_or_else(|| Error::Io(std::io::Error::other("could not resolve OS config dir")))?;
-        Ok(base.join(CONFIG_DIR_NAME).join(ALLOWLIST_FILE_NAME))
+        Ok(crate::resolve_config_dir()?.join(ALLOWLIST_FILE_NAME))
     }
 
     /// Loads the user-level MCP allowlist from `path` (returns empty policy if absent).
@@ -273,18 +270,14 @@ impl McpPortPolicy {
         Ok(())
     }
 
-    /// Saves the user-level allowlist to disk.
+    /// Atomically saves the user-level allowlist to disk.
     pub fn save(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let mut overrides = BTreeMap::new();
         for (port, entry) in &self.entries {
             overrides.insert(port.to_string(), entry.clone());
         }
         let encoded = toml::to_string_pretty(&AllowlistFile { overrides })?;
-        fs::write(&self.path, encoded)?;
-        Ok(())
+        crate::write_config_file_atomic(&self.path, encoded.as_bytes())
     }
 
     /// Records a human-confirmed port override into the user-level allowlist.

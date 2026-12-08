@@ -80,7 +80,7 @@ pub struct OAuthTokenResponse {
 
 impl OAuthTokenResponse {
     #[must_use]
-    pub fn into_bundle(self) -> StoredSecretBundle {
+    pub fn into_bundle(self, client_id: Option<&str>) -> StoredSecretBundle {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -98,6 +98,7 @@ impl OAuthTokenResponse {
             } else {
                 self.token_type
             },
+            client_id: client_id.map(str::to_owned),
         }
     }
 }
@@ -160,6 +161,14 @@ async fn loopback_callback(
     State(state): State<LoopbackState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Html<String> {
+    let returned_state = params.get("state").map(String::as_str).unwrap_or("");
+    if returned_state != state.expected_state {
+        // Do not consume `state.tx` for unrelated or stray requests lacking matching `state`,
+        // so the legitimate browser redirect can still complete the login.
+        let msg = "State verification failed.";
+        return Html(ERROR_HTML.replace("__MESSAGE__", msg));
+    }
+
     let mut tx_guard = state.tx.lock().ok();
     let sender = tx_guard.as_mut().and_then(|g| g.take());
 
@@ -172,15 +181,6 @@ async fn loopback_callback(
             let _ = tx.send(Err(msg.clone()));
         }
         return Html(ERROR_HTML.replace("__MESSAGE__", &html_escape(&msg)));
-    }
-
-    let returned_state = params.get("state").map(String::as_str).unwrap_or("");
-    if returned_state != state.expected_state {
-        let msg = "State verification failed.";
-        if let Some(tx) = sender {
-            let _ = tx.send(Err(msg.to_owned()));
-        }
-        return Html(ERROR_HTML.replace("__MESSAGE__", msg));
     }
 
     let Some(code) = params.get("code").filter(|c| !c.is_empty()).cloned() else {
@@ -269,7 +269,10 @@ where
         pairs.append_pair("client_os", std::env::consts::OS);
     }
 
-    on_authorize_url(auth_url.as_str())?;
+    if let Err(err) = on_authorize_url(auth_url.as_str()) {
+        server_cancel.cancel();
+        return Err(err);
+    }
 
     let code_result = tokio::select! {
         () = cancel.cancelled() => {
@@ -326,7 +329,7 @@ pub async fn exchange_authorization_code(
     }
 
     let parsed: OAuthTokenResponse = serde_json::from_str(&body)?;
-    Ok(parsed.into_bundle())
+    Ok(parsed.into_bundle(Some(client_id)))
 }
 
 /// Refreshes an OAuth 2.1 access token using a rotating `refresh_token` (`POST /oauth/token`).
@@ -361,7 +364,7 @@ pub async fn refresh_oauth_token(
     }
 
     let parsed: OAuthTokenResponse = serde_json::from_str(&body)?;
-    Ok(parsed.into_bundle())
+    Ok(parsed.into_bundle(Some(client_id)))
 }
 
 /// Best-effort RFC 7009 token revocation (`POST /oauth/revoke`) with a short timeout

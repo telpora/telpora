@@ -10,14 +10,18 @@ pub mod commands;
 pub mod state;
 pub mod tray;
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Theme, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use telpora_client::cli_installer::detect_bundled_cli_path;
+use telpora_client::daemon::client::DaemonClient;
+use telpora_client::daemon::daemon_dir;
 use telpora_client::daemon::protocol::DaemonEvent;
 use telpora_client::inspector::InspectorEvent;
 use telpora_client::tunnel::manager::TunnelManagerEvent;
@@ -26,6 +30,97 @@ use crate::state::AppState;
 use crate::tray::{
     TrayMenuState, setup_tray, show_main_window, toggle_tray_popover, update_tray_tunnel_count,
 };
+
+static SUPPORTS_VIBRANCY: AtomicBool = AtomicBool::new(cfg!(target_os = "macos"));
+
+/// Cross-platform UI and OS capability flags reported to the WebView.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlatformInfo {
+    pub os: &'static str,
+    pub supports_vibrancy: bool,
+    pub global_shortcut_supported: bool,
+    pub has_tray_host: bool,
+    pub is_wayland: bool,
+}
+
+#[must_use]
+pub fn is_linux_wayland() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("wayland"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[must_use]
+pub fn has_system_tray_host() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static HAS_TRAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS_TRAY.get_or_init(|| {
+            for svc in [
+                "org.kde.StatusNotifierWatcher",
+                "org.ayatana.StatusNotifierWatcher",
+            ] {
+                if let Ok(out) = std::process::Command::new("gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.DBus",
+                        "--object-path",
+                        "/org/freedesktop/DBus",
+                        "--method",
+                        "org.freedesktop.DBus.NameHasOwner",
+                        svc,
+                    ])
+                    .output()
+                    && out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains("true")
+                {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[must_use]
+pub fn current_platform_info() -> PlatformInfo {
+    let wayland = is_linux_wayland();
+    PlatformInfo {
+        os: std::env::consts::OS,
+        supports_vibrancy: SUPPORTS_VIBRANCY.load(Ordering::Relaxed),
+        global_shortcut_supported: !wayland,
+        has_tray_host: has_system_tray_host(),
+        is_wayland: wayland,
+    }
+}
+
+/// Spawns external `telporad` invisibly and exits (used by Windows logon HKCU Run `--spawn-daemon`).
+pub fn spawn_daemon_headless() {
+    let Ok(dir) = daemon_dir() else {
+        return;
+    };
+    let bundled = detect_bundled_cli_path();
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let _ = rt.block_on(DaemonClient::ensure_running_in(&dir, bundled.as_deref()));
+}
 
 /// Runs the Tauri v2 Desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -45,6 +140,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -63,13 +159,19 @@ pub fn run() {
         )
         .setup(|app| {
             setup_tray(app.handle())?;
-            apply_native_window_effects(app.handle());
+            let initial_theme = app
+                .try_state::<AppState>()
+                .map(|s| s.prefs().theme)
+                .unwrap_or_else(|| "system".to_owned());
+            apply_window_theme_and_effects(app.handle(), &initial_theme);
             setup_window_behaviors(app.handle());
             register_global_shortcut(app.handle());
             spawn_daemon_event_bridge(app.handle().clone());
 
             // Main window starts hidden (`visible: false`) so `--minimized` autostart never flashes.
-            let start_minimized = std::env::args().any(|a| a == "--minimized");
+            // On Linux desktops with no tray watcher (vanilla GNOME), never stay invisible at startup.
+            let start_minimized =
+                std::env::args().any(|a| a == "--minimized") && has_system_tray_host();
             if !start_minimized {
                 show_main_window(app.handle());
             }
@@ -187,6 +289,8 @@ pub fn run() {
             commands::system::reload_decoders,
             commands::system::get_desktop_prefs,
             commands::system::save_desktop_prefs,
+            commands::system::get_platform_info,
+            commands::system::set_window_theme,
             commands::system::get_autostart_enabled,
             commands::system::set_autostart_enabled,
             commands::system::check_cli_update,
@@ -199,10 +303,47 @@ pub fn run() {
         .expect("error while running Telpora Desktop");
 }
 
-fn apply_native_window_effects(app: &AppHandle) {
+/// Normalizes a theme preference string to `"system" | "light" | "dark"`.
+#[must_use]
+pub fn normalize_theme_pref(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    }
+}
+
+/// Applies the selected theme (`system` | `light` | `dark`) and native window surfaces
+/// across both `"main"` and `"tray"` windows, returning the resolved `"light" | "dark"` string.
+pub fn apply_window_theme_and_effects(app: &AppHandle, theme_pref: &str) -> &'static str {
+    let pref = normalize_theme_pref(theme_pref);
+    let tauri_theme = match pref {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    };
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.set_theme(tauri_theme);
+    }
+    if let Some(tray_win) = app.get_webview_window("tray") {
+        let _ = tray_win.set_theme(tauri_theme);
+    }
+
+    let is_dark = match pref {
+        "dark" => true,
+        "light" => false,
+        _ => app
+            .get_webview_window("main")
+            .and_then(|w| w.theme().ok())
+            .map(|t| t == Theme::Dark)
+            .unwrap_or(true),
+    };
+
     #[cfg(target_os = "macos")]
     {
         use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy};
+        SUPPORTS_VIBRANCY.store(true, Ordering::Relaxed);
         if let Some(main_win) = app.get_webview_window("main") {
             let _ = apply_vibrancy(&main_win, NSVisualEffectMaterial::Sidebar, None, None);
         }
@@ -213,48 +354,128 @@ fn apply_native_window_effects(app: &AppHandle) {
 
     #[cfg(target_os = "windows")]
     {
+        use tauri::window::Color;
         use window_vibrancy::{apply_acrylic, apply_mica};
+
         if let Some(main_win) = app.get_webview_window("main") {
-            let _ = apply_mica(&main_win, None);
+            let mica_ok = apply_mica(&main_win, Some(is_dark)).is_ok();
+            SUPPORTS_VIBRANCY.store(mica_ok, Ordering::Relaxed);
+            if !mica_ok {
+                let bg = if is_dark {
+                    Color(16, 16, 16, 255)
+                } else {
+                    Color(249, 249, 249, 255)
+                };
+                let _ = main_win.set_background_color(Some(bg));
+            } else {
+                let _ = main_win.set_background_color(None);
+            }
         }
         if let Some(tray_win) = app.get_webview_window("tray") {
-            let _ = apply_acrylic(&tray_win, Some((18, 18, 18, 235)));
+            let tint = if is_dark {
+                Some((18, 18, 18, 235))
+            } else {
+                Some((248, 248, 246, 238))
+            };
+            if apply_acrylic(&tray_win, tint).is_err() {
+                let bg = if is_dark {
+                    Color(24, 24, 24, 255)
+                } else {
+                    Color(249, 249, 249, 255)
+                };
+                let _ = tray_win.set_background_color(Some(bg));
+            }
         }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        SUPPORTS_VIBRANCY.store(false, Ordering::Relaxed);
         let _ = app;
     }
+
+    let resolved = if is_dark { "dark" } else { "light" };
+    let _ = app.emit(
+        "theme://changed",
+        json!({
+            "preference": pref,
+            "resolved": resolved,
+            "supportsVibrancy": SUPPORTS_VIBRANCY.load(Ordering::Relaxed),
+        }),
+    );
+    resolved
 }
 
 fn setup_window_behaviors(app: &AppHandle) {
-    // Auto-hide the Menu Bar Tray popover when it loses focus, and allow it across macOS Spaces.
+    // Auto-hide the Menu Bar Tray popover when it loses focus (with brief show grace period
+    // for GTK AppIndicator menu teardown & tray click debounce), and allow across macOS Spaces.
     if let Some(tray_win) = app.get_webview_window("tray") {
         #[cfg(target_os = "macos")]
         let _ = tray_win.set_visible_on_all_workspaces(true);
 
         let win_clone = tray_win.clone();
+        let app_handle = app.clone();
         tray_win.on_window_event(move |event| {
             if let WindowEvent::Focused(false) = event {
-                let _ = win_clone.hide();
+                let recently_shown = app_handle
+                    .try_state::<TrayMenuState>()
+                    .and_then(|s| s.last_shown_at.lock().ok().and_then(|g| *g))
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(260));
+                if !recently_shown {
+                    if let Some(s) = app_handle.try_state::<TrayMenuState>()
+                        && let Ok(mut g) = s.last_blur_hidden_at.lock()
+                    {
+                        *g = Some(Instant::now());
+                    }
+                    let _ = win_clone.hide();
+                }
             }
         });
     }
 
-    // Closing the main window hides it to the Menu Bar Tray (tunnels keep running in telporad!).
+    // Closing the main window hides to tray when a tray host exists (or quits UI gracefully
+    // on vanilla GNOME without AppIndicator so the app never becomes unreachable).
+    // Also react to live OS Light/Dark transitions when theme preference is "system".
     if let Some(main_win) = app.get_webview_window("main") {
         let win_clone = main_win.clone();
-        main_win.on_window_event(move |event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = win_clone.hide();
+        let app_handle = app.clone();
+        main_win.on_window_event(move |event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if has_system_tray_host() {
+                    api.prevent_close();
+                    let _ = win_clone.hide();
+                } else {
+                    api.prevent_close();
+                    app_handle.exit(0);
+                }
             }
+            WindowEvent::ThemeChanged(new_theme) => {
+                let pref = app_handle
+                    .try_state::<AppState>()
+                    .map(|s| s.prefs().theme)
+                    .unwrap_or_else(|| "system".to_owned());
+                if normalize_theme_pref(&pref) == "system" {
+                    let is_dark = *new_theme == Theme::Dark;
+                    apply_window_theme_and_effects(&app_handle, "system");
+                    let _ = app_handle.emit(
+                        "theme://changed",
+                        json!({
+                            "preference": "system",
+                            "resolved": if is_dark { "dark" } else { "light" },
+                            "supportsVibrancy": SUPPORTS_VIBRANCY.load(Ordering::Relaxed),
+                        }),
+                    );
+                }
+            }
+            _ => {}
         });
     }
 }
 
 fn register_global_shortcut(app: &AppHandle) {
+    if is_linux_wayland() {
+        return;
+    }
     let shortcut = app
         .try_state::<AppState>()
         .map(|s| s.prefs().global_shortcut)

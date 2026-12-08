@@ -18,6 +18,7 @@ import {
   toast,
 } from "@telpora/ui";
 import { ipc, pickFolderDialog } from "../lib/ipc";
+import { isWindows } from "../lib/platform";
 
 export interface TunnelDrawerProps {
   open: boolean;
@@ -236,7 +237,7 @@ export function TunnelDrawer({
               <div className="space-y-2">
                 <TextInput
                   label="Folder Path"
-                  placeholder="/path/to/dist"
+                  placeholder={isWindows ? "C:\\path\\to\\dist" : "/path/to/dist"}
                   value={target}
                   onChange={setTarget}
                 />

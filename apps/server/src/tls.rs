@@ -101,7 +101,7 @@ impl ManualCertResolver {
     /// Loads initial `cert.pem` + `key.pem` from disk.
     pub fn load(cert_path: PathBuf, key_path: PathBuf) -> Result<Arc<Self>, Error> {
         let key = load_certified_key(&cert_path, &key_path)?;
-        let mtime = file_mtime(&cert_path).or_else(|| file_mtime(&key_path));
+        let mtime = max_mtime(file_mtime(&cert_path), file_mtime(&key_path));
         Ok(Arc::new(Self {
             cert_path,
             key_path,
@@ -113,7 +113,7 @@ impl ManualCertResolver {
     /// Reloads the certificate & private key from disk into the active TLS resolver.
     pub fn reload(&self) -> Result<(), Error> {
         let key = load_certified_key(&self.cert_path, &self.key_path)?;
-        let mtime = file_mtime(&self.cert_path).or_else(|| file_mtime(&self.key_path));
+        let mtime = max_mtime(file_mtime(&self.cert_path), file_mtime(&self.key_path));
         {
             let mut guard = self
                 .current
