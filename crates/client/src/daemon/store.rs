@@ -32,14 +32,14 @@ pub struct PersistedDaemonState {
     pub saved_stacks: Vec<SavedStack>,
     #[serde(default)]
     pub local_presets: Vec<StackPresetRecord>,
-    #[serde(default)]
-    pub cached_remote_presets: HashMap<String, CachedPresetCatalog>,
 }
 
 /// Thread-safe persistent store backing `telporad`.
 pub struct DaemonStateStore {
     path: PathBuf,
+    presets_cache_path: PathBuf,
     state: Mutex<PersistedDaemonState>,
+    preset_cache: Mutex<HashMap<String, CachedPresetCatalog>>,
 }
 
 impl DaemonStateStore {
@@ -51,6 +51,11 @@ impl DaemonStateStore {
     /// Loads daemon state from an explicit path (creating an empty in-memory state if absent).
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, String> {
         let path = path.into();
+        let presets_cache_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("cache")
+            .join("presets.json");
         let state = if path.exists() {
             fs::read_to_string(&path)
                 .ok()
@@ -59,9 +64,21 @@ impl DaemonStateStore {
         } else {
             PersistedDaemonState::default()
         };
+        let preset_cache = if presets_cache_path.exists() {
+            fs::read_to_string(&presets_cache_path)
+                .ok()
+                .and_then(|raw| {
+                    serde_json::from_str::<HashMap<String, CachedPresetCatalog>>(&raw).ok()
+                })
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         Ok(Self {
             path,
+            presets_cache_path,
             state: Mutex::new(state),
+            preset_cache: Mutex::new(preset_cache),
         })
     }
 
@@ -74,6 +91,14 @@ impl DaemonStateStore {
     fn flush_locked(&self, state: &PersistedDaemonState) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
         write_private_file_atomic(&self.path, &bytes)
+    }
+
+    fn flush_preset_cache_locked(
+        &self,
+        cache: &HashMap<String, CachedPresetCatalog>,
+    ) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(cache).map_err(|e| e.to_string())?;
+        write_private_file_atomic(&self.presets_cache_path, &bytes)
     }
 
     /// Hydrates an [`Inspector`] with persisted breakpoints, mocks, and recent traffic entries.
@@ -237,25 +262,23 @@ impl DaemonStateStore {
     /// Returns the cached remote preset catalog for `cache_key` (e.g. `server_url`).
     #[must_use]
     pub fn get_cached_remote_presets(&self, cache_key: &str) -> Option<CachedPresetCatalog> {
-        self.state
+        self.preset_cache
             .lock()
             .ok()
-            .and_then(|g| g.cached_remote_presets.get(cache_key).cloned())
+            .and_then(|g| g.get(cache_key).cloned())
     }
 
-    /// Persists an updated remote preset catalog + `ETag` under `cache_key`.
+    /// Persists an updated remote preset catalog + `ETag` under `cache_key` in `cache/presets.json`.
     pub fn set_cached_remote_presets(
         &self,
         cache_key: impl Into<String>,
         catalog: CachedPresetCatalog,
     ) -> Result<(), String> {
         let mut guard = self
-            .state
+            .preset_cache
             .lock()
-            .map_err(|_| "daemon state lock poisoned".to_owned())?;
-        guard
-            .cached_remote_presets
-            .insert(cache_key.into(), catalog);
-        self.flush_locked(&guard)
+            .map_err(|_| "preset cache lock poisoned".to_owned())?;
+        guard.insert(cache_key.into(), catalog);
+        self.flush_preset_cache_locked(&guard)
     }
 }

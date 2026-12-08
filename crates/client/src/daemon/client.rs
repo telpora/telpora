@@ -22,12 +22,13 @@ use uuid::Uuid;
 use crate::cli_installer::detect_bundled_cli_path;
 use crate::daemon::daemon_dir;
 use crate::daemon::protocol::{
-    CaptureToggleRequest, ConfirmMcpPortRequest, DaemonEvent, DaemonHealthResponse, DaemonMetadata,
-    DecoderSaveRequest, DecoderTestRequest, DetectFolderStackRequest, DiffRequest, ExportResponse,
-    HEADER_DAEMON_TOKEN, LinkStackFileRequest, McpPolicySnapshot, OkResponse,
-    PausedCapturesResponse, ProfileRecord, ProfileSnapshot, ResolveBreakpointRequest,
-    SavePresetRequest, SaveProfileRequest, SaveStackRequest, StackEnvResponse, StopByQueryRequest,
-    StopByQueryResponse,
+    CaptureToggleRequest, CloudUrlResponse, ConfirmMcpPortRequest, DaemonEvent,
+    DaemonHealthResponse, DaemonMetadata, DecoderSaveRequest, DecoderTestRequest,
+    DetectFolderStackRequest, DiffRequest, ExportResponse, HEADER_DAEMON_TOKEN,
+    LinkStackFileRequest, McpPolicySnapshot, OkResponse, PausedCapturesResponse, ProfileRecord,
+    ProfileSnapshot, ProvisionMcpTokenRequest, ResolveBreakpointRequest, SavePresetRequest,
+    SaveProfileRequest, SaveStackRequest, StackEnvResponse, StopByQueryRequest,
+    StopByQueryResponse, SwitchWorkspaceRequest, WorkspacesResponse,
 };
 use crate::decoder::DecoderSummary;
 use crate::detect::services::DiscoveredService;
@@ -328,6 +329,13 @@ impl DaemonClient {
     pub async fn profiles_select(&self, name: &str) -> Result<ProfileSnapshot, String> {
         self.request_json::<(), _>(Method::POST, &format!("/v1/profiles/{name}/select"), None)
             .await
+    }
+
+    pub async fn profiles_logout(&self, name: &str) -> Result<bool, String> {
+        let resp: OkResponse = self
+            .request_json::<(), _>(Method::POST, &format!("/v1/profiles/{name}/logout"), None)
+            .await?;
+        Ok(resp.ok)
     }
 
     pub async fn profiles_delete(&self, name: &str) -> Result<bool, String> {
@@ -779,6 +787,54 @@ impl DaemonClient {
         }
         let resp: OkResponse = self
             .request_json::<(), _>(Method::DELETE, &path, None)
+            .await?;
+        Ok(resp.ok)
+    }
+
+    pub async fn default_cloud_url(&self) -> Result<String, String> {
+        let resp: CloudUrlResponse = self
+            .request_json::<(), _>(Method::GET, "/v1/config/cloud-url", None)
+            .await?;
+        Ok(resp.cloud_url)
+    }
+
+    pub async fn list_workspaces(&self) -> Result<WorkspacesResponse, String> {
+        self.request_json::<(), _>(Method::GET, "/v1/connections/workspaces", None)
+            .await
+    }
+
+    pub async fn switch_workspace(
+        &self,
+        profile: Option<String>,
+        workspace_id: String,
+    ) -> Result<bool, String> {
+        let resp: OkResponse = self
+            .request_json(
+                Method::POST,
+                "/v1/connections/workspace",
+                Some(&SwitchWorkspaceRequest {
+                    profile,
+                    workspace_id,
+                }),
+            )
+            .await?;
+        Ok(resp.ok)
+    }
+
+    pub async fn provision_mcp_token(
+        &self,
+        profile: Option<String>,
+        device_name: Option<String>,
+    ) -> Result<bool, String> {
+        let resp: OkResponse = self
+            .request_json(
+                Method::POST,
+                "/v1/auth/mcp/provision",
+                Some(&ProvisionMcpTokenRequest {
+                    profile,
+                    device_name,
+                }),
+            )
             .await?;
         Ok(resp.ok)
     }

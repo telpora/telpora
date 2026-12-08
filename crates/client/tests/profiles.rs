@@ -1,10 +1,8 @@
-use std::sync::{Arc, Mutex};
-
+use telpora_client::Error;
 use telpora_client::keychain::{
-    ENV_TELPORA_MCP_TOKEN, ENV_TELPORA_TOKEN, FileFallback, Keychain, SecretBackend, TokenSlot,
+    ENV_TELPORA_MCP_TOKEN, ENV_TELPORA_TOKEN, FileFallback, Keychain, TokenSlot,
 };
 use telpora_client::profile::{Profile, ProfileStore};
-use telpora_client::{Error, Result};
 use telpora_protocol::Edition;
 use uuid::Uuid;
 
@@ -167,31 +165,10 @@ fn keychain_isolates_interactive_and_mcp_slots_and_enforces_0600() {
 }
 
 #[test]
-fn env_var_ci_fallback_and_primary_failure_fallback() {
-    struct FailingPrimary(Arc<Mutex<u32>>);
-    impl SecretBackend for FailingPrimary {
-        fn get(&self, _slot: TokenSlot, _token_ref: &str) -> Result<Option<String>> {
-            *self.0.lock().unwrap() += 1;
-            Err(Error::Keychain(
-                "headless linux: no dbus secret service".into(),
-            ))
-        }
-        fn set(&self, _slot: TokenSlot, _token_ref: &str, _token: &str) -> Result<()> {
-            Err(Error::Keychain(
-                "headless linux: no dbus secret service".into(),
-            ))
-        }
-        fn delete(&self, _slot: TokenSlot, _token_ref: &str) -> Result<()> {
-            Ok(())
-        }
-    }
-
+fn env_var_ci_fallback_and_slot_isolation() {
     let dir = tempfile::tempdir().unwrap();
-    let fallback = FileFallback::new(dir.path().join("credentials.toml"));
-    let attempts = Arc::new(Mutex::new(0));
-    let kc = Keychain::with_backends(
-        Some(Box::new(FailingPrimary(Arc::clone(&attempts)))),
-        fallback,
+    let kc = Keychain::with_backend(
+        Box::new(FileFallback::new(dir.path().join("credentials.toml"))),
         true,
     );
 
@@ -204,14 +181,13 @@ fn env_var_ci_fallback_and_primary_failure_fallback() {
     )
     .unwrap();
 
-    // When primary & file are empty, TELPORA_TOKEN resolves for Interactive (`tlp_ci_`).
+    // When file store is empty, TELPORA_TOKEN resolves for Interactive (`tlp_ci_`).
     let tok = kc
         .resolve_token_with_env(&cloud, TokenSlot::Interactive, |k| {
             (k == ENV_TELPORA_TOKEN).then(|| "tlp_ci_pipeline_xyz".into())
         })
         .unwrap();
     assert_eq!(tok.as_deref(), Some("tlp_ci_pipeline_xyz"));
-    assert!(*attempts.lock().unwrap() >= 1);
 
     // TELPORA_TOKEN MUST NEVER leak into TokenSlot::Mcp!
     let mcp_tok = kc
@@ -229,11 +205,11 @@ fn env_var_ci_fallback_and_primary_failure_fallback() {
         .unwrap();
     assert_eq!(mcp_ok.as_deref(), Some("tlp_mcp_headless_ok"));
 
-    // Storing when primary fails automatically falls back to `0600` file.
-    kc.store_token(&cloud, TokenSlot::Interactive, "tlp_usr_fallback_saved")
+    // Persisted `0600` file takes precedence over env vars.
+    kc.store_token(&cloud, TokenSlot::Interactive, "tlp_usr_file_saved")
         .unwrap();
     let loaded = kc
         .resolve_token(&cloud, TokenSlot::Interactive, "https://api.cloud.example")
         .unwrap();
-    assert_eq!(loaded.as_deref(), Some("tlp_usr_fallback_saved"));
+    assert_eq!(loaded.as_deref(), Some("tlp_usr_file_saved"));
 }

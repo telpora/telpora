@@ -15,7 +15,6 @@ use crate::{Error, Result};
 pub struct RegionInfo {
     pub slug: String,
     pub name: String,
-    #[serde(alias = "edge_url")]
     pub ws_url: String,
     #[serde(default)]
     pub probe_url: String,
@@ -150,10 +149,15 @@ impl DiscoveryClient {
     /// Authenticated `GET /api/v1/whoami` using strict `Authorization: Bearer <token>` header.
     ///
     /// Refuses to transmit the token if `target_url` does not match `profile.server_url`.
+    /// When `profile.workspace_id` is set, sends `X-Telpora-Workspace` to select the Cloud workspace.
     pub async fn whoami(&self, profile: &Profile, token: &str) -> Result<Whoami> {
         let url = format!("{}/api/v1/whoami", profile.server_url);
         profile.validate_target_url(&url)?;
-        let resp = self.http.get(&url).bearer_auth(token).send().await?;
+        let mut req = self.http.get(&url).bearer_auth(token);
+        if let Some(ws_id) = profile.workspace_id {
+            req = req.header("x-telpora-workspace", ws_id.to_string());
+        }
+        let resp = req.send().await?;
         parse_json_response(resp).await
     }
 

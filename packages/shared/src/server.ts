@@ -121,6 +121,8 @@ export type TokenScope =
 export interface ApiToken {
   id: string;
   name: string;
+  kind?: "device" | "manual";
+  device_name?: string | null;
   prefix: TokenPrefix | string;
   scopes: string[];
   expires_at: number | null;

@@ -23,13 +23,16 @@ use uuid::Uuid;
 use crate::api_client::{ControlPlaneApi, PresetCatalogFetch};
 use crate::daemon::client::DaemonClient;
 use crate::daemon::protocol::{
-    CaptureToggleRequest, ConfirmMcpPortRequest, DaemonEvent, DaemonHealthResponse, DaemonMetadata,
-    DecoderSaveRequest, DecoderTestRequest, DeletePresetQuery, DetectFolderStackRequest,
-    DiffRequest, ExportResponse, HEADER_DAEMON_TOKEN, LinkStackFileRequest, ListPresetsQuery,
-    McpPolicySnapshot, McpPortOverrideView, OkResponse, PausedCapturesResponse, ProfileRecord,
-    ProfileSnapshot, ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest,
-    SaveStackRequest, StackEnvResponse, StopByQueryRequest, StopByQueryResponse,
+    CaptureToggleRequest, CloudUrlResponse, ConfirmMcpPortRequest, ConnectionAuthState,
+    DaemonEvent, DaemonHealthResponse, DaemonMetadata, DecoderSaveRequest, DecoderTestRequest,
+    DeletePresetQuery, DetectFolderStackRequest, DiffRequest, ExportResponse, HEADER_DAEMON_TOKEN,
+    LinkStackFileRequest, ListPresetsQuery, McpPolicySnapshot, McpPortOverrideView, OkResponse,
+    PausedCapturesResponse, ProfileRecord, ProfileSnapshot, ProvisionMcpTokenRequest,
+    ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest, SaveStackRequest,
+    StackEnvResponse, StopByQueryRequest, StopByQueryResponse, SwitchWorkspaceRequest,
+    WorkspacesResponse,
 };
+use crate::daemon::refresh::{TokenRefreshCoordinator, TokenResolveError};
 use crate::daemon::store::DaemonStateStore;
 use crate::daemon::{
     append_log_to, daemon_dir, ensure_private_dir, generate_hex_secret, load_or_create_oob_secret,
@@ -52,6 +55,7 @@ use crate::mcp::{
     DEFAULT_MCP_TUNNEL_TTL_SECS, HARD_BLOCKED_PORTS, McpPortPolicy, PortAllowlistEntry,
     is_hard_blocked_port,
 };
+use crate::oauth::default_cloud_url;
 use crate::profile::{Profile, ProfileStore};
 use crate::stacks::{
     CachedPresetCatalog, PresetScope, SavedStack, StackPresetRecord, detect_project_stack,
@@ -73,7 +77,6 @@ pub struct DaemonStartOptions {
     pub credentials_path: Option<PathBuf>,
     pub allowlist_path: Option<PathBuf>,
     pub custom_decoders_dir: Option<PathBuf>,
-    pub use_os_keychain: bool,
     pub enable_inspector: bool,
     pub inspector_port: u16,
     /// Optional SPA router merged onto the Local Web Inspector HTTP listener (used by `apps/cli`).
@@ -88,7 +91,6 @@ impl Default for DaemonStartOptions {
             credentials_path: None,
             allowlist_path: None,
             custom_decoders_dir: None,
-            use_os_keychain: true,
             enable_inspector: true,
             inspector_port: DEFAULT_INSPECTOR_PORT,
             inspector_spa_router: None,
@@ -101,6 +103,7 @@ pub struct DaemonRuntime {
     pub inspector: Inspector,
     pub tunnels: TunnelManager,
     pub store: Arc<DaemonStateStore>,
+    pub refresh: Arc<TokenRefreshCoordinator>,
     pub auth_token: String,
     pub inspector_url: Option<String>,
     pub log_path: PathBuf,
@@ -110,7 +113,6 @@ pub struct DaemonRuntime {
     pub allowlist_path: PathBuf,
     pub custom_decoders_dir: PathBuf,
     pub oob_secret: Vec<u8>,
-    pub use_os_keychain: bool,
     pub events_tx: broadcast::Sender<DaemonEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     started_at_ms: i64,
@@ -149,12 +151,7 @@ impl DaemonRuntime {
     }
 
     fn keychain(&self) -> Keychain {
-        if self.use_os_keychain {
-            Keychain::default_system()
-                .unwrap_or_else(|_| Keychain::file_only(&self.credentials_path))
-        } else {
-            Keychain::file_only(&self.credentials_path)
-        }
+        Keychain::with_backend(Box::new(FileFallback::new(&self.credentials_path)), true)
     }
 
     fn build_profile_records(&self, store: &ProfileStore) -> Vec<ProfileRecord> {
@@ -254,7 +251,9 @@ impl DaemonServerHandle {
         let store = Arc::new(DaemonStateStore::load(&state_path)?);
         store.hydrate_inspector(&inspector);
 
-        let tunnels = TunnelManager::new(
+        let refresh = Arc::new(TokenRefreshCoordinator::new());
+
+        let tunnels = TunnelManager::with_refresh(
             inspector.clone(),
             TunnelManagerPaths {
                 profiles_path: profiles_path.clone(),
@@ -262,8 +261,8 @@ impl DaemonServerHandle {
                 allowlist_path: allowlist_path.clone(),
                 oob_secret: oob_secret.clone(),
                 vite_journal_path,
-                use_os_keychain: options.use_os_keychain,
             },
+            Arc::clone(&refresh),
         );
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -315,6 +314,7 @@ impl DaemonServerHandle {
             inspector: inspector.clone(),
             tunnels: tunnels.clone(),
             store,
+            refresh,
             auth_token: auth_token.clone(),
             inspector_url: inspector_url.clone(),
             log_path: log_path.clone(),
@@ -324,7 +324,6 @@ impl DaemonServerHandle {
             allowlist_path,
             custom_decoders_dir,
             oob_secret,
-            use_os_keychain: options.use_os_keychain,
             events_tx: events_tx.clone(),
             shutdown_tx,
             started_at_ms,
@@ -567,13 +566,24 @@ fn build_daemon_router(runtime: Arc<DaemonRuntime>) -> Router {
         .route("/v1/health", get(api_health))
         .route("/v1/shutdown", post(api_shutdown))
         .route("/v1/events", get(api_events_ws))
-        // Profiles
+        // Profiles & Connections (D22)
+        .route("/v1/config/cloud-url", get(api_config_cloud_url))
+        .route(
+            "/v1/connections/workspaces",
+            get(api_connections_workspaces),
+        )
+        .route(
+            "/v1/connections/workspace",
+            post(api_connections_switch_workspace),
+        )
+        .route("/v1/auth/mcp/provision", post(api_auth_provision_mcp))
         .route(
             "/v1/profiles",
             get(api_profiles_list).post(api_profiles_save),
         )
         .route("/v1/profiles/active", get(api_profiles_active))
         .route("/v1/profiles/{name}/select", post(api_profiles_select))
+        .route("/v1/profiles/{name}/logout", post(api_profiles_logout))
         .route("/v1/profiles/{name}", delete(api_profiles_delete))
         // Tunnels
         .route("/v1/tunnels", get(api_tunnels_list))
@@ -715,6 +725,127 @@ async fn api_profiles_list(State(rt): State<Arc<DaemonRuntime>>) -> Response {
     }
 }
 
+async fn api_config_cloud_url() -> Json<CloudUrlResponse> {
+    Json(CloudUrlResponse {
+        cloud_url: default_cloud_url(),
+    })
+}
+
+async fn api_connections_workspaces(State(rt): State<Arc<DaemonRuntime>>) -> Response {
+    let store = match ProfileStore::load(&rt.profiles_path) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let profile = match store.resolve(None) {
+        Ok(p) => p.clone(),
+        Err(e) => return err_json(StatusCode::NOT_FOUND, e.to_string()),
+    };
+    if profile.edition != telpora_protocol::Edition::Cloud {
+        return Json(WorkspacesResponse {
+            workspaces: Vec::new(),
+            active_workspace_id: None,
+        })
+        .into_response();
+    }
+    let kc = rt.keychain();
+    let token = match rt
+        .refresh
+        .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => return err_json(StatusCode::UNAUTHORIZED, e.to_string()),
+    };
+    let api = ControlPlaneApi::new(&profile.server_url, token).with_workspace(profile.workspace_id);
+    match api.list_workspaces().await {
+        Ok(workspaces) => Json(WorkspacesResponse {
+            workspaces,
+            active_workspace_id: profile.workspace_id.map(|u| u.to_string()),
+        })
+        .into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn api_connections_switch_workspace(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<SwitchWorkspaceRequest>,
+) -> Response {
+    let ws_uuid = match Uuid::parse_str(req.workspace_id.trim()) {
+        Ok(u) => u,
+        Err(e) => {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                format!("invalid workspace_id: {e}"),
+            );
+        }
+    };
+    let mut store = match ProfileStore::load(&rt.profiles_path) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut profile = match store.resolve(req.profile.as_deref()) {
+        Ok(p) => p.clone(),
+        Err(e) => return err_json(StatusCode::NOT_FOUND, e.to_string()),
+    };
+    profile.workspace_id = Some(ws_uuid);
+    let name = profile.name.clone();
+    if let Err(e) = store.upsert(profile).and_then(|()| store.save()) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let _ = rt.events_tx.send(DaemonEvent::ProfileChanged {
+        active_profile: Some(name),
+    });
+    Json(OkResponse { ok: true }).into_response()
+}
+
+async fn api_auth_provision_mcp(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<ProvisionMcpTokenRequest>,
+) -> Response {
+    let store = match ProfileStore::load(&rt.profiles_path) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let profile = match store.resolve(req.profile.as_deref()) {
+        Ok(p) => p.clone(),
+        Err(e) => return err_json(StatusCode::NOT_FOUND, e.to_string()),
+    };
+    let kc = rt.keychain();
+    let token = match rt
+        .refresh
+        .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => return err_json(StatusCode::UNAUTHORIZED, e.to_string()),
+    };
+
+    if profile.edition == telpora_protocol::Edition::Server {
+        // Self-hosted single-owner server uses the same `tlp_srv_` credential stored into the isolated MCP slot.
+        if let Err(e) = kc.store_token(&profile, TokenSlot::Mcp, &token) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        let _ = rt.events_tx.send(DaemonEvent::ProfileChanged {
+            active_profile: Some(profile.name),
+        });
+        return Json(OkResponse { ok: true }).into_response();
+    }
+
+    let api = ControlPlaneApi::new(&profile.server_url, token).with_workspace(profile.workspace_id);
+    let provisioned = match api.provision_mcp_token(req.device_name.as_deref()).await {
+        Ok(p) => p,
+        Err(e) => return err_json(StatusCode::BAD_GATEWAY, e),
+    };
+    if let Err(e) = kc.store_token(&profile, TokenSlot::Mcp, &provisioned.token) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let _ = rt.events_tx.send(DaemonEvent::ProfileChanged {
+        active_profile: Some(profile.name),
+    });
+    Json(OkResponse { ok: true }).into_response()
+}
+
 async fn api_profiles_active(State(rt): State<Arc<DaemonRuntime>>) -> Response {
     let store = match ProfileStore::load(&rt.profiles_path) {
         Ok(s) => s,
@@ -739,6 +870,7 @@ async fn api_profiles_active(State(rt): State<Arc<DaemonRuntime>>) -> Response {
             interactive_token_configured: false,
             mcp_token_configured: false,
         });
+    let mcp_configured = record.mcp_token_configured;
 
     let Ok(disco) = DiscoveryClient::new() else {
         return err_json(
@@ -746,31 +878,136 @@ async fn api_profiles_active(State(rt): State<Arc<DaemonRuntime>>) -> Response {
             "failed initializing discovery HTTP client".into(),
         );
     };
-    match disco.capabilities(&profile.server_url).await {
-        Ok(caps) => {
-            let token = rt
-                .keychain()
-                .resolve_token(&profile, TokenSlot::Interactive, &profile.server_url)
-                .ok()
-                .flatten();
-            let whoami = if let Some(tok) = token {
-                disco.whoami(&profile, &tok).await.ok()
-            } else {
-                None
-            };
-            Json(ProfileSnapshot {
+
+    let kc = rt.keychain();
+    let token_res = rt
+        .refresh
+        .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
+        .await;
+
+    let token = match token_res {
+        Ok(t) => t,
+        Err(TokenResolveError::Missing) => {
+            let caps = disco.capabilities(&profile.server_url).await.ok();
+            let reachable = caps.is_some();
+            return Json(ProfileSnapshot {
                 profile: record,
-                capabilities: Some(caps),
-                whoami,
-                reachable: true,
+                auth_state: ConnectionAuthState::Unauthenticated,
+                capabilities: caps,
+                whoami: None,
+                workspaces: Vec::new(),
+                active_workspace: None,
+                mcp_configured,
+                reachable,
                 error: None,
             })
-            .into_response()
+            .into_response();
         }
+        Err(TokenResolveError::ReauthRequired(reason)) => {
+            let caps = disco.capabilities(&profile.server_url).await.ok();
+            let reachable = caps.is_some();
+            return Json(ProfileSnapshot {
+                profile: record,
+                auth_state: ConnectionAuthState::NeedsReauth,
+                capabilities: caps,
+                whoami: None,
+                workspaces: Vec::new(),
+                active_workspace: None,
+                mcp_configured,
+                reachable,
+                error: Some(reason),
+            })
+            .into_response();
+        }
+        Err(TokenResolveError::Network(reason)) | Err(TokenResolveError::Other(reason)) => {
+            return Json(ProfileSnapshot {
+                profile: record,
+                auth_state: ConnectionAuthState::Offline,
+                capabilities: None,
+                whoami: None,
+                workspaces: Vec::new(),
+                active_workspace: None,
+                mcp_configured,
+                reachable: false,
+                error: Some(reason),
+            })
+            .into_response();
+        }
+    };
+
+    match disco.capabilities(&profile.server_url).await {
+        Ok(caps) => match disco.whoami(&profile, &token).await {
+            Ok(whoami) => {
+                rt.refresh.clear_reauth(&profile.name);
+                let workspaces = if profile.edition == telpora_protocol::Edition::Cloud {
+                    ControlPlaneApi::new(&profile.server_url, &token)
+                        .with_workspace(profile.workspace_id)
+                        .list_workspaces()
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let target_ws_id = profile
+                    .workspace_id
+                    .map(|u| u.to_string())
+                    .or_else(|| whoami.workspace_id.map(|u| u.to_string()));
+                let active_workspace = target_ws_id
+                    .as_deref()
+                    .and_then(|id| workspaces.iter().find(|w| w.id == id).cloned())
+                    .or_else(|| workspaces.first().cloned());
+
+                Json(ProfileSnapshot {
+                    profile: record,
+                    auth_state: ConnectionAuthState::Authenticated,
+                    capabilities: Some(caps),
+                    whoami: Some(whoami),
+                    workspaces,
+                    active_workspace,
+                    mcp_configured,
+                    reachable: true,
+                    error: None,
+                })
+                .into_response()
+            }
+            Err(crate::Error::ServerResponse { status: 401, .. }) => {
+                let reason = "Session expired or revoked — please sign in again.".to_owned();
+                rt.refresh
+                    .mark_reauth_required(&profile.name, reason.clone());
+                Json(ProfileSnapshot {
+                    profile: record,
+                    auth_state: ConnectionAuthState::NeedsReauth,
+                    capabilities: Some(caps),
+                    whoami: None,
+                    workspaces: Vec::new(),
+                    active_workspace: None,
+                    mcp_configured,
+                    reachable: true,
+                    error: Some(reason),
+                })
+                .into_response()
+            }
+            Err(e) => Json(ProfileSnapshot {
+                profile: record,
+                auth_state: ConnectionAuthState::Offline,
+                capabilities: Some(caps),
+                whoami: None,
+                workspaces: Vec::new(),
+                active_workspace: None,
+                mcp_configured,
+                reachable: true,
+                error: Some(e.to_string()),
+            })
+            .into_response(),
+        },
         Err(e) => Json(ProfileSnapshot {
             profile: record,
+            auth_state: ConnectionAuthState::Offline,
             capabilities: None,
             whoami: None,
+            workspaces: Vec::new(),
+            active_workspace: None,
+            mcp_configured,
             reachable: false,
             error: Some(e.to_string()),
         })
@@ -853,6 +1090,50 @@ async fn api_profiles_select(
         active_profile: Some(name),
     });
     api_profiles_active(State(rt)).await
+}
+
+async fn api_profiles_logout(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let mut store = match ProfileStore::load(&rt.profiles_path) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let Some(profile) = store.get(&name).cloned() else {
+        return err_json(StatusCode::NOT_FOUND, format!("profile '{name}' not found"));
+    };
+
+    // 1. Stop any active tunnels belonging to this connection.
+    rt.tunnels.stop_by_profile(&profile.name);
+
+    // 2. Best-effort RFC 7009 revocation on the server for interactive & MCP tokens.
+    let kc = rt.keychain();
+    if let Ok(Some(bundle)) = kc.resolve_bundle(&profile, &profile.server_url) {
+        let revoke_target = bundle
+            .refresh_token
+            .as_deref()
+            .unwrap_or(&bundle.access_token);
+        crate::oauth::revoke_oauth_token(&profile.server_url, revoke_target).await;
+    }
+    if let Ok(Some(mcp_tok)) = kc.resolve_token(&profile, TokenSlot::Mcp, &profile.server_url) {
+        crate::oauth::revoke_oauth_token(&profile.server_url, &mcp_tok).await;
+    }
+
+    // 3. Clear local credentials, refresh state, and profile entry.
+    rt.refresh.clear_reauth(&profile.name);
+    let _ = kc.delete_token(&profile, TokenSlot::Interactive);
+    let _ = kc.delete_token(&profile, TokenSlot::Mcp);
+    store.remove(&profile.name);
+    if let Err(e) = store.save() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let _ = rt.events_tx.send(DaemonEvent::ProfileChanged {
+        active_profile: store.active_name().map(str::to_owned),
+    });
+    Json(OkResponse { ok: true }).into_response()
 }
 
 async fn api_profiles_delete(

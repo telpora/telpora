@@ -58,6 +58,12 @@ impl Default for ReconnectPolicy {
     }
 }
 
+/// Async callback invoked on initial connect and every reconnect to supply a fresh
+/// Bearer token (e.g. via [`crate::daemon::refresh::TokenRefreshCoordinator`]).
+pub type TokenProvider = Arc<
+    dyn Fn() -> Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>> + Send + Sync,
+>;
+
 /// Configuration for opening a Telpora tunnel session.
 #[derive(Clone)]
 pub struct TunnelConfig {
@@ -65,6 +71,10 @@ pub struct TunnelConfig {
     pub edge_ws_url: String,
     /// Bearer API token sent strictly via `Authorization: Bearer <token>` header.
     pub token: String,
+    /// Optional dynamic token provider used on reconnects to silently refresh OAuth tokens.
+    pub token_provider: Option<TokenProvider>,
+    /// Optional Telpora Cloud workspace ID sent via `X-Telpora-Workspace`.
+    pub workspace_id: Option<Uuid>,
     /// Client version string reported in `ControlFrame::Hello`.
     pub client_version: String,
     /// Optional region slug requested by the client.
@@ -287,10 +297,22 @@ async fn establish_session(
         .as_str()
         .into_client_request()
         .map_err(|e| Error::InvalidUrl(e.to_string()))?;
-    let auth_val = format!("Bearer {}", config.token)
+    let active_token = if let Some(provider) = &config.token_provider {
+        provider().await?
+    } else {
+        config.token.clone()
+    };
+    let auth_val = format!("Bearer {active_token}")
         .parse()
         .map_err(|e: http::header::InvalidHeaderValue| Error::Tunnel(e.to_string()))?;
     request.headers_mut().insert("authorization", auth_val);
+    if let Some(ws_id) = config.workspace_id {
+        let ws_val = ws_id
+            .to_string()
+            .parse()
+            .map_err(|e: http::header::InvalidHeaderValue| Error::Tunnel(e.to_string()))?;
+        request.headers_mut().insert("x-telpora-workspace", ws_val);
+    }
 
     let (ws, _resp) = tokio_tungstenite::connect_async(request)
         .await

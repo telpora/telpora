@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod protocol;
+pub mod refresh;
 pub mod server;
 pub mod service;
 pub mod store;

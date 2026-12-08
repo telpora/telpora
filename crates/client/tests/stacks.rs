@@ -250,7 +250,6 @@ async fn daemon_manages_multiple_stacks_presets_and_remote_etag_cache() {
         credentials_path: Some(tmp.path().join("creds.json")),
         allowlist_path: Some(tmp.path().join("allowlist.toml")),
         custom_decoders_dir: Some(tmp.path().join("decoders")),
-        use_os_keychain: false,
         enable_inspector: false,
         ..DaemonStartOptions::default()
     })

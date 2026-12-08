@@ -107,17 +107,20 @@ pub fn run() {
             commands::stacks::list_presets,
             commands::stacks::save_preset,
             commands::stacks::delete_preset,
-            // Profiles & Auth
+            // Profiles & Auth (D22 OAuth 2.1 + Workspaces)
+            commands::profiles::get_default_cloud_url,
+            commands::profiles::login_with_browser,
+            commands::profiles::cancel_browser_login,
+            commands::profiles::connect_with_token,
+            commands::profiles::list_workspaces,
+            commands::profiles::switch_workspace,
+            commands::profiles::provision_mcp_token,
             commands::profiles::list_profiles,
             commands::profiles::get_active_profile,
-            commands::profiles::save_profile,
             commands::profiles::select_profile,
+            commands::profiles::logout_profile,
             commands::profiles::delete_profile,
-            commands::profiles::store_profile_token,
             commands::profiles::delete_profile_token,
-            commands::profiles::get_profile_token_masked,
-            commands::profiles::start_device_login,
-            commands::profiles::poll_device_login,
             // Cloud & Server Resources
             commands::cloud::list_regions,
             commands::cloud::list_subdomains,
@@ -157,7 +160,8 @@ pub fn run() {
             commands::system::get_daemon_service_status,
             commands::system::install_daemon_service,
             commands::system::uninstall_daemon_service,
-            commands::system::read_daemon_logs,
+            commands::system::open_logs_folder,
+            commands::system::build_diagnostics_bundle,
             commands::system::get_cli_install_status,
             commands::system::install_cli_to_path,
             commands::system::uninstall_cli_from_path,
@@ -184,6 +188,9 @@ fn apply_native_window_effects(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
         use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy};
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = apply_vibrancy(&main_win, NSVisualEffectMaterial::Sidebar, None, None);
+        }
         if let Some(tray_win) = app.get_webview_window("tray") {
             let _ = apply_vibrancy(&tray_win, NSVisualEffectMaterial::Popover, None, Some(16.0));
         }
@@ -191,7 +198,10 @@ fn apply_native_window_effects(app: &AppHandle) {
 
     #[cfg(target_os = "windows")]
     {
-        use window_vibrancy::apply_acrylic;
+        use window_vibrancy::{apply_acrylic, apply_mica};
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = apply_mica(&main_win, None);
+        }
         if let Some(tray_win) = app.get_webview_window("tray") {
             let _ = apply_acrylic(&tray_win, Some((18, 18, 18, 235)));
         }

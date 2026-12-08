@@ -97,12 +97,32 @@ export interface ProfileRecord {
   mcp_token_configured: boolean;
 }
 
+export type ConnectionAuthState =
+  | "authenticated"
+  | "offline"
+  | "needs_reauth"
+  | "unauthenticated";
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  plan: string;
+  role: string;
+  is_personal: boolean;
+  require_two_factor: boolean;
+}
+
 export interface ProfileSnapshot {
   profile: ProfileRecord;
   capabilities?: Capabilities | null;
   whoami?: Whoami | null;
   reachable: boolean;
   error?: string | null;
+  auth_state?: ConnectionAuthState;
+  workspaces?: WorkspaceSummary[];
+  active_workspace?: WorkspaceSummary | null;
+  mcp_configured?: boolean;
 }
 
 export interface BreakpointRule {

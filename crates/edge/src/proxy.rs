@@ -325,6 +325,10 @@ async fn handle_ws_connect<S: Store, C: Client, F: Fallback>(
     };
 
     let token = token.to_owned();
+    let workspace_id = headers
+        .get("x-telpora-workspace")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok());
     let client_ip = extensions
         .get::<ClientIp>()
         .map(|ClientIp(ip)| ip.to_string())
@@ -336,7 +340,7 @@ async fn handle_ws_connect<S: Store, C: Client, F: Fallback>(
         .unwrap_or_else(|| IpAddr::V4(Ipv4Addr::LOCALHOST).to_string());
 
     ws.on_upgrade(move |socket| async move {
-        if let Err(err) = run_tunnel_session(proxy, socket, token, client_ip).await {
+        if let Err(err) = run_tunnel_session(proxy, socket, token, workspace_id, client_ip).await {
             debug!(error = %err, "tunnel session terminated");
         }
     })
@@ -346,6 +350,7 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
     proxy: Proxy<S, C, F>,
     socket: axum::extract::ws::WebSocket,
     token: String,
+    workspace_id: Option<uuid::Uuid>,
     client_ip: String,
 ) -> Result<(), crate::Error> {
     let io = WsIo::new(socket);
@@ -413,6 +418,7 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
                     reconnect_token,
                     routes,
                     client_ip,
+                    workspace_id,
                 },
             )
             .await?
@@ -430,6 +436,7 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
                 reconnect_token,
                 routes,
                 client_ip,
+                workspace_id,
             },
         )
         .await?

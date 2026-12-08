@@ -110,6 +110,8 @@ async fn real_wss_yamux_tunnel_forwards_http_and_captures_in_inspector() {
     let bad_cfg = TunnelConfig {
         edge_ws_url: format!("ws://{edge_addr}{CONNECT_PATH}?token=tlp_srv_leak"),
         token: "tlp_srv_test_123".into(),
+        token_provider: None,
+        workspace_id: None,
         client_version: "0.1.0".into(),
         requested_region: None,
         routes: vec![],
@@ -128,6 +130,8 @@ async fn real_wss_yamux_tunnel_forwards_http_and_captures_in_inspector() {
     let handle = connect(TunnelConfig {
         edge_ws_url: format!("ws://{edge_addr}{CONNECT_PATH}"),
         token: "tlp_srv_test_123".into(),
+        token_provider: None,
+        workspace_id: None,
         client_version: "0.1.0".into(),
         requested_region: None,
         routes: vec![RouteRequest {

@@ -417,6 +417,8 @@ async fn tool_start_tunnel(state: &Arc<McpState>, args: Value) -> Result<Value, 
     let handle = connect(TunnelConfig {
         edge_ws_url: ws_url,
         token,
+        token_provider: None,
+        workspace_id: state.config.profile.workspace_id,
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
         requested_region: state.config.profile.default_region.clone(),
         routes: vec![RouteRequest {

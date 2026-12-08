@@ -138,7 +138,6 @@ async fn cli_commands_drive_live_daemon_profiles_policy_inspector_and_shutdown()
         credentials_path: Some(cfg.join("credentials.toml")),
         allowlist_path: Some(cfg.join("mcp-allowlist.toml")),
         custom_decoders_dir: Some(cfg.join("decoders")),
-        use_os_keychain: false,
         enable_inspector: true,
         inspector_port: 0,
         inspector_spa_router: Some(inspector_spa_router()),

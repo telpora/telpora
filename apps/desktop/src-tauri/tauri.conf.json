@@ -21,12 +21,16 @@
         "minHeight": 720,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "trafficLightPosition": { "x": 16, "y": 25 },
+        "transparent": true,
+        "trafficLightPosition": {
+          "x": 16,
+          "y": 25
+        },
         "dragDropEnabled": true
       },
       {
         "label": "tray",
-        "title": "Telpora Quick Bar",
+        "title": "Telpora",
         "url": "tray.html",
         "width": 384,
         "height": 564,
@@ -47,7 +51,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": ["binaries/telpora"],
+    "externalBin": [
+      "binaries/telpora"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

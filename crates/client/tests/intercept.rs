@@ -163,6 +163,8 @@ async fn forwarder_enforces_path_routes_mocks_breakpoints_diff_and_7_exporters()
         TunnelConfig {
             edge_ws_url: format!("ws://{edge_addr}{CONNECT_PATH}"),
             token: "tlp_srv_intercept".into(),
+            token_provider: None,
+            workspace_id: None,
             client_version: "0.1.0".into(),
             requested_region: None,
             routes: vec![RouteRequest {
@@ -495,6 +497,8 @@ async fn proxy_forwards_forwarded_headers_rewrites_local_redirects_cookies_and_w
         TunnelConfig {
             edge_ws_url: format!("ws://{edge_addr}{CONNECT_PATH}"),
             token: "tlp_srv_rewrite".into(),
+            token_provider: None,
+            workspace_id: None,
             client_version: "0.1.0".into(),
             requested_region: None,
             routes: vec![RouteRequest {

@@ -160,6 +160,7 @@ impl App {
             auth: self.auth.clone(),
             bridge: Arc::clone(&self.bridge),
             pool: self.pool.clone(),
+            pending_oauth_codes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };
         routes::build_router(state, self.proxy.clone())
     }

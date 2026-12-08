@@ -13,6 +13,7 @@ pub mod discovery;
 pub mod inspector;
 pub mod keychain;
 pub mod mcp;
+pub mod oauth;
 pub mod profile;
 pub mod stacks;
 pub mod static_server;

@@ -57,6 +57,10 @@ pub fn build_router(state: ApiState, proxy: Proxy<Memory, Bridge, DefaultFallbac
         .route("/api/v1/whoami", get(api::whoami))
         .route("/api/v1/auth/device/code", post(api::device_code))
         .route("/api/v1/auth/device/poll", post(api::device_poll))
+        // OAuth 2.1 + PKCE loopback auth for Desktop & CLI
+        .route("/oauth/authorize", get(api::oauth_authorize_redirect))
+        .route("/oauth/token", post(api::oauth_token))
+        .route("/oauth/revoke", post(api::oauth_revoke))
         // Internal Caddy/reverse-proxy TLS check
         .route("/internal/tls", get(api::internal_tls))
         // Panel auth & status
@@ -105,10 +109,11 @@ pub fn build_router(state: ApiState, proxy: Proxy<Memory, Bridge, DefaultFallbac
             get(api::list_tokens).post(api::create_token),
         )
         .route("/panel/api/tokens/{id}", delete(api::revoke_token))
-        // Device code approval
+        // Device code & OAuth PKCE approval
         .route("/panel/api/device", get(api::list_device_codes))
         .route("/panel/api/device/approve", post(api::approve_device))
         .route("/panel/api/device/deny", post(api::deny_device))
+        .route("/panel/api/oauth/approve", post(api::approve_oauth))
         // Settings
         .route(
             "/panel/api/settings",

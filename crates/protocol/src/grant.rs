@@ -201,6 +201,8 @@ pub struct AuthRequest {
     pub reconnect_token: Option<String>,
     pub routes: Vec<RouteRequest>,
     pub client_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<Uuid>,
 }
 
 /// Live route ownership state stored by `Store` (`Memory` or `Redis`).

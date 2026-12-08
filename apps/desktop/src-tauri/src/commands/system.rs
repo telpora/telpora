@@ -7,6 +7,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
+use tauri_plugin_opener::OpenerExt;
 use telpora_client::cli_installer::{
     CliInstallStatus, check_cli_status, install_bundled_cli, uninstall_bundled_cli,
 };
@@ -77,17 +78,59 @@ pub fn uninstall_daemon_service() -> Result<ServiceStatus, String> {
     uninstall_service()
 }
 
-#[tauri::command]
-pub fn read_daemon_logs(tail_lines: Option<usize>) -> Result<String, String> {
+fn read_daemon_log_tail(tail_lines: usize) -> Result<String, String> {
     let path = log_file_path()?;
     if !path.exists() {
         return Ok(String::new());
     }
     let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let limit = tail_lines.unwrap_or(200);
     let lines: Vec<&str> = content.lines().collect();
-    let start = lines.len().saturating_sub(limit);
+    let start = lines.len().saturating_sub(tail_lines);
     Ok(lines[start..].join("\n"))
+}
+
+#[tauri::command]
+pub fn open_logs_folder(app: AppHandle) -> Result<String, String> {
+    let log_path = log_file_path()?;
+    let dir = log_path
+        .parent()
+        .ok_or_else(|| "Unable to resolve logs directory".to_owned())?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir_str = dir.display().to_string();
+    app.opener()
+        .open_path(&dir_str, None::<&str>)
+        .map_err(|e| format!("Failed opening logs folder: {e}"))?;
+    Ok(dir_str)
+}
+
+#[tauri::command]
+pub async fn build_diagnostics_bundle(state: State<'_, AppState>) -> Result<String, String> {
+    let health = match state.try_daemon().await? {
+        Some(client) => client.health().await.ok(),
+        None => None,
+    };
+    let tail = read_daemon_log_tail(60).unwrap_or_default();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Telpora Desktop v{}\nOS: {} ({})\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    if let Some(h) = health {
+        out.push_str(&format!(
+            "Daemon: v{} (uptime {}s, active tunnels {}/{})\nLog path: {}\n",
+            h.version, h.uptime_secs, h.active_tunnels, h.total_tunnels, h.log_path
+        ));
+    } else {
+        out.push_str("Daemon: not running\n");
+    }
+    if !tail.trim().is_empty() {
+        out.push_str("\n--- Recent Daemon Logs ---\n");
+        out.push_str(&tail);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 #[tauri::command]

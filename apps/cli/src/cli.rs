@@ -129,6 +129,12 @@ pub enum Command {
     /// Print authenticated identity (`GET /api/v1/whoami`) for the active profile.
     Whoami,
 
+    /// List or switch Telpora Cloud workspaces for the active connection.
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+
     /// Manage named server/cloud profiles.
     Profile {
         #[command(subcommand)]
@@ -346,11 +352,11 @@ pub struct UpArgs {
 
 #[derive(Debug, Args)]
 pub struct LoginArgs {
-    /// Base URL of the Telpora server or cloud control plane (e.g. `https://cloud.telpora.com`).
+    /// Base URL of the Telpora server or cloud control plane (defaults to `TELPORA_CLOUD_URL` / `https://app.telpora.com`).
     #[arg(long)]
     pub server: Option<String>,
 
-    /// Profile name to create or update (defaults to `default` or `--profile`).
+    /// Profile name to create or update (defaults to `cloud` or `--profile`).
     #[arg(long)]
     pub name: Option<String>,
 
@@ -358,13 +364,29 @@ pub struct LoginArgs {
     #[arg(long)]
     pub mcp: bool,
 
-    /// Supply an API token directly instead of running interactive RFC 8628 Device Flow.
+    /// Use RFC 8628 Device Flow with automatic polling (for headless/SSH environments).
+    #[arg(long)]
+    pub device: bool,
+
+    /// Supply an API token directly instead of running browser OAuth 2.1 + PKCE login.
     #[arg(long)]
     pub token: Option<String>,
 
     /// Read the API token from stdin (avoids exposing tokens in shell history).
     #[arg(long)]
     pub stdin: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceAction {
+    /// List available Telpora Cloud workspaces.
+    #[command(alias = "ls")]
+    List,
+    /// Switch the active Telpora Cloud workspace by slug or UUID.
+    Use {
+        /// Workspace slug or UUID.
+        workspace: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -460,8 +482,13 @@ pub async fn run_with_cli(cli: Cli) -> Result<(), String> {
         Command::Login(args) => {
             run_login(args, cli.profile.as_deref(), &config_dir, json_out).await
         }
-        Command::Logout { all } => run_logout(cli.profile.as_deref(), all, &config_dir, json_out),
+        Command::Logout { all } => {
+            run_logout(cli.profile.as_deref(), all, &config_dir, json_out).await
+        }
         Command::Whoami => run_whoami(cli.profile.as_deref(), &config_dir, json_out).await,
+        Command::Workspace { action } => {
+            run_workspace_action(action, cli.profile.as_deref(), &config_dir, json_out).await
+        }
         Command::Profile { action } => {
             run_profile_action(action, cli.profile.as_deref(), &config_dir, json_out).await
         }
@@ -869,6 +896,8 @@ async fn run_standalone_http(
     let handle = connect(TunnelConfig {
         edge_ws_url,
         token,
+        token_provider: None,
+        workspace_id: profile.workspace_id,
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
         requested_region: args
             .region
@@ -945,6 +974,8 @@ async fn run_standalone_tcp(
     let handle = connect(TunnelConfig {
         edge_ws_url,
         token,
+        token_provider: None,
+        workspace_id: profile.workspace_id,
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
         requested_region: args
             .region
@@ -997,7 +1028,7 @@ async fn run_login(
         .as_deref()
         .or(profile_override)
         .or_else(|| store.active_name())
-        .unwrap_or("default")
+        .unwrap_or("cloud")
         .to_owned();
 
     let server_url = match args.server {
@@ -1005,7 +1036,7 @@ async fn run_login(
         None => store
             .get(&profile_name)
             .map(|p| p.server_url.clone())
-            .unwrap_or_else(|| "https://cloud.telpora.com".to_owned()),
+            .unwrap_or_else(telpora_client::oauth::default_cloud_url),
     };
 
     let client = DiscoveryClient::new().map_err(|e| e.to_string())?;
@@ -1018,9 +1049,32 @@ async fn run_login(
         args.token
     };
 
-    let token = match direct_token {
-        Some(tok) => tok,
-        None => {
+    let profile = Profile::new(
+        &profile_name,
+        &server_url,
+        edition,
+        store.get(&profile_name).and_then(|p| p.workspace_id),
+        if edition == Edition::Cloud {
+            Some("auto".to_owned())
+        } else {
+            None
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let kc = open_keychain(config_dir);
+    let slot = if args.mcp {
+        TokenSlot::Mcp
+    } else {
+        TokenSlot::Interactive
+    };
+
+    match direct_token {
+        Some(tok) => {
+            kc.store_token(&profile, slot, &tok)
+                .map_err(|e| e.to_string())?;
+        }
+        None if args.device || args.mcp => {
             let scopes = if args.mcp {
                 Some(vec![
                     "tunnel:http".to_owned(),
@@ -1053,31 +1107,32 @@ async fn run_login(
                 )
                 .await
                 .map_err(|e| format!("device authorization did not complete: {e}"))?;
-            approved.access_token
+            kc.store_token(&profile, slot, &approved.access_token)
+                .map_err(|e| e.to_string())?;
         }
-    };
-
-    let profile = Profile::new(
-        &profile_name,
-        &server_url,
-        edition,
-        None,
-        if edition == Edition::Cloud {
-            Some("auto".to_owned())
-        } else {
-            None
-        },
-    )
-    .map_err(|e| e.to_string())?;
-
-    let kc = open_keychain(config_dir);
-    let slot = if args.mcp {
-        TokenSlot::Mcp
-    } else {
-        TokenSlot::Interactive
-    };
-    kc.store_token(&profile, slot, &token)
-        .map_err(|e| e.to_string())?;
+        None => {
+            let cancel = telpora_client::oauth::CancellationToken::new();
+            let device_label = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                .unwrap_or_else(|_| "Telpora CLI".to_owned());
+            let bundle = telpora_client::oauth::run_oauth_loopback_login(
+                &server_url,
+                telpora_client::oauth::OAUTH_CLIENT_CLI,
+                Some(&device_label),
+                cancel,
+                |auth_url| {
+                    eprintln!("Opening browser to sign in to Telpora:");
+                    eprintln!("  {auth_url}");
+                    let _ = open_browser_url(auth_url);
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(|e| format!("browser login failed: {e}"))?;
+            kc.store_bundle(&profile, &bundle)
+                .map_err(|e| e.to_string())?;
+        }
+    }
 
     store.upsert(profile.clone()).map_err(|e| e.to_string())?;
     store.set_active(&profile.name).map_err(|e| e.to_string())?;
@@ -1095,45 +1150,179 @@ async fn run_login(
             .map_err(|e| e.to_string())?
         );
     } else {
-        println!(
-            "Logged in to '{}' ({}) [slot: {}].",
-            profile.name,
-            profile.server_url,
-            if args.mcp { "mcp" } else { "interactive" }
-        );
+        println!("Signed in to '{}' ({}).", profile.name, profile.server_url);
     }
     Ok(())
 }
 
-fn run_logout(
+async fn run_workspace_action(
+    action: WorkspaceAction,
+    profile_override: Option<&str>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let mut store = load_store(config_dir)?;
+    let profile = resolve_profile(&store, profile_override)?.clone();
+    if profile.edition != Edition::Cloud {
+        return Err("Workspaces are only available on Telpora Cloud connections.".to_owned());
+    }
+    let kc = open_keychain(config_dir);
+    let refresh = telpora_client::daemon::refresh::TokenRefreshCoordinator::new();
+    let token = refresh
+        .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
+        .await
+        .map_err(|e| e.to_string())?;
+    let api = telpora_client::api_client::ControlPlaneApi::new(&profile.server_url, token)
+        .with_workspace(profile.workspace_id);
+    let workspaces = api.list_workspaces().await?;
+
+    match action {
+        WorkspaceAction::List => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "active_workspace_id": profile.workspace_id,
+                        "workspaces": workspaces,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            for ws in &workspaces {
+                let marker = if profile.workspace_id.map(|u| u.to_string()).as_deref()
+                    == Some(ws.id.as_str())
+                {
+                    "*"
+                } else {
+                    " "
+                };
+                println!("{marker} {:20} {:24} ({})", ws.slug, ws.name, ws.plan);
+            }
+            Ok(())
+        }
+        WorkspaceAction::Use { workspace } => {
+            let needle = workspace.trim().to_ascii_lowercase();
+            let found = workspaces
+                .iter()
+                .find(|w| {
+                    w.id.eq_ignore_ascii_case(&needle) || w.slug.to_ascii_lowercase() == needle
+                })
+                .ok_or_else(|| format!("Workspace '{workspace}' not found."))?;
+            let ws_uuid = uuid::Uuid::parse_str(&found.id).map_err(|e| e.to_string())?;
+            let mut updated = profile;
+            updated.workspace_id = Some(ws_uuid);
+            store.upsert(updated).map_err(|e| e.to_string())?;
+            save_store(&store)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "workspace": found }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Switched active workspace to {} ({}).",
+                    found.name, found.slug
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn open_browser_url(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()?;
+        Ok(())
+    }
+}
+
+async fn run_logout(
     profile_override: Option<&str>,
     all: bool,
     config_dir: &Path,
     json_out: bool,
 ) -> Result<(), String> {
-    let store = load_store(config_dir)?;
+    let mut store = load_store(config_dir)?;
     let kc = open_keychain(config_dir);
+    let daemon = DaemonClient::try_connect_in(config_dir)
+        .await
+        .ok()
+        .flatten();
 
     if all {
-        for p in store.list() {
-            let _ = kc.delete_token(p, TokenSlot::Interactive);
-            let _ = kc.delete_token(p, TokenSlot::Mcp);
+        let names: Vec<String> = store.list().iter().map(|p| p.name.clone()).collect();
+        for name in names {
+            if let Some(ref d) = daemon
+                && d.profiles_logout(&name).await.is_ok()
+            {
+                continue;
+            }
+            if let Some(p) = store.get(&name).cloned() {
+                if let Ok(Some(bundle)) = kc.resolve_bundle(&p, &p.server_url) {
+                    let target = bundle
+                        .refresh_token
+                        .as_deref()
+                        .unwrap_or(&bundle.access_token);
+                    telpora_client::oauth::revoke_oauth_token(&p.server_url, target).await;
+                }
+                if let Ok(Some(mcp)) = kc.resolve_token(&p, TokenSlot::Mcp, &p.server_url) {
+                    telpora_client::oauth::revoke_oauth_token(&p.server_url, &mcp).await;
+                }
+                let _ = kc.delete_token(&p, TokenSlot::Interactive);
+                let _ = kc.delete_token(&p, TokenSlot::Mcp);
+                store.remove(&p.name);
+            }
+        }
+        if daemon.is_none() {
+            save_store(&store)?;
         }
         if json_out {
             println!("{}", json!({ "logged_out_all": true }));
         } else {
-            println!("Cleared stored credentials for all profiles.");
+            println!("Signed out of all connections.");
         }
         return Ok(());
     }
 
-    let profile = resolve_profile(&store, profile_override)?;
-    let _ = kc.delete_token(profile, TokenSlot::Interactive);
-    let _ = kc.delete_token(profile, TokenSlot::Mcp);
+    let profile = resolve_profile(&store, profile_override)?.clone();
+    if let Some(ref d) = daemon {
+        d.profiles_logout(&profile.name).await?;
+    } else {
+        if let Ok(Some(bundle)) = kc.resolve_bundle(&profile, &profile.server_url) {
+            let target = bundle
+                .refresh_token
+                .as_deref()
+                .unwrap_or(&bundle.access_token);
+            telpora_client::oauth::revoke_oauth_token(&profile.server_url, target).await;
+        }
+        if let Ok(Some(mcp)) = kc.resolve_token(&profile, TokenSlot::Mcp, &profile.server_url) {
+            telpora_client::oauth::revoke_oauth_token(&profile.server_url, &mcp).await;
+        }
+        let _ = kc.delete_token(&profile, TokenSlot::Interactive);
+        let _ = kc.delete_token(&profile, TokenSlot::Mcp);
+        store.remove(&profile.name);
+        save_store(&store)?;
+    }
+
     if json_out {
         println!("{}", json!({ "logged_out": profile.name }));
     } else {
-        println!("Cleared stored credentials for profile '{}'.", profile.name);
+        println!("Signed out of '{}'.", profile.name);
     }
     Ok(())
 }

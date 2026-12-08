@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use telpora_protocol::{Capabilities, Edition, Whoami};
 use uuid::Uuid;
 
+use crate::api_client::WorkspaceSummary;
 use crate::inspector::InspectorEvent;
 use crate::inspector::breakpoints::BreakpointResolution;
 use crate::stacks::PresetScope;
@@ -69,17 +70,65 @@ pub struct ProfileRecord {
     pub mcp_token_configured: bool,
 }
 
+/// Explicit connection authentication state powering the Desktop & Tray AuthGate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAuthState {
+    Authenticated,
+    Offline,
+    NeedsReauth,
+    Unauthenticated,
+}
+
 /// Active profile combined with live server capabilities and optional authenticated identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileSnapshot {
     pub profile: ProfileRecord,
+    pub auth_state: ConnectionAuthState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Capabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whoami: Option<Whoami>,
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace: Option<WorkspaceSummary>,
+    #[serde(default)]
+    pub mcp_configured: bool,
     pub reachable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Response payload from `GET /v1/config/cloud-url`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudUrlResponse {
+    pub cloud_url: String,
+}
+
+/// Response payload from `GET /v1/connections/workspaces`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacesResponse {
+    pub workspaces: Vec<WorkspaceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace_id: Option<String>,
+}
+
+/// Request payload for `POST /v1/connections/workspace`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwitchWorkspaceRequest {
+    #[serde(default)]
+    pub profile: Option<String>,
+    pub workspace_id: String,
+}
+
+/// Request payload for `POST /v1/auth/mcp/provision`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvisionMcpTokenRequest {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 /// Request payload to create or update a profile via daemon IPC.

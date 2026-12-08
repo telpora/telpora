@@ -165,6 +165,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ user_code: userCode }),
     }),
+  approveOauth: (body: {
+    client_id: string;
+    redirect_uri: string;
+    code_challenge: string;
+    code_challenge_method: string;
+    state?: string | null;
+    device_name?: string | null;
+  }) =>
+    request<{ redirect_to: string }>("/panel/api/oauth/approve", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   // Settings
   getSettings: () => request<ServerSettings>("/panel/api/settings"),

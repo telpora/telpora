@@ -1,14 +1,15 @@
-//! OS Keychain (`keyring`), `0600` protected file fallback for headless Linux, and `TELPORA_TOKEN`
-//! CI/CD env var resolution with strict isolation between interactive (`tlp_usr_`) and MCP
-//! (`tlp_mcp_`) Keychain slots.
+//! Atomic `0600` private credentials store (`0700` dir, cross-process advisory file-locked)
+//! and `TELPORA_TOKEN` / `TELPORA_MCP_TOKEN` CI/CD env var resolution with strict isolation
+//! between interactive (`tlp_usr_`), MCP (`tlp_mcp_`), and BYOK AI Copilot slots (`D22`).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use telpora_protocol::{Edition, TokenPrefix};
 
+use crate::daemon::{ensure_private_dir, write_private_file_atomic};
 use crate::profile::{CONFIG_DIR_NAME, Profile};
 use crate::{Error, Result};
 
@@ -17,16 +18,12 @@ pub const ENV_TELPORA_TOKEN: &str = "TELPORA_TOKEN";
 /// Environment variable for headless MCP agents carrying a dedicated `tlp_mcp_` token.
 pub const ENV_TELPORA_MCP_TOKEN: &str = "TELPORA_MCP_TOKEN";
 
-const KEYRING_SERVICE_INTERACTIVE: &str = "telpora";
-const KEYRING_SERVICE_MCP: &str = "telpora-mcp";
-const KEYRING_SERVICE_AI: &str = "telpora-ai";
-const FALLBACK_FILE_NAME: &str = "credentials.toml";
+const CREDENTIALS_FILE_NAME: &str = "credentials.toml";
 
 /// Isolated credential storage slot.
 ///
-/// `Mcp` and `AiCopilot` are stored under completely separate OS Keychain services & fallback
-/// sections so `telpora mcp` can NEVER read or touch interactive `tlp_usr_` entries, and BYOK
-/// LLM API keys stay isolated from tunnel tokens.
+/// `Mcp` and `AiCopilot` live in dedicated tables so `telpora mcp` can NEVER read or touch
+/// interactive `tlp_usr_` entries, and BYOK LLM API keys stay isolated from tunnel tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenSlot {
     /// Interactive CLI / Desktop user credentials (`tlp_usr_`, `tlp_srv_`, `tlp_ci_`).
@@ -37,65 +34,62 @@ pub enum TokenSlot {
     AiCopilot,
 }
 
-impl TokenSlot {
+/// Compact JSON secret bundle persisted inside the `Interactive` slot (`D22`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSecretBundle {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<i64>,
+    #[serde(default = "default_bearer")]
+    pub token_type: String,
+}
+
+fn default_bearer() -> String {
+    "Bearer".to_owned()
+}
+
+impl StoredSecretBundle {
+    /// Creates a bundle wrapping a bare static token (e.g. manual API token or `tlp_srv_`).
     #[must_use]
-    fn service_name(self) -> &'static str {
-        match self {
-            Self::Interactive => KEYRING_SERVICE_INTERACTIVE,
-            Self::Mcp => KEYRING_SERVICE_MCP,
-            Self::AiCopilot => KEYRING_SERVICE_AI,
+    pub fn bare(token: impl Into<String>) -> Self {
+        Self {
+            access_token: token.into(),
+            refresh_token: None,
+            expires_at_unix_ms: None,
+            token_type: "Bearer".to_owned(),
         }
     }
 
+    /// Parses either a compact JSON secret bundle or a raw token string.
     #[must_use]
-    fn account_name(self, token_ref: &str) -> String {
-        match self {
-            Self::Interactive => format!("interactive:{token_ref}"),
-            Self::Mcp => format!("mcp:{token_ref}"),
-            Self::AiCopilot => format!("ai:{token_ref}"),
+    pub fn parse_stored(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{')
+            && let Ok(bundle) = serde_json::from_str::<Self>(trimmed)
+            && !bundle.access_token.trim().is_empty()
+        {
+            return bundle;
         }
+        Self::bare(trimmed)
+    }
+
+    /// Returns `true` when the bundle has a refresh token and is expiring within `lead_ms`.
+    #[must_use]
+    pub fn needs_refresh(&self, now_unix_ms: i64, lead_ms: i64) -> bool {
+        let Some(exp) = self.expires_at_unix_ms else {
+            return false;
+        };
+        self.refresh_token.is_some() && exp <= now_unix_ms + lead_ms
     }
 }
 
-/// Abstract secret backend so OS Keychain, `0600` file fallback, and test backends share one contract.
+/// Abstract secret backend so the atomic `0600` file store and test mocks share one contract.
 pub trait SecretBackend: Send + Sync {
     fn get(&self, slot: TokenSlot, token_ref: &str) -> Result<Option<String>>;
     fn set(&self, slot: TokenSlot, token_ref: &str, token: &str) -> Result<()>;
     fn delete(&self, slot: TokenSlot, token_ref: &str) -> Result<()>;
-}
-
-/// Native OS Keychain backend backed by `keyring` (macOS Keychain, Windows Credential Manager,
-/// Linux Secret Service).
-#[derive(Debug, Default)]
-pub struct OsKeyring;
-
-impl SecretBackend for OsKeyring {
-    fn get(&self, slot: TokenSlot, token_ref: &str) -> Result<Option<String>> {
-        let entry = keyring::Entry::new(slot.service_name(), &slot.account_name(token_ref))
-            .map_err(|e| Error::Keychain(e.to_string()))?;
-        match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(Error::Keychain(err.to_string())),
-        }
-    }
-
-    fn set(&self, slot: TokenSlot, token_ref: &str, token: &str) -> Result<()> {
-        let entry = keyring::Entry::new(slot.service_name(), &slot.account_name(token_ref))
-            .map_err(|e| Error::Keychain(e.to_string()))?;
-        entry
-            .set_password(token)
-            .map_err(|e| Error::Keychain(e.to_string()))
-    }
-
-    fn delete(&self, slot: TokenSlot, token_ref: &str) -> Result<()> {
-        let entry = keyring::Entry::new(slot.service_name(), &slot.account_name(token_ref))
-            .map_err(|e| Error::Keychain(e.to_string()))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(Error::Keychain(err.to_string())),
-        }
-    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -108,21 +102,28 @@ struct CredentialsFile {
     ai_copilot: BTreeMap<String, String>,
 }
 
-/// `0600` protected file fallback strictly for headless Linux environments without a keychain daemon.
+/// `0600` atomic private credentials store (`0700` parent directory, cross-process locked)
+/// shared seamlessly by `Telpora.app`, `telporad`, and `telpora` CLI with zero OS Keychain popups.
 #[derive(Debug, Clone)]
 pub struct FileFallback {
     path: PathBuf,
 }
 
 impl FileFallback {
-    /// Returns the default fallback path (`~/.config/telpora/credentials.toml`).
+    /// Returns the default credentials path (`~/.config/telpora/credentials.toml`,
+    /// respecting `TELPORA_CONFIG_DIR` when set).
     pub fn default_path() -> Result<PathBuf> {
+        if let Ok(override_dir) = std::env::var("TELPORA_CONFIG_DIR")
+            && !override_dir.trim().is_empty()
+        {
+            return Ok(PathBuf::from(override_dir).join(CREDENTIALS_FILE_NAME));
+        }
         let base = dirs::config_dir()
             .ok_or_else(|| Error::Io(std::io::Error::other("could not resolve OS config dir")))?;
-        Ok(base.join(CONFIG_DIR_NAME).join(FALLBACK_FILE_NAME))
+        Ok(base.join(CONFIG_DIR_NAME).join(CREDENTIALS_FILE_NAME))
     }
 
-    /// Creates a fallback store at an explicit path.
+    /// Creates a file store at an explicit path.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -134,6 +135,33 @@ impl FileFallback {
         &self.path
     }
 
+    fn open_lock_file(&self) -> Result<fs::File> {
+        if let Some(parent) = self.path.parent() {
+            ensure_private_dir(parent).map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        }
+        let lock_path = self.path.with_extension("toml.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            Ok(OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)?)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)?)
+        }
+    }
+
     fn read_file(&self) -> Result<CredentialsFile> {
         if !self.path.exists() {
             return Ok(CredentialsFile::default());
@@ -143,60 +171,67 @@ impl FileFallback {
     }
 
     fn write_file(&self, file: &CredentialsFile) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let encoded = toml::to_string_pretty(file)?;
-        fs::write(&self.path, encoded)?;
-        enforce_owner_only_permissions(&self.path)?;
-        Ok(())
+        write_private_file_atomic(&self.path, encoded.as_bytes())
+            .map_err(|e| Error::Io(std::io::Error::other(e)))
     }
-}
-
-#[cfg(unix)]
-fn enforce_owner_only_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let perms = fs::Permissions::from_mode(0o600);
-    fs::set_permissions(path, perms)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn enforce_owner_only_permissions(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 impl SecretBackend for FileFallback {
     fn get(&self, slot: TokenSlot, token_ref: &str) -> Result<Option<String>> {
-        let data = self.read_file()?;
-        let map = match slot {
-            TokenSlot::Interactive => &data.interactive,
-            TokenSlot::Mcp => &data.mcp,
-            TokenSlot::AiCopilot => &data.ai_copilot,
-        };
-        Ok(map.get(token_ref).cloned())
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let lock_file = self.open_lock_file()?;
+        lock_file.lock_shared()?;
+        let res = (|| {
+            let data = self.read_file()?;
+            let map = match slot {
+                TokenSlot::Interactive => &data.interactive,
+                TokenSlot::Mcp => &data.mcp,
+                TokenSlot::AiCopilot => &data.ai_copilot,
+            };
+            Ok(map.get(token_ref).cloned())
+        })();
+        let _ = lock_file.unlock();
+        res
     }
 
     fn set(&self, slot: TokenSlot, token_ref: &str, token: &str) -> Result<()> {
-        let mut data = self.read_file()?;
-        let map = match slot {
-            TokenSlot::Interactive => &mut data.interactive,
-            TokenSlot::Mcp => &mut data.mcp,
-            TokenSlot::AiCopilot => &mut data.ai_copilot,
-        };
-        map.insert(token_ref.to_owned(), token.to_owned());
-        self.write_file(&data)
+        let lock_file = self.open_lock_file()?;
+        lock_file.lock()?;
+        let res = (|| {
+            let mut data = self.read_file()?;
+            let map = match slot {
+                TokenSlot::Interactive => &mut data.interactive,
+                TokenSlot::Mcp => &mut data.mcp,
+                TokenSlot::AiCopilot => &mut data.ai_copilot,
+            };
+            map.insert(token_ref.to_owned(), token.to_owned());
+            self.write_file(&data)
+        })();
+        let _ = lock_file.unlock();
+        res
     }
 
     fn delete(&self, slot: TokenSlot, token_ref: &str) -> Result<()> {
-        let mut data = self.read_file()?;
-        let map = match slot {
-            TokenSlot::Interactive => &mut data.interactive,
-            TokenSlot::Mcp => &mut data.mcp,
-            TokenSlot::AiCopilot => &mut data.ai_copilot,
-        };
-        map.remove(token_ref);
-        self.write_file(&data)
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let lock_file = self.open_lock_file()?;
+        lock_file.lock()?;
+        let res = (|| {
+            let mut data = self.read_file()?;
+            let map = match slot {
+                TokenSlot::Interactive => &mut data.interactive,
+                TokenSlot::Mcp => &mut data.mcp,
+                TokenSlot::AiCopilot => &mut data.ai_copilot,
+            };
+            map.remove(token_ref);
+            self.write_file(&data)
+        })();
+        let _ = lock_file.unlock();
+        res
     }
 }
 
@@ -223,7 +258,7 @@ pub fn validate_token_for_slot(edition: Edition, slot: TokenSlot, token: &str) -
         )),
         // Interactive slot must not store MCP tokens.
         (TokenSlot::Interactive, _, Some(TokenPrefix::Mcp)) => Err(Error::TokenPolicy(
-            "cannot store a 'tlp_mcp_' token in the interactive Keychain slot".into(),
+            "cannot store a 'tlp_mcp_' token in the interactive credentials slot".into(),
         )),
         (TokenSlot::Interactive, _, Some(TokenPrefix::User | TokenPrefix::Ci | TokenPrefix::Server)) => {
             Ok(())
@@ -236,69 +271,98 @@ pub fn validate_token_for_slot(edition: Edition, slot: TokenSlot, token: &str) -
 }
 
 /// High-level credential manager enforcing:
-/// 1. OS Keychain -> `0600` file fallback -> `TELPORA_TOKEN` env var (for CI/CD).
+/// 1. Atomic `0600` private credentials file (`0700` dir, cross-process locked) + CI env vars.
 /// 2. Strict `server_url` host binding before releasing any token.
-/// 3. Complete isolation between [`TokenSlot::Interactive`] and [`TokenSlot::Mcp`].
+/// 3. Complete isolation between [`TokenSlot::Interactive`], [`TokenSlot::Mcp`], and [`TokenSlot::AiCopilot`].
 pub struct Keychain {
-    primary: Option<Box<dyn SecretBackend>>,
-    fallback: FileFallback,
+    store: Box<dyn SecretBackend>,
     allow_env: bool,
 }
 
 impl Keychain {
-    /// Creates the production keychain: OS Keychain primary + `0600` file fallback + env vars.
+    /// Creates the default credential store at `~/.config/telpora/credentials.toml`
+    /// (with CI env var fallback enabled).
     pub fn default_system() -> Result<Self> {
-        let fallback_path = FileFallback::default_path()?;
+        let path = FileFallback::default_path()?;
         Ok(Self {
-            primary: Some(Box::new(OsKeyring)),
-            fallback: FileFallback::new(fallback_path),
+            store: Box::new(FileFallback::new(path)),
             allow_env: true,
         })
     }
 
-    /// Creates a file-backed keychain (for headless Linux or deterministic tests without touching
-    /// the host OS Keychain).
+    /// Creates a file-backed credential store at an explicit path (with env vars disabled).
     #[must_use]
     pub fn file_only(path: impl Into<PathBuf>) -> Self {
         Self {
-            primary: None,
-            fallback: FileFallback::new(path),
+            store: Box::new(FileFallback::new(path)),
             allow_env: false,
         }
     }
 
-    /// Creates a keychain with a custom primary backend and fallback path (useful for testing
-    /// fallback transitions).
+    /// Creates a credential store with a custom backend and env-var toggle.
     #[must_use]
-    pub fn with_backends(
-        primary: Option<Box<dyn SecretBackend>>,
-        fallback: FileFallback,
-        allow_env: bool,
-    ) -> Self {
-        Self {
-            primary,
-            fallback,
-            allow_env,
+    pub fn with_backend(store: Box<dyn SecretBackend>, allow_env: bool) -> Self {
+        Self { store, allow_env }
+    }
+
+    /// Stores a compact JSON secret bundle (`access_token`, `refresh_token`, `expires_at`) inside
+    /// `TokenSlot::Interactive`, validating token prefix isolation rules.
+    pub fn store_bundle(&self, profile: &Profile, bundle: &StoredSecretBundle) -> Result<()> {
+        validate_token_for_slot(
+            profile.edition,
+            TokenSlot::Interactive,
+            &bundle.access_token,
+        )?;
+        let encoded = serde_json::to_string(bundle)?;
+        self.store
+            .set(TokenSlot::Interactive, &profile.token_ref, &encoded)
+    }
+
+    /// Resolves the full [`StoredSecretBundle`] for `profile` (`TokenSlot::Interactive`), verifying
+    /// `target_url` matches the profile's bound `server_url`.
+    pub fn resolve_bundle(
+        &self,
+        profile: &Profile,
+        target_url: &str,
+    ) -> Result<Option<StoredSecretBundle>> {
+        profile.validate_target_url(target_url)?;
+        if let Some(raw) = self.store.get(TokenSlot::Interactive, &profile.token_ref)? {
+            let bundle = StoredSecretBundle::parse_stored(&raw);
+            validate_token_for_slot(
+                profile.edition,
+                TokenSlot::Interactive,
+                &bundle.access_token,
+            )?;
+            return Ok(Some(bundle));
         }
+
+        if self.allow_env
+            && let Ok(raw) = std::env::var(ENV_TELPORA_TOKEN)
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                validate_token_for_slot(profile.edition, TokenSlot::Interactive, trimmed)?;
+                return Ok(Some(StoredSecretBundle::bare(trimmed)));
+            }
+        }
+
+        Ok(None)
     }
 
     /// Stores a token for `profile` inside `slot`, validating token prefix isolation rules.
     pub fn store_token(&self, profile: &Profile, slot: TokenSlot, token: &str) -> Result<()> {
         validate_token_for_slot(profile.edition, slot, token)?;
-        if let Some(primary) = &self.primary
-            && primary.set(slot, &profile.token_ref, token).is_ok()
-        {
-            return Ok(());
-        }
-        self.fallback.set(slot, &profile.token_ref, token)
+        let payload = if slot == TokenSlot::Interactive {
+            serde_json::to_string(&StoredSecretBundle::bare(token.trim()))?
+        } else {
+            token.trim().to_owned()
+        };
+        self.store.set(slot, &profile.token_ref, &payload)
     }
 
-    /// Deletes a token for `profile` from `slot` (both primary and fallback).
+    /// Deletes a token for `profile` from `slot`.
     pub fn delete_token(&self, profile: &Profile, slot: TokenSlot) -> Result<()> {
-        if let Some(primary) = &self.primary {
-            let _ = primary.delete(slot, &profile.token_ref);
-        }
-        self.fallback.delete(slot, &profile.token_ref)
+        self.store.delete(slot, &profile.token_ref)
     }
 
     /// Resolves the token for `profile` and `slot`, verifying that `target_url` matches the
@@ -329,22 +393,16 @@ impl Keychain {
     where
         F: Fn(&str) -> Option<String>,
     {
-        // 1. Primary OS Keychain (strictly scoped to `slot`).
-        if let Some(primary) = &self.primary
-            && let Ok(Some(token)) = primary.get(slot, &profile.token_ref)
-        {
+        if let Some(raw) = self.store.get(slot, &profile.token_ref)? {
+            let token = if slot == TokenSlot::Interactive {
+                StoredSecretBundle::parse_stored(&raw).access_token
+            } else {
+                raw
+            };
             validate_token_for_slot(profile.edition, slot, &token)?;
             return Ok(Some(token));
         }
 
-        // 2. `0600` protected file fallback (strictly scoped to `slot`).
-        if let Some(token) = self.fallback.get(slot, &profile.token_ref)? {
-            validate_token_for_slot(profile.edition, slot, &token)?;
-            return Ok(Some(token));
-        }
-
-        // 3. Environment variable fallback (`TELPORA_TOKEN` for Interactive CI/CD;
-        //    `TELPORA_MCP_TOKEN` for headless MCP — NEVER falls back to `TELPORA_TOKEN` for MCP).
         let env_var = match slot {
             TokenSlot::Interactive => ENV_TELPORA_TOKEN,
             TokenSlot::Mcp => ENV_TELPORA_MCP_TOKEN,
@@ -367,41 +425,28 @@ impl Keychain {
         if trimmed.is_empty() {
             return self.delete_ai_secret(key_name);
         }
-        if let Some(primary) = &self.primary
-            && primary.set(TokenSlot::AiCopilot, key_name, trimmed).is_ok()
-        {
-            return Ok(());
-        }
-        self.fallback.set(TokenSlot::AiCopilot, key_name, trimmed)
+        self.store.set(TokenSlot::AiCopilot, key_name, trimmed)
     }
 
     /// Loads a BYOK AI Copilot API key from the isolated `AiCopilot` slot.
     pub fn get_ai_secret(&self, key_name: &str) -> Result<Option<String>> {
-        if let Some(primary) = &self.primary
-            && let Ok(Some(secret)) = primary.get(TokenSlot::AiCopilot, key_name)
-        {
-            return Ok(Some(secret));
-        }
-        self.fallback.get(TokenSlot::AiCopilot, key_name)
+        self.store.get(TokenSlot::AiCopilot, key_name)
     }
 
     /// Deletes a BYOK AI Copilot API key from the isolated `AiCopilot` slot.
     pub fn delete_ai_secret(&self, key_name: &str) -> Result<()> {
-        if let Some(primary) = &self.primary {
-            let _ = primary.delete(TokenSlot::AiCopilot, key_name);
-        }
-        self.fallback.delete(TokenSlot::AiCopilot, key_name)
+        self.store.delete(TokenSlot::AiCopilot, key_name)
     }
 
-    /// Masks a secret token for safe CLI/UI display (`tlp_usr_****abcd`).
+    /// Returns a safe masked representation of a token for UI/CLI display (`tlp_usr_abcd...wxyz`).
     #[must_use]
     pub fn mask_token(token: &str) -> String {
         let trimmed = token.trim();
-        if trimmed.len() <= 12 {
+        if trimmed.len() <= 16 {
             return "****".to_owned();
         }
-        let head = &trimmed[..8];
+        let head = &trimmed[..12];
         let tail = &trimmed[trimmed.len() - 4..];
-        format!("{head}****{tail}")
+        format!("{head}…{tail}")
     }
 }

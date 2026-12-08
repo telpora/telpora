@@ -21,6 +21,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions (expires_at);
 CREATE TABLE IF NOT EXISTS tokens (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'manual' CHECK (kind IN ('device', 'manual')),
+    device_name TEXT,
     prefix TEXT NOT NULL DEFAULT 'tlp_srv_',
     token_hash TEXT NOT NULL UNIQUE,
     scopes_json TEXT NOT NULL,

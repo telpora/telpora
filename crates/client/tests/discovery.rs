@@ -243,13 +243,13 @@ async fn discovery_capabilities_whoami_regions_and_device_flow() {
 }
 
 #[test]
-fn deserializes_cloud_region_payload_with_edge_url_and_no_probe_url() {
+fn deserializes_cloud_region_payload_with_ws_url_and_no_probe_url() {
     let payload = serde_json::json!({
         "regions": [{
             "id": "01a25286-7dd5-79be-a1c2-586e90413952",
             "slug": "sin",
             "name": "Singapore",
-            "edge_url": "wss://sin.edge.telpora.com/_telpora/connect",
+            "ws_url": "wss://sin.edge.telpora.com/_telpora/connect",
             "drain_status": "active",
             "max_pinned_capacity": 500,
             "active_count": 0,

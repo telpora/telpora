@@ -27,6 +27,8 @@ pub struct Owner {
 pub struct TokenRecord {
     pub id: String,
     pub name: String,
+    pub kind: String,
+    pub device_name: Option<String>,
     pub prefix: String,
     pub scopes: Vec<String>,
     pub expires_at: Option<i64>,
@@ -277,20 +279,40 @@ impl Storage {
         scopes: &[String],
         expires_at: Option<i64>,
     ) -> Result<TokenRecord, Error> {
+        self.create_token_with_kind(name, "manual", None, token_hash, scopes, expires_at)
+            .await
+    }
+
+    pub async fn create_token_with_kind(
+        &self,
+        name: &str,
+        kind: &str,
+        device_name: Option<&str>,
+        token_hash: &str,
+        scopes: &[String],
+        expires_at: Option<i64>,
+    ) -> Result<TokenRecord, Error> {
         let name = name.trim();
         if name.is_empty() {
             return Err(Error::BadRequest("token name cannot be empty".into()));
         }
+        let kind = if kind == "device" { "device" } else { "manual" };
+        let clean_device = device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let id = Uuid::new_v4().to_string();
         let now = Self::now_unix();
         let scopes_json =
             serde_json::to_string(scopes).map_err(|e| Error::Internal(e.to_string()))?;
 
         sqlx::query(
-            "INSERT INTO tokens (id, name, prefix, token_hash, scopes_json, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tokens (id, name, kind, device_name, prefix, token_hash, scopes_json, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(name)
+        .bind(kind)
+        .bind(&clean_device)
         .bind(SERVER_TOKEN_PREFIX)
         .bind(token_hash)
         .bind(&scopes_json)
@@ -303,6 +325,8 @@ impl Storage {
         Ok(TokenRecord {
             id,
             name: name.to_owned(),
+            kind: kind.to_owned(),
+            device_name: clean_device,
             prefix: SERVER_TOKEN_PREFIX.to_owned(),
             scopes: scopes.to_vec(),
             expires_at,
@@ -314,7 +338,7 @@ impl Storage {
 
     pub async fn list_tokens(&self) -> Result<Vec<TokenRecord>, Error> {
         let rows = sqlx::query(
-            "SELECT id, name, prefix, scopes_json, expires_at, last_used_at, revoked_at, created_at FROM tokens ORDER BY created_at DESC",
+            "SELECT id, name, kind, device_name, prefix, scopes_json, expires_at, last_used_at, revoked_at, created_at FROM tokens ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
         .await
@@ -327,6 +351,8 @@ impl Storage {
             out.push(TokenRecord {
                 id: r.get("id"),
                 name: r.get("name"),
+                kind: r.get("kind"),
+                device_name: r.get("device_name"),
                 prefix: r.get("prefix"),
                 scopes,
                 expires_at: r.get("expires_at"),
@@ -347,6 +373,19 @@ impl Storage {
                 .execute(&self.pool)
                 .await
                 .map_err(|e| Error::Storage(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn revoke_token_by_hash(&self, token_hash: &str) -> Result<bool, Error> {
+        let now = Self::now_unix();
+        let res = sqlx::query(
+            "UPDATE tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(token_hash)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Storage(e.to_string()))?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -506,7 +545,14 @@ impl Storage {
         let (plaintext, token_hash) = auth.mint_server_token();
         let token_name = format!("{client_name} (device)");
         let token_record = self
-            .create_token(&token_name, &token_hash, &scopes, None)
+            .create_token_with_kind(
+                &token_name,
+                "device",
+                Some(&client_name),
+                &token_hash,
+                &scopes,
+                None,
+            )
             .await?;
 
         sqlx::query(

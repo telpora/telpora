@@ -1,372 +1,302 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ArrowSquareOutIcon,
-  ArrowsClockwiseIcon,
-  FolderSimplePlusIcon,
+  CloudIcon,
+  FolderOpenIcon,
+  HardDrivesIcon,
   LightningIcon,
-  PlusIcon,
   PowerIcon,
-  QrCodeIcon,
-  RobotIcon,
-  SquaresFourIcon,
-  StopIcon,
-  TerminalWindowIcon,
-  XIcon,
+  StopCircleIcon,
 } from "@phosphor-icons/react";
 import type {
-  CliInstallStatus,
-  DaemonHealth,
   DiscoveredService,
   ManagedTunnel,
+  ProfileRecord,
+  ProfileSnapshot,
 } from "@telpora/shared";
-import {
-  Badge,
-  Button,
-  CopyButton,
-  TelporaMark,
-  TextInput,
-  Toaster,
-  toast,
-} from "@telpora/ui";
-import { formatCountdown } from "./lib/format";
-import { ipc, isTauriRuntime, listenEvent, openExternalUrl, pickFolderDialog } from "./lib/ipc";
+import { Button, CopyButton, TelporaMark, cn } from "@telpora/ui";
+import { ipc, isTauriRuntime, listenEvent, openExternalUrl } from "./lib/ipc";
 
 export function TrayApp() {
-  const [health, setHealth] = useState<DaemonHealth | null>(null);
+  const [hydrating, setHydrating] = useState(true);
+  const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
+  const [snapshot, setSnapshot] = useState<ProfileSnapshot | null>(null);
   const [tunnels, setTunnels] = useState<ManagedTunnel[]>([]);
   const [services, setServices] = useState<DiscoveredService[]>([]);
-  const [cliStatus, setCliStatus] = useState<CliInstallStatus | null>(null);
-  const [quickTarget, setQuickTarget] = useState("");
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [quickPort, setQuickPort] = useState("");
+  const [starting, setStarting] = useState(false);
   const [draggingFolder, setDraggingFolder] = useState(false);
-  const [qrView, setQrView] = useState<{ url: string; svg: string } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [error, setError] = useState<string | null>(null);
 
   const hydrate = useCallback(async () => {
     try {
-      const [h, t, s, c] = await Promise.all([
-        ipc.getDaemonHealth().catch(() => null),
+      await ipc.ensureDaemonRunning().catch(() => null);
+      const [profs, snap, tuns, svcs] = await Promise.all([
+        ipc.listProfiles().catch(() => []),
+        ipc.getActiveProfile().catch(() => null),
         ipc.listTunnels().catch(() => []),
         ipc.discoverLocalServices().catch(() => []),
-        ipc.getCliInstallStatus().catch(() => null),
       ]);
-      setHealth(h);
-      setTunnels(t);
-      setServices(s.slice(0, 5));
-      setCliStatus(c);
-    } catch {
-      // ignore offline preview
-    }
-  }, []);
-
-  const handleShareFolder = useCallback(async (folderPath: string) => {
-    setBusyKey("folder");
-    try {
-      const started = await ipc.startStaticFolderTunnel({
-        folder_path: folderPath,
-        spa: true,
-      });
-      toast.success(`Shared folder → ${started.public_urls[0] ?? started.name}`);
-    } catch (err) {
-      toast.error((err as Error).message || String(err));
+      setProfiles(profs);
+      setSnapshot(snap);
+      setTunnels(tuns);
+      setServices(svcs);
     } finally {
-      setBusyKey(null);
+      setHydrating(false);
     }
   }, []);
 
   useEffect(() => {
-    void hydrate();
-    const unsubs: Array<() => void> = [];
-
-    void listenEvent<ManagedTunnel[]>("tunnels://updated", (list) => {
-      setTunnels(list);
-    }).then((fn) => unsubs.push(fn));
-
-    void listenEvent<unknown>("tray://opened", () => {
-      void hydrate();
-    }).then((fn) => unsubs.push(fn));
-
-    if (isTauriRuntime()) {
-      void import("@tauri-apps/api/webview")
-        .then(({ getCurrentWebview }) =>
-          getCurrentWebview().onDragDropEvent((event) => {
-            if (event.payload.type === "over" || event.payload.type === "enter") {
-              setDraggingFolder(true);
-            } else if (event.payload.type === "leave") {
-              setDraggingFolder(false);
-            } else if (event.payload.type === "drop") {
-              setDraggingFolder(false);
-              const first = event.payload.paths?.[0];
-              if (first) {
-                void handleShareFolder(first);
-              }
-            }
-          }),
-        )
-        .then((unlisten) => unsubs.push(unlisten))
-        .catch(() => {});
+    try {
+      const saved = localStorage.getItem("telpora-desktop-theme");
+      document.documentElement.classList.toggle("dark", saved !== "light");
+    } catch {
+      document.documentElement.classList.add("dark");
     }
 
-    const tick = window.setInterval(() => setNowMs(Date.now()), 1000);
+    void hydrate();
+
+    const unsubs: Array<() => void> = [];
+    void listenEvent<ManagedTunnel[]>("tunnels://updated", setTunnels).then((u) => unsubs.push(u));
+    void listenEvent<string>("profiles://updated", () => {
+      void hydrate();
+    }).then((u) => unsubs.push(u));
+
+    // Drag-and-drop static folder sharing onto Tray popover
+    if (isTauriRuntime()) {
+      void import("@tauri-apps/api/webviewWindow").then(async ({ getCurrentWebviewWindow }) => {
+        const unlisten = await getCurrentWebviewWindow().onDragDropEvent((event) => {
+          if (event.payload.type === "over") {
+            setDraggingFolder(true);
+          } else if (event.payload.type === "leave") {
+            setDraggingFolder(false);
+          } else if (event.payload.type === "drop") {
+            setDraggingFolder(false);
+            const firstPath = event.payload.paths?.[0];
+            if (firstPath) {
+              void ipc
+                .startStaticFolderTunnel({ folder_path: firstPath, spa: true })
+                .then(() => ipc.listTunnels().then(setTunnels))
+                .catch((e) => setError(String(e)));
+            }
+          }
+        });
+        unsubs.push(unlisten);
+      });
+    }
+
     return () => {
       for (const u of unsubs) u();
-      window.clearInterval(tick);
     };
-  }, [hydrate, handleShareFolder]);
+  }, [hydrate]);
 
-  const handleQuickShare = async (target: string, key = "quick") => {
-    const trimmed = target.trim();
-    if (!trimmed) return;
-    setBusyKey(key);
+  const isAuthenticated =
+    profiles.length > 0 &&
+    (snapshot?.auth_state === "authenticated" || snapshot?.auth_state === "offline");
+
+  const activeLabel =
+    snapshot?.profile.edition === "cloud"
+      ? (snapshot.active_workspace?.name ?? "Telpora Cloud")
+      : (snapshot?.profile.name ?? "Self-Hosted");
+
+  const handleExpose = async (target: string, name?: string) => {
+    const clean = target.trim();
+    if (!clean) return;
+    setError(null);
+    setStarting(true);
     try {
-      const started = await ipc.startHttpTunnel({ target: trimmed });
-      if (key === "quick") {
-        setQuickTarget("");
-      }
-      toast.success(`Exposed ${started.public_urls[0] ?? started.name}`);
+      await ipc.startHttpTunnel({ target: clean, name: name ?? null });
+      setQuickPort("");
+      setTunnels(await ipc.listTunnels());
     } catch (err) {
-      toast.error((err as Error).message || String(err));
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyKey(null);
+      setStarting(false);
     }
   };
 
-  const handleBrowseFolder = async () => {
-    const folder = await pickFolderDialog("Choose folder to share");
-    if (folder) {
-      await handleShareFolder(folder);
-    }
-  };
-
-  const handleShowQr = async (url: string) => {
-    try {
-      const svg = await ipc.renderTunnelQr(url);
-      setQrView({ url, svg });
-    } catch (err) {
-      toast.error(String(err));
-    }
-  };
-
-  const handleInstallCli = async () => {
-    setBusyKey("cli");
-    try {
-      const next = await ipc.installCliToPath();
-      setCliStatus(next);
-      toast.success("Installed `telpora` CLI in PATH");
-    } catch (err) {
-      toast.error((err as Error).message || String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const showCliBanner =
-    cliStatus?.state === "not_installed" || cliStatus?.state === "outdated";
-
-  return (
-    <div className="relative flex h-screen flex-col overflow-hidden rounded-2xl border border-border/60 bg-background text-foreground">
-      <Toaster position="bottom-center" />
-
-      {/* Drag-and-Drop Static Folder Overlay */}
-      {draggingFolder && (
-        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-brand-accent bg-background/95 p-6 text-center">
-          <FolderSimplePlusIcon size={32} weight="duotone" className="text-brand-accent" />
-          <p className="text-sm font-semibold text-foreground">Drop folder to share instantly</p>
-          <p className="text-xs text-muted-foreground">
-            Served locally with SPA fallback over HTTPS
+  // Strict Unauthenticated Tray Gate: zero empty tunnel shell or dead controls
+  if (!hydrating && !isAuthenticated) {
+    return (
+      <div className="flex h-dvh w-full flex-col justify-between overflow-hidden rounded-2xl border border-border/60 bg-popover/92 p-5 text-popover-foreground select-none">
+        <div className="flex flex-1 flex-col items-center justify-center text-center">
+          <div className="mb-3.5 flex size-11 items-center justify-center rounded-2xl border border-border/60 bg-card shadow-xs">
+            <TelporaMark className="size-5" />
+          </div>
+          <h1 className="text-[15px] font-semibold tracking-tight">Sign in to Telpora</h1>
+          <p className="mt-1 max-w-[260px] text-xs leading-relaxed text-muted-foreground">
+            Connect Telpora Cloud or a self-hosted server to start exposing local ports.
           </p>
-        </div>
-      )}
 
-      {/* Inline QR Overlay */}
-      {qrView && (
-        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 rounded-2xl bg-background/98 p-5">
-          <button
-            type="button"
-            aria-label="Close QR"
-            onClick={() => setQrView(null)}
-            className="absolute top-3 right-3 rounded-full p-1.5 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground"
-          >
-            <XIcon className="size-4" />
-          </button>
-          <div
-            className="overflow-hidden rounded-2xl border border-border bg-white p-3"
-            dangerouslySetInnerHTML={{ __html: qrView.svg }}
-          />
-          <p className="max-w-full truncate font-mono text-xs text-muted-foreground">
-            {qrView.url}
-          </p>
-          <CopyButton value={qrView.url} />
-        </div>
-      )}
-
-      {/* Tray Header */}
-      <header className="flex items-center justify-between px-4 py-3">
-        <div className="flex items-center gap-2.5">
-          <TelporaMark className="h-5 w-9" />
-          <span className="text-sm font-semibold tracking-tight">Telpora</span>
-          <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
-            <span
-              className={`size-1.5 rounded-full ${health?.ok ? "bg-emerald-500" : "bg-muted-foreground/50"}`}
-            />
-            {health?.ok ? `PID ${health.pid}` : "Offline"}
-          </span>
-        </div>
-        <div className="flex items-center gap-1">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={() => void hydrate()}
-            title="Refresh"
-          >
-            <ArrowsClockwiseIcon className="size-3.5" />
-          </Button>
-          <Button variant="default" size="xs" onClick={() => void ipc.openMainWindow()}>
-            <SquaresFourIcon className="size-3" />
-            Workbench
-          </Button>
-        </div>
-      </header>
-
-      {/* Body */}
-      <div className="flex-1 space-y-3 overflow-y-auto px-3.5 pb-3">
-        {/* CLI PATH Install Prompt */}
-        {showCliBanner && (
-          <div className="flex items-center justify-between gap-2 rounded-2xl bg-card px-3.5 py-2.5 text-xs">
-            <div className="flex items-center gap-2 font-medium">
-              <TerminalWindowIcon className="size-3.5 text-brand-accent" />
-              <span>
-                {cliStatus.state === "outdated" ? "CLI link outdated" : "Install `telpora` CLI"}
-              </span>
-            </div>
-            <Button
-              size="xs"
-              variant="secondary"
-              disabled={busyKey !== null}
-              onClick={() => void handleInstallCli()}
+          <div className="mt-5 w-full space-y-2">
+            <button
+              type="button"
+              onClick={async () => {
+                await ipc.hideTrayWindow();
+                await ipc.openMainWindow();
+                void ipc.loginWithBrowser(null, null).catch(() => {});
+              }}
+              className="flex h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-brand-accent px-3 text-xs font-semibold text-brand-accent-foreground transition-all hover:brightness-95"
             >
-              {busyKey === "cli" ? "…" : "Install"}
+              <CloudIcon size={15} weight="duotone" />
+              <span>Continue with Telpora Cloud</span>
+            </button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="w-full justify-center rounded-xl"
+              onClick={async () => {
+                await ipc.hideTrayWindow();
+                await ipc.openMainWindow();
+              }}
+            >
+              <HardDrivesIcon size={14} className="mr-1.5" />
+              Connect Self-Hosted Server
             </Button>
           </div>
-        )}
+        </div>
 
-        {/* Quick Share Input */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleQuickShare(quickTarget, "quick");
-          }}
-          className="flex items-center gap-1.5"
-        >
-          <div className="min-w-0 flex-1">
-            <TextInput
-              value={quickTarget}
-              onChange={setQuickTarget}
-              placeholder="Port or URL (e.g. 3000)"
-              className="h-8 text-xs"
-              disabled={busyKey !== null}
-            />
-          </div>
-          <Button
-            type="submit"
-            size="sm"
-            variant="secondary"
-            className="h-8 shrink-0"
-            disabled={busyKey !== null || !quickTarget.trim()}
+        <div className="flex items-center justify-end border-t border-border/50 pt-2.5">
+          <button
+            type="button"
+            onClick={() => void ipc.quitUiKeepTunnels()}
+            className="inline-flex items-center gap-1 text-[11.5px] text-muted-foreground transition-colors hover:text-foreground"
           >
-            <LightningIcon className="size-3.5" />
-            {busyKey === "quick" ? "…" : "Expose"}
-          </Button>
-        </form>
+            <PowerIcon size={13} />
+            <span>Quit Telpora</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
 
+  return (
+    <div
+      className={cn(
+        "relative flex h-dvh w-full flex-col overflow-hidden rounded-2xl border border-border/60 bg-popover/92 text-popover-foreground select-none",
+        draggingFolder && "ring-2 ring-brand-accent",
+      )}
+    >
+      {/* Header */}
+      <header className="flex shrink-0 items-center justify-between border-b border-border/50 px-3.5 py-2.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <TelporaMark className="size-4 shrink-0" />
+          <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+            {activeLabel}
+          </span>
+          {snapshot?.auth_state === "offline" ? (
+            <span className="rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning">
+              Offline
+            </span>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          onClick={async () => {
+            await ipc.hideTrayWindow();
+            await ipc.openMainWindow();
+          }}
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+        >
+          <span>Workbench</span>
+          <ArrowSquareOutIcon size={12} />
+        </button>
+      </header>
+
+      {/* Quick Expose */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void handleExpose(quickPort);
+        }}
+        className="flex shrink-0 items-center gap-1.5 border-b border-border/50 px-3.5 py-2.5"
+      >
+        <input
+          type="text"
+          value={quickPort}
+          onChange={(e) => setQuickPort(e.target.value)}
+          placeholder="Port or URL (e.g. 3000)"
+          className="h-8 min-w-0 flex-1 rounded-lg border border-border/60 bg-background/70 px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-foreground/25 focus:outline-none"
+        />
+        <button
+          type="submit"
+          disabled={starting || !quickPort.trim()}
+          className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-brand-accent px-2.5 text-xs font-semibold text-brand-accent-foreground transition-all hover:brightness-95 disabled:opacity-45"
+        >
+          <LightningIcon size={12} weight="fill" />
+          <span>Expose</span>
+        </button>
+      </form>
+
+      {error ? (
+        <div className="mx-3.5 mt-2 rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
+          {error}
+        </div>
+      ) : null}
+
+      {/* Scrollable Body */}
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 py-3">
         {/* Active Tunnels */}
         <section className="space-y-1.5">
-          <div className="flex items-center justify-between px-1">
-            <span className="text-[10.5px] font-semibold tracking-widest text-muted-foreground/70 uppercase">
-              Active Tunnels ({tunnels.length})
-            </span>
+          <div className="flex items-center justify-between text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+            <span>Active Tunnels</span>
             {tunnels.length > 0 ? (
-              <button
-                type="button"
-                onClick={() => void ipc.stopAllTunnels()}
-                className="cursor-pointer text-[11px] font-medium text-destructive hover:opacity-80"
-              >
-                Stop all
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void ipc.openMainWindow()}
-                className="flex cursor-pointer items-center gap-0.5 text-[11px] font-medium text-emerald-500 hover:opacity-80"
-              >
-                <PlusIcon className="size-3" /> New
-              </button>
-            )}
+              <span className="font-mono tabular-nums">{tunnels.length}</span>
+            ) : null}
           </div>
-
           {tunnels.length === 0 ? (
-            <div className="rounded-2xl bg-card px-4 py-5 text-center text-xs text-muted-foreground">
-              No active tunnels. Expose a port above or a local service below.
+            <div className="rounded-xl border border-dashed border-border/60 px-3 py-4 text-center text-[11.5px] text-muted-foreground">
+              No active tunnels. Enter a port above or drop a folder here.
             </div>
           ) : (
-            <div className="space-y-1.5">
+            <div className="divide-y divide-border/40 overflow-hidden rounded-xl border border-border/50 bg-card/80">
               {tunnels.map((t) => {
                 const url = t.public_urls[0] ?? "";
-                const ttl = formatCountdown(t.expires_at_unix_ms, nowMs);
                 return (
                   <div
                     key={t.id}
-                    className="rounded-2xl bg-card px-3.5 py-2.5 transition-colors hover:bg-card/80"
+                    className="flex items-center justify-between gap-2 px-2.5 py-2"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="truncate text-xs font-semibold">{t.name}</span>
-                        <Badge variant="outline" className="font-mono text-[9px] uppercase">
-                          {t.profile}
-                        </Badge>
-                        {t.origin === "mcp" && (
-                          <Badge variant="secondary" className="gap-1 text-[9px]">
-                            <RobotIcon className="size-2.5" />
-                            MCP{ttl ? ` ${ttl}` : ""}
-                          </Badge>
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={cn(
+                          "size-2 shrink-0 rounded-full",
+                          t.status === "connected" ? "bg-success" : "bg-warning",
                         )}
-                      </div>
-                      <div className="flex items-center gap-0.5">
-                        {url && (
-                          <>
-                            <CopyButton value={url} />
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              title="QR Code"
-                              onClick={() => void handleShowQr(url)}
-                            >
-                              <QrCodeIcon className="size-3.5" />
-                            </Button>
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              title="Open URL"
-                              onClick={() => void openExternalUrl(url)}
-                            >
-                              <ArrowSquareOutIcon className="size-3.5" />
-                            </Button>
-                          </>
-                        )}
-                        <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          className="text-destructive hover:bg-destructive/10"
-                          title="Stop tunnel"
-                          onClick={() => void ipc.stopTunnel(t.id)}
-                        >
-                          <StopIcon className="size-3" />
-                        </Button>
+                      />
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium text-foreground">
+                          {t.name}
+                        </div>
+                        <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                          {url.replace(/^https?:\/\//, "") || t.local_target}
+                        </div>
                       </div>
                     </div>
-                    <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
-                      {url || t.local_target}
-                    </p>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {url ? <CopyButton value={url} size="icon-xs" /> : null}
+                      {url.startsWith("http") ? (
+                        <button
+                          type="button"
+                          title="Open"
+                          onClick={() => void openExternalUrl(url)}
+                          className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground"
+                        >
+                          <ArrowSquareOutIcon size={13} />
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        title="Stop"
+                        onClick={async () => {
+                          await ipc.stopTunnel(t.id);
+                          setTunnels(await ipc.listTunnels());
+                        }}
+                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                      >
+                        <StopCircleIcon size={14} />
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -375,81 +305,68 @@ export function TrayApp() {
         </section>
 
         {/* Detected Local Services */}
-        <section className="space-y-1.5">
-          <span className="px-1 text-[10.5px] font-semibold tracking-widest text-muted-foreground/70 uppercase">
-            Local Services
-          </span>
-          {services.length === 0 ? (
-            <p className="px-1 text-[11px] text-muted-foreground">
-              No listening dev servers detected yet.
-            </p>
-          ) : (
-            <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card">
-              {services.map((svc) => (
+        {services.length > 0 ? (
+          <section className="space-y-1.5">
+            <div className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+              Local Services
+            </div>
+            <div className="divide-y divide-border/40 overflow-hidden rounded-xl border border-border/50 bg-card/80">
+              {services.slice(0, 4).map((svc) => (
                 <div
-                  key={svc.id}
-                  className="flex items-center justify-between gap-2 px-3.5 py-2.5"
+                  key={`${svc.source}-${svc.port}-${svc.name}`}
+                  className="flex items-center justify-between gap-2 px-2.5 py-2"
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <LightningIcon className="size-3 shrink-0 text-muted-foreground" />
-                      <span className="truncate text-xs font-medium">{svc.name}</span>
+                    <div className="truncate text-xs font-medium text-foreground">{svc.name}</div>
+                    <div className="font-mono text-[10.5px] text-muted-foreground">
+                      :{svc.port}
                     </div>
-                    <p className="truncate font-mono text-[10px] text-muted-foreground">
-                      {svc.target_url}
-                      {svc.port ? ` · :${svc.port}` : ""}
-                    </p>
                   </div>
                   <Button
-                    variant="secondary"
-                    size="xs"
-                    disabled={busyKey !== null}
-                    onClick={() => void handleQuickShare(svc.target_url, svc.id)}
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={starting}
+                    onClick={() =>
+                      void handleExpose(
+                        `127.0.0.1:${svc.port}`,
+                        svc.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
+                      )
+                    }
                   >
-                    {busyKey === svc.id ? "…" : "Expose"}
+                    Expose
                   </Button>
                 </div>
               ))}
             </div>
-          )}
-        </section>
-
-        {/* Static Folder Picker */}
-        <button
-          type="button"
-          disabled={busyKey !== null}
-          onClick={() => void handleBrowseFolder()}
-          className={`flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl px-3.5 py-3 text-xs transition-colors disabled:opacity-60 ${
-            draggingFolder
-              ? "bg-emerald-500/15 text-foreground ring-1 ring-emerald-500"
-              : "bg-card text-muted-foreground hover:text-foreground"
-          }`}
-        >
-          <FolderSimplePlusIcon className="size-4 text-emerald-500" />
-          <span>
-            {busyKey === "folder"
-              ? "Publishing static folder…"
-              : draggingFolder
-                ? "Release to publish folder live"
-                : "Share a static folder…"}
-          </span>
-        </button>
+          </section>
+        ) : null}
       </div>
 
-      {/* Footer Strip */}
-      <footer className="flex items-center justify-between gap-2 border-t border-border/50 bg-card px-4 py-2.5">
-        <Button
-          size="xs"
-          variant="ghost"
+      {/* Drop overlay */}
+      {draggingFolder ? (
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-popover/95">
+          <FolderOpenIcon size={28} weight="duotone" className="text-brand-accent" />
+          <span className="text-xs font-medium text-foreground">Drop folder to share</span>
+        </div>
+      ) : null}
+
+      {/* Footer */}
+      <footer className="flex shrink-0 items-center justify-between border-t border-border/50 px-3.5 py-2 text-[11px] text-muted-foreground">
+        <button
+          type="button"
           onClick={() => void ipc.quitUiKeepTunnels()}
-          title="Close Desktop UI while keeping background tunnels alive"
+          className="transition-colors hover:text-foreground"
         >
-          Quit UI (Keep Tunnels)
-        </Button>
-        <Button size="xs" variant="destructive" onClick={() => void ipc.stopAllAndQuit()}>
-          <PowerIcon className="size-3" />
-          Stop All &amp; Quit
-        </Button>
+          Quit UI
+        </button>
+        <button
+          type="button"
+          onClick={() => void ipc.stopAllAndQuit()}
+          className="transition-colors hover:text-destructive"
+        >
+          Stop All & Quit
+        </button>
       </footer>
     </div>
   );

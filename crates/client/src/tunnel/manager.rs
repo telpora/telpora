@@ -21,10 +21,11 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::daemon::refresh::TokenRefreshCoordinator;
 use crate::detect::vite::{ViteHotGuard, detect_vite_hot};
 use crate::discovery::DiscoveryClient;
 use crate::inspector::{Inspector, now_unix_ms};
-use crate::keychain::{Keychain, TokenSlot};
+use crate::keychain::{FileFallback, Keychain, TokenSlot};
 use crate::mcp::{DEFAULT_MCP_TUNNEL_TTL_SECS, McpPortPolicy, validate_mcp_target};
 use crate::profile::{Profile, ProfileStore};
 use crate::static_server::{StaticServerHandle, StaticServerOptions, start_static_server};
@@ -35,7 +36,7 @@ use crate::tunnel::forwarder::{
 };
 use crate::tunnel::stack::compile_project_stack;
 use crate::tunnel::{
-    ReconnectPolicy, TunnelConfig, TunnelEvent, TunnelHandle, connect_with_routing,
+    ReconnectPolicy, TokenProvider, TunnelConfig, TunnelEvent, TunnelHandle, connect_with_routing,
 };
 
 /// Origin of a managed tunnel (used to enforce D14 MCP guardrails & render `MCP` badge + TTL).
@@ -221,7 +222,6 @@ pub struct TunnelManagerPaths {
     pub allowlist_path: PathBuf,
     pub oob_secret: Vec<u8>,
     pub vite_journal_path: PathBuf,
-    pub use_os_keychain: bool,
 }
 
 /// Manages all active local tunnels across multiple profiles inside `telporad`.
@@ -230,6 +230,7 @@ pub struct TunnelManager {
     inner: Arc<RwLock<HashMap<String, ManagedEntry>>>,
     inspector: Inspector,
     paths: TunnelManagerPaths,
+    refresh: Arc<TokenRefreshCoordinator>,
     events_tx: broadcast::Sender<TunnelManagerEvent>,
 }
 
@@ -237,11 +238,22 @@ impl TunnelManager {
     /// Creates a new [`TunnelManager`] wired to `inspector` and `paths`.
     #[must_use]
     pub fn new(inspector: Inspector, paths: TunnelManagerPaths) -> Self {
+        Self::with_refresh(inspector, paths, Arc::new(TokenRefreshCoordinator::new()))
+    }
+
+    /// Creates a new [`TunnelManager`] sharing an existing [`TokenRefreshCoordinator`].
+    #[must_use]
+    pub fn with_refresh(
+        inspector: Inspector,
+        paths: TunnelManagerPaths,
+        refresh: Arc<TokenRefreshCoordinator>,
+    ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             inspector,
             paths,
+            refresh,
             events_tx,
         }
     }
@@ -289,6 +301,23 @@ impl TunnelManager {
         stopped
     }
 
+    /// Stops all active tunnel entries belonging to `profile_name` and returns the count stopped.
+    pub fn stop_by_profile(&self, profile_name: &str) -> usize {
+        let ids: Vec<String> = self
+            .list()
+            .into_iter()
+            .filter(|t| t.profile == profile_name)
+            .map(|t| t.id)
+            .collect();
+        let mut count = 0;
+        for id in ids {
+            if self.stop(&id) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Count of tunnels in active/connecting/reconnecting states.
     #[must_use]
     pub fn active_count(&self) -> usize {
@@ -303,12 +332,37 @@ impl TunnelManager {
             .count()
     }
 
-    fn resolve_profile_and_token(
+    fn make_keychain(&self) -> Keychain {
+        Keychain::with_backend(
+            Box::new(FileFallback::new(&self.paths.credentials_path)),
+            true,
+        )
+    }
+
+    fn build_token_provider(&self, profile: Profile, slot: TokenSlot) -> TokenProvider {
+        let refresh = Arc::clone(&self.refresh);
+        let credentials_path = self.paths.credentials_path.clone();
+        Arc::new(move || {
+            let refresh = Arc::clone(&refresh);
+            let profile = profile.clone();
+            let credentials_path = credentials_path.clone();
+            Box::pin(async move {
+                let kc =
+                    Keychain::with_backend(Box::new(FileFallback::new(&credentials_path)), true);
+                refresh
+                    .resolve_fresh_token(&profile, &kc, slot)
+                    .await
+                    .map_err(|e| crate::Error::Tunnel(e.to_string()))
+            })
+        })
+    }
+
+    async fn resolve_profile_and_token(
         &self,
         profile_name: Option<&str>,
         origin: TunnelOrigin,
         edge_url_override: Option<&str>,
-    ) -> Result<(Profile, String, String), String> {
+    ) -> Result<(Profile, String, String, Option<TokenProvider>), String> {
         let store = ProfileStore::load(&self.paths.profiles_path).map_err(|e| e.to_string())?;
         let profile = store
             .resolve(profile_name)
@@ -320,47 +374,55 @@ impl TunnelManager {
             None => profile.websocket_connect_url().map_err(|e| e.to_string())?,
         };
 
-        let keychain = if self.paths.use_os_keychain {
-            Keychain::default_system()
-                .unwrap_or_else(|_| Keychain::file_only(&self.paths.credentials_path))
-        } else {
-            Keychain::file_only(&self.paths.credentials_path)
-        };
-
+        let keychain = self.make_keychain();
         let slot = match origin {
             TunnelOrigin::User => TokenSlot::Interactive,
             TunnelOrigin::Mcp => TokenSlot::Mcp,
         };
 
         // Strict host-binding validation whenever connecting to the profile's own URL.
-        let token = if edge_url_override.is_none() {
-            keychain
-                .resolve_token(&profile, slot, &ws_url)
-                .map_err(|e| e.to_string())?
+        let (token, provider) = if edge_url_override.is_none() {
+            profile
+                .validate_target_url(&ws_url)
+                .map_err(|e| e.to_string())?;
+            let tok = self
+                .refresh
+                .resolve_fresh_token(&profile, &keychain, slot)
+                .await
+                .map_err(|_| match origin {
+                    TunnelOrigin::Mcp => format!(
+                        "no dedicated MCP token ('tlp_mcp_') configured for profile '{}'; configure MCP in Settings or run `telpora ai install-mcp`",
+                        profile.name
+                    ),
+                    TunnelOrigin::User => format!(
+                        "no active session for connection '{}'; please sign in",
+                        profile.name
+                    ),
+                })?;
+            let provider = if origin == TunnelOrigin::User {
+                Some(self.build_token_provider(profile.clone(), slot))
+            } else {
+                None
+            };
+            (tok, provider)
         } else {
-            keychain
-                .resolve_token_with_env(&profile, slot, |k| {
-                    if self.paths.use_os_keychain {
-                        std::env::var(k).ok()
-                    } else {
-                        None
-                    }
-                })
+            let tok = keychain
+                .resolve_token_with_env(&profile, slot, |k| std::env::var(k).ok())
                 .map_err(|e| e.to_string())?
+                .ok_or_else(|| match origin {
+                    TunnelOrigin::Mcp => format!(
+                        "no dedicated MCP token ('tlp_mcp_') configured for profile '{}'",
+                        profile.name
+                    ),
+                    TunnelOrigin::User => format!(
+                        "no API token configured for profile '{}'; run `telpora login`",
+                        profile.name
+                    ),
+                })?;
+            (tok, None)
         };
 
-        let token = token.ok_or_else(|| match origin {
-            TunnelOrigin::Mcp => format!(
-                "no dedicated MCP token ('tlp_mcp_') configured for profile '{}'; run `telpora login --mcp`",
-                profile.name
-            ),
-            TunnelOrigin::User => format!(
-                "no API token configured for profile '{}'; run `telpora login`",
-                profile.name
-            ),
-        })?;
-
-        Ok((profile, ws_url, token))
+        Ok((profile, ws_url, token, provider))
     }
 
     fn enforce_mcp_target_guardrails(&self, target: &str) -> Result<String, String> {
@@ -377,11 +439,9 @@ impl TunnelManager {
         &self,
         req: StartHttpTunnelRequest,
     ) -> Result<ManagedTunnelSnapshot, String> {
-        let (profile, mut ws_url, token) = self.resolve_profile_and_token(
-            req.profile.as_deref(),
-            req.origin,
-            req.edge_url.as_deref(),
-        )?;
+        let (profile, mut ws_url, token, token_provider) = self
+            .resolve_profile_and_token(req.profile.as_deref(), req.origin, req.edge_url.as_deref())
+            .await?;
 
         if profile.edition == Edition::Server {
             if req.policy.has_cloud_only_fields() {
@@ -503,6 +563,8 @@ impl TunnelManager {
             TunnelConfig {
                 edge_ws_url: ws_url,
                 token,
+                token_provider,
+                workspace_id: profile.workspace_id,
                 client_version: env!("CARGO_PKG_VERSION").to_owned(),
                 requested_region: selected_region.clone(),
                 routes: vec![RouteRequest {
@@ -593,11 +655,9 @@ impl TunnelManager {
         &self,
         req: StartTcpTunnelRequest,
     ) -> Result<ManagedTunnelSnapshot, String> {
-        let (profile, mut ws_url, token) = self.resolve_profile_and_token(
-            req.profile.as_deref(),
-            req.origin,
-            req.edge_url.as_deref(),
-        )?;
+        let (profile, mut ws_url, token, token_provider) = self
+            .resolve_profile_and_token(req.profile.as_deref(), req.origin, req.edge_url.as_deref())
+            .await?;
 
         let effective_target = if req.origin == TunnelOrigin::Mcp {
             let normalized = if req.target.parse::<u16>().is_ok() {
@@ -643,6 +703,8 @@ impl TunnelManager {
             TunnelConfig {
                 edge_ws_url: ws_url,
                 token,
+                token_provider,
+                workspace_id: profile.workspace_id,
                 client_version: env!("CARGO_PKG_VERSION").to_owned(),
                 requested_region: selected_region.clone(),
                 routes: vec![RouteRequest {
@@ -772,11 +834,13 @@ impl TunnelManager {
         req: StartStackRequest,
     ) -> Result<ManagedTunnelSnapshot, String> {
         let profile_override = req.profile.as_deref().or(req.config.profile.as_deref());
-        let (profile, mut ws_url, token) = self.resolve_profile_and_token(
-            profile_override,
-            TunnelOrigin::User,
-            req.edge_url.as_deref(),
-        )?;
+        let (profile, mut ws_url, token, token_provider) = self
+            .resolve_profile_and_token(
+                profile_override,
+                TunnelOrigin::User,
+                req.edge_url.as_deref(),
+            )
+            .await?;
 
         let compiled = compile_project_stack(
             &req.config,
@@ -801,6 +865,8 @@ impl TunnelManager {
             TunnelConfig {
                 edge_ws_url: ws_url,
                 token,
+                token_provider,
+                workspace_id: profile.workspace_id,
                 client_version: env!("CARGO_PKG_VERSION").to_owned(),
                 requested_region: selected_region.clone(),
                 routes: compiled.routes,

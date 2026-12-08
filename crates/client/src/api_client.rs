@@ -1,11 +1,40 @@
 //! Profile-aware REST client for interacting with Telpora Cloud Console or self-hosted
 //! `telpora-server` resource APIs (subdomains, custom domains, TCP ports, Cloud Webhook Inbox).
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::keychain::{Keychain, TokenSlot};
 use crate::profile::Profile;
 use crate::stacks::{PresetCatalogPayload, StackPresetRecord};
+
+/// Summary of a Telpora Cloud workspace returned by `GET /api/v1/workspaces`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSummary {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub plan: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub personal: bool,
+}
+
+/// Response payload returned by `POST /api/v1/tokens/mcp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionMcpTokenResponse {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+    pub prefix: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
 
 /// Outcome of fetching `GET /api/v1/presets` with conditional `If-None-Match` ETag support.
 #[derive(Debug, Clone)]
@@ -22,6 +51,7 @@ pub enum PresetCatalogFetch {
 pub struct ControlPlaneApi {
     base_url: String,
     token: String,
+    workspace_id: Option<Uuid>,
     http: reqwest::Client,
 }
 
@@ -32,11 +62,19 @@ impl ControlPlaneApi {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             token: token.into(),
+            workspace_id: None,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    /// Attaches an optional Cloud workspace ID sent via `X-Telpora-Workspace`.
+    #[must_use]
+    pub fn with_workspace(mut self, workspace_id: Option<Uuid>) -> Self {
+        self.workspace_id = workspace_id;
+        self
     }
 
     /// Resolves credentials for `profile` (verifying host-binding) and builds a [`ControlPlaneApi`].
@@ -54,16 +92,24 @@ impl ControlPlaneApi {
                     profile.name
                 )
             })?;
-        Ok(Self::new(&profile.server_url, token))
+        Ok(Self::new(&profile.server_url, token).with_workspace(profile.workspace_id))
+    }
+
+    fn apply_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = req
+            .bearer_auth(&self.token)
+            .header("accept", "application/json");
+        if let Some(ws) = self.workspace_id {
+            req.header("x-telpora-workspace", ws.to_string())
+        } else {
+            req
+        }
     }
 
     async fn get_json(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url, path);
         let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.token)
-            .header("accept", "application/json")
+            .apply_headers(self.http.get(&url))
             .send()
             .await
             .map_err(|e| format!("request failed ({url}): {e}"))?;
@@ -78,10 +124,7 @@ impl ControlPlaneApi {
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url, path);
         let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.token)
-            .header("accept", "application/json")
+            .apply_headers(self.http.post(&url))
             .json(body)
             .send()
             .await
@@ -100,10 +143,7 @@ impl ControlPlaneApi {
     async fn delete_json(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url, path);
         let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(&self.token)
-            .header("accept", "application/json")
+            .apply_headers(self.http.delete(&url))
             .send()
             .await
             .map_err(|e| format!("request failed ({url}): {e}"))?;
@@ -120,6 +160,26 @@ impl ControlPlaneApi {
 
     pub async fn whoami(&self) -> Result<Value, String> {
         self.get_json("/api/v1/whoami").await
+    }
+
+    pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceSummary>, String> {
+        let val = self.get_json("/api/v1/workspaces").await?;
+        let list = val
+            .get("workspaces")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        serde_json::from_value(list).map_err(|e| format!("invalid workspaces response: {e}"))
+    }
+
+    pub async fn provision_mcp_token(
+        &self,
+        device_name: Option<&str>,
+    ) -> Result<ProvisionMcpTokenResponse, String> {
+        let body = serde_json::json!({
+            "name": device_name.unwrap_or("Local MCP"),
+        });
+        let val = self.post_json("/api/v1/tokens/mcp", &body).await?;
+        serde_json::from_value(val).map_err(|e| format!("invalid MCP token response: {e}"))
     }
 
     pub async fn regions(&self) -> Result<Value, String> {
@@ -189,11 +249,7 @@ impl ControlPlaneApi {
     /// Fetches `/api/v1/presets` with optional `If-None-Match` ETag header (authenticated).
     pub async fn fetch_presets(&self, etag: Option<&str>) -> Result<PresetCatalogFetch, String> {
         let url = format!("{}/api/v1/presets", self.base_url);
-        let mut req = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.token)
-            .header("accept", "application/json");
+        let mut req = self.apply_headers(self.http.get(&url));
         if let Some(tag) = etag.filter(|t| !t.trim().is_empty()) {
             req = req.header("if-none-match", tag);
         }
@@ -276,10 +332,7 @@ impl ControlPlaneApi {
     ) -> Result<StackPresetRecord, String> {
         let url = format!("{}/api/v1/presets/{id}", self.base_url);
         let resp = self
-            .http
-            .patch(&url)
-            .bearer_auth(&self.token)
-            .header("accept", "application/json")
+            .apply_headers(self.http.patch(&url))
             .json(body)
             .send()
             .await

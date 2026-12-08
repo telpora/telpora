@@ -1,26 +1,258 @@
-//! Profile management, isolated Keychain token slots, and RFC 8628 Device Flow commands.
+//! Connections, OAuth 2.1 loopback authentication, workspace switching, and silent MCP provisioning.
 
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
-use telpora_client::daemon::protocol::{ProfileRecord, ProfileSnapshot, SaveProfileRequest};
-use telpora_client::discovery::{DeviceCodeResponse, DevicePollStatus, DiscoveryClient};
-use telpora_client::keychain::{Keychain, TokenSlot};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+use telpora_client::daemon::protocol::{ProfileRecord, ProfileSnapshot, WorkspacesResponse};
+use telpora_client::discovery::DiscoveryClient;
+use telpora_client::keychain::TokenSlot;
+use telpora_client::oauth::{OAUTH_CLIENT_DESKTOP, default_cloud_url, run_oauth_loopback_login};
+use telpora_client::profile::{Profile, normalize_server_url};
+use telpora_protocol::Edition;
 
 use crate::state::AppState;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenStatusView {
-    pub profile: String,
-    pub slot: String,
-    pub configured: bool,
-    pub masked: Option<String>,
+fn derive_connection_name(server_url: &str, edition: Edition) -> String {
+    if edition == Edition::Cloud {
+        return "cloud".to_owned();
+    }
+    let host = server_url
+        .split("://")
+        .nth(1)
+        .unwrap_or(server_url)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let sanitized: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    if !trimmed.is_empty() {
+        return trimmed.chars().take(48).collect();
+    }
+    "server".to_owned()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DevicePollView {
-    pub status: String,
-    pub token_stored: bool,
-    pub scopes: Vec<String>,
+fn device_display_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Telpora Desktop ({})", std::env::consts::OS))
+}
+
+fn focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+pub fn get_default_cloud_url() -> String {
+    default_cloud_url()
+}
+
+#[tauri::command]
+pub async fn cancel_browser_login(state: State<'_, AppState>) -> Result<bool, String> {
+    state.cancel_oauth_flow().await;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn login_with_browser(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: Option<String>,
+    profile_name: Option<String>,
+) -> Result<ProfileSnapshot, String> {
+    let raw_url = server_url
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_cloud_url);
+    let normalized_url = normalize_server_url(&raw_url).map_err(|e| e.to_string())?;
+
+    let disco = DiscoveryClient::new().map_err(|e| e.to_string())?;
+    let caps = disco
+        .capabilities(&normalized_url)
+        .await
+        .map_err(|e| format!("Could not reach {normalized_url}: {e}"))?;
+    let edition = caps.edition;
+
+    let cancel = state.begin_oauth_flow().await;
+    let device_label = device_display_name();
+    let app_for_open = app.clone();
+
+    let bundle = run_oauth_loopback_login(
+        &normalized_url,
+        OAUTH_CLIENT_DESKTOP,
+        Some(&device_label),
+        cancel,
+        move |auth_url| {
+            app_for_open
+                .opener()
+                .open_url(auth_url, None::<&str>)
+                .map_err(|e| {
+                    telpora_client::Error::DeviceFlow(format!("Failed opening browser: {e}"))
+                })
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut store = state.load_profile_store()?;
+    let existing_same_url = store
+        .list()
+        .into_iter()
+        .find(|p| p.server_url == normalized_url)
+        .cloned();
+    let name = profile_name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing_same_url.as_ref().map(|p| p.name.clone()))
+        .unwrap_or_else(|| derive_connection_name(&normalized_url, edition));
+
+    let profile = Profile::new(
+        &name,
+        &normalized_url,
+        edition,
+        existing_same_url.and_then(|p| p.workspace_id),
+        if edition == Edition::Cloud {
+            Some("auto".to_owned())
+        } else {
+            None
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let kc = state.open_keychain()?;
+    kc.store_bundle(&profile, &bundle)
+        .map_err(|e| e.to_string())?;
+
+    store.upsert(profile.clone()).map_err(|e| e.to_string())?;
+    store.set_active(&profile.name).map_err(|e| e.to_string())?;
+    store.save().map_err(|e| e.to_string())?;
+
+    focus_main_window(&app);
+    let _ = app.emit("profiles://updated", &profile.name);
+
+    let daemon = state.daemon().await?;
+    daemon.profiles_active().await
+}
+
+#[tauri::command]
+pub async fn connect_with_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: Option<String>,
+    token: String,
+    profile_name: Option<String>,
+) -> Result<ProfileSnapshot, String> {
+    let trimmed_token = token.trim();
+    if trimmed_token.is_empty() {
+        return Err("API token cannot be empty.".to_owned());
+    }
+    let raw_url = server_url
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_cloud_url);
+    let normalized_url = normalize_server_url(&raw_url).map_err(|e| e.to_string())?;
+
+    let disco = DiscoveryClient::new().map_err(|e| e.to_string())?;
+    let caps = disco
+        .capabilities(&normalized_url)
+        .await
+        .map_err(|e| format!("Could not reach {normalized_url}: {e}"))?;
+    let edition = caps.edition;
+
+    let mut store = state.load_profile_store()?;
+    let existing_same_url = store
+        .list()
+        .into_iter()
+        .find(|p| p.server_url == normalized_url)
+        .cloned();
+    let name = profile_name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing_same_url.as_ref().map(|p| p.name.clone()))
+        .unwrap_or_else(|| derive_connection_name(&normalized_url, edition));
+
+    let profile = Profile::new(
+        &name,
+        &normalized_url,
+        edition,
+        existing_same_url.and_then(|p| p.workspace_id),
+        if edition == Edition::Cloud {
+            Some("auto".to_owned())
+        } else {
+            None
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Verify token before persisting so invalid tokens fail fast with a clear message.
+    disco
+        .whoami(&profile, trimmed_token)
+        .await
+        .map_err(|e| format!("Token rejected by server: {e}"))?;
+
+    let kc = state.open_keychain()?;
+    kc.store_token(&profile, TokenSlot::Interactive, trimmed_token)
+        .map_err(|e| e.to_string())?;
+
+    store.upsert(profile.clone()).map_err(|e| e.to_string())?;
+    store.set_active(&profile.name).map_err(|e| e.to_string())?;
+    store.save().map_err(|e| e.to_string())?;
+
+    let _ = app.emit("profiles://updated", &profile.name);
+    let daemon = state.daemon().await?;
+    daemon.profiles_active().await
+}
+
+#[tauri::command]
+pub async fn list_workspaces(state: State<'_, AppState>) -> Result<WorkspacesResponse, String> {
+    let daemon = state.daemon().await?;
+    daemon.list_workspaces().await
+}
+
+#[tauri::command]
+pub async fn switch_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_name: Option<String>,
+    workspace_id: String,
+) -> Result<ProfileSnapshot, String> {
+    let daemon = state.daemon().await?;
+    daemon
+        .switch_workspace(profile_name.clone(), workspace_id)
+        .await?;
+    let _ = app.emit("profiles://updated", profile_name.unwrap_or_default());
+    daemon.profiles_active().await
+}
+
+#[tauri::command]
+pub async fn provision_mcp_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_name: Option<String>,
+) -> Result<bool, String> {
+    let daemon = state.daemon().await?;
+    let ok = daemon
+        .provision_mcp_token(profile_name.clone(), Some(device_display_name()))
+        .await?;
+    let _ = app.emit("profiles://updated", profile_name.unwrap_or_default());
+    Ok(ok)
 }
 
 fn parse_slot(slot: &str) -> Result<TokenSlot, String> {
@@ -46,18 +278,6 @@ pub async fn get_active_profile(state: State<'_, AppState>) -> Result<ProfileSna
 }
 
 #[tauri::command]
-pub async fn save_profile(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    request: SaveProfileRequest,
-) -> Result<ProfileRecord, String> {
-    let daemon = state.daemon().await?;
-    let saved = daemon.profiles_save(&request).await?;
-    let _ = app.emit("profiles://updated", &saved.name);
-    Ok(saved)
-}
-
-#[tauri::command]
 pub async fn select_profile(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -67,6 +287,18 @@ pub async fn select_profile(
     let snap = daemon.profiles_select(&name).await?;
     let _ = app.emit("profiles://updated", &name);
     Ok(snap)
+}
+
+#[tauri::command]
+pub async fn logout_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<bool, String> {
+    let daemon = state.daemon().await?;
+    let ok = daemon.profiles_logout(&name).await?;
+    let _ = app.emit("profiles://updated", &name);
+    Ok(ok)
 }
 
 #[tauri::command]
@@ -82,37 +314,12 @@ pub async fn delete_profile(
 }
 
 #[tauri::command]
-pub fn store_profile_token(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    profile_name: String,
-    slot: String,
-    token: String,
-) -> Result<TokenStatusView, String> {
-    let parsed_slot = parse_slot(&slot)?;
-    let store = state.load_profile_store()?;
-    let profile = store
-        .get(&profile_name)
-        .ok_or_else(|| format!("profile '{profile_name}' not found"))?;
-    let kc = state.open_keychain()?;
-    kc.store_token(profile, parsed_slot, token.trim())
-        .map_err(|e| e.to_string())?;
-    let _ = app.emit("profiles://updated", &profile_name);
-    Ok(TokenStatusView {
-        profile: profile_name,
-        slot,
-        configured: true,
-        masked: Some(Keychain::mask_token(token.trim())),
-    })
-}
-
-#[tauri::command]
 pub fn delete_profile_token(
     app: AppHandle,
     state: State<'_, AppState>,
     profile_name: String,
     slot: String,
-) -> Result<TokenStatusView, String> {
+) -> Result<bool, String> {
     let parsed_slot = parse_slot(&slot)?;
     let store = state.load_profile_store()?;
     let profile = store
@@ -122,114 +329,5 @@ pub fn delete_profile_token(
     kc.delete_token(profile, parsed_slot)
         .map_err(|e| e.to_string())?;
     let _ = app.emit("profiles://updated", &profile_name);
-    Ok(TokenStatusView {
-        profile: profile_name,
-        slot,
-        configured: false,
-        masked: None,
-    })
-}
-
-#[tauri::command]
-pub fn get_profile_token_masked(
-    state: State<'_, AppState>,
-    profile_name: String,
-    slot: String,
-) -> Result<TokenStatusView, String> {
-    let parsed_slot = parse_slot(&slot)?;
-    let store = state.load_profile_store()?;
-    let profile = store
-        .get(&profile_name)
-        .ok_or_else(|| format!("profile '{profile_name}' not found"))?;
-    let kc = state.open_keychain()?;
-    let tok = kc
-        .resolve_token(profile, parsed_slot, &profile.server_url)
-        .map_err(|e| e.to_string())?;
-    Ok(TokenStatusView {
-        profile: profile_name,
-        slot,
-        configured: tok.is_some(),
-        masked: tok.as_deref().map(Keychain::mask_token),
-    })
-}
-
-#[tauri::command]
-pub async fn start_device_login(
-    server_url: String,
-    mcp_slot: bool,
-) -> Result<DeviceCodeResponse, String> {
-    let client = DiscoveryClient::new().map_err(|e| e.to_string())?;
-    let scopes = if mcp_slot {
-        Some(vec![
-            "tunnel:http".to_owned(),
-            "inspector:read".to_owned(),
-            "inspector:replay".to_owned(),
-            "tunnels:read".to_owned(),
-        ])
-    } else {
-        None
-    };
-    client
-        .start_device_flow(&server_url, Some("telpora-desktop"), scopes)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn poll_device_login(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    profile_name: String,
-    device_code: String,
-    mcp_slot: bool,
-) -> Result<DevicePollView, String> {
-    let store = state.load_profile_store()?;
-    let profile = store
-        .get(&profile_name)
-        .ok_or_else(|| format!("profile '{profile_name}' not found"))?
-        .clone();
-    let client = DiscoveryClient::new().map_err(|e| e.to_string())?;
-
-    match client
-        .poll_device_flow_once(&profile.server_url, &device_code)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        DevicePollStatus::Pending => Ok(DevicePollView {
-            status: "pending".to_owned(),
-            token_stored: false,
-            scopes: Vec::new(),
-        }),
-        DevicePollStatus::SlowDown => Ok(DevicePollView {
-            status: "slow_down".to_owned(),
-            token_stored: false,
-            scopes: Vec::new(),
-        }),
-        DevicePollStatus::Denied => Ok(DevicePollView {
-            status: "denied".to_owned(),
-            token_stored: false,
-            scopes: Vec::new(),
-        }),
-        DevicePollStatus::Expired => Ok(DevicePollView {
-            status: "expired".to_owned(),
-            token_stored: false,
-            scopes: Vec::new(),
-        }),
-        DevicePollStatus::Approved(approved) => {
-            let slot = if mcp_slot {
-                TokenSlot::Mcp
-            } else {
-                TokenSlot::Interactive
-            };
-            let kc = state.open_keychain()?;
-            kc.store_token(&profile, slot, &approved.access_token)
-                .map_err(|e| e.to_string())?;
-            let _ = app.emit("profiles://updated", &profile_name);
-            Ok(DevicePollView {
-                status: "approved".to_owned(),
-                token_stored: true,
-                scopes: approved.scopes,
-            })
-        }
-    }
+    Ok(true)
 }

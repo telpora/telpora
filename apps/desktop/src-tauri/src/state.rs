@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use telpora_client::daemon::client::DaemonClient;
 use telpora_client::daemon::daemon_dir;
 use telpora_client::keychain::Keychain;
+use telpora_client::oauth::CancellationToken;
 use telpora_client::profile::{CONFIG_DIR_NAME, ProfileStore};
 use tokio::sync::Mutex;
 
@@ -92,6 +93,7 @@ pub struct AppState {
     client: Arc<Mutex<Option<DaemonClient>>>,
     prefs: Arc<RwLock<DesktopPrefs>>,
     bundled_cli_path: Arc<RwLock<Option<PathBuf>>>,
+    oauth_cancel: Arc<Mutex<Option<CancellationToken>>>,
 }
 
 impl Default for AppState {
@@ -107,6 +109,26 @@ impl AppState {
             client: Arc::new(Mutex::new(None)),
             prefs: Arc::new(RwLock::new(DesktopPrefs::load())),
             bundled_cli_path: Arc::new(RwLock::new(None)),
+            oauth_cancel: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Cancels any previous in-flight browser OAuth login and registers a fresh cancellation token.
+    pub async fn begin_oauth_flow(&self) -> CancellationToken {
+        let mut guard = self.oauth_cancel.lock().await;
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+        let next = CancellationToken::new();
+        *guard = Some(next.clone());
+        next
+    }
+
+    /// Cancels any active browser OAuth login.
+    pub async fn cancel_oauth_flow(&self) {
+        let mut guard = self.oauth_cancel.lock().await;
+        if let Some(prev) = guard.take() {
+            prev.cancel();
         }
     }
 

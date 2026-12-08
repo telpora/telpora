@@ -1,6 +1,6 @@
 import * as React from "react";
 import type { ApiToken } from "@telpora/shared";
-import { KeyIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
+import { DesktopIcon, KeyIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
 import {
   AlertBanner,
   Badge,
@@ -164,11 +164,20 @@ export function TokensPage() {
     },
   ];
 
+  const deviceTokens = React.useMemo(
+    () => tokens.filter((t) => t.kind === "device"),
+    [tokens],
+  );
+  const manualTokens = React.useMemo(
+    () => tokens.filter((t) => t.kind !== "device"),
+    [tokens],
+  );
+
   return (
     <div className="space-y-6">
       <PageHeader
-        title="API Tokens"
-        description="Personal API tokens for CLI, CI, and desktop clients."
+        title="Devices & API Tokens"
+        description="Signed-in Desktop/CLI devices and manual API tokens."
         actions={
           <Button size="sm" onClick={() => setCreateOpen(true)}>
             <PlusIcon size={15} />
@@ -201,27 +210,47 @@ export function TokensPage() {
         </div>
       ) : null}
 
-      <DataTable
-        data={tokens}
-        columns={columns}
-        loading={loading}
-        searchable
-        searchPlaceholder="Filter tokens..."
-        getRowId={(r) => r.id}
-        emptyState={
-          <EmptyState
-            icon={<KeyIcon size={22} weight="duotone" />}
-            title="No API tokens yet"
-            description="Create a token or sign in via `telpora login`."
-            action={
-              <Button size="sm" onClick={() => setCreateOpen(true)}>
-                <PlusIcon size={15} />
-                Create Token
-              </Button>
-            }
-          />
-        }
-      />
+      <div className="space-y-2.5">
+        <h2 className="text-sm font-semibold text-foreground">Connected Devices</h2>
+        <DataTable
+          data={deviceTokens}
+          columns={columns}
+          loading={loading}
+          getRowId={(r) => r.id}
+          emptyState={
+            <EmptyState
+              icon={<DesktopIcon size={22} weight="duotone" />}
+              title="No connected devices"
+              description="Sign in from Telpora Desktop or run `telpora login` to authorize a device."
+            />
+          }
+        />
+      </div>
+
+      <div className="space-y-2.5">
+        <h2 className="text-sm font-semibold text-foreground">API Tokens</h2>
+        <DataTable
+          data={manualTokens}
+          columns={columns}
+          loading={loading}
+          searchable
+          searchPlaceholder="Filter tokens..."
+          getRowId={(r) => r.id}
+          emptyState={
+            <EmptyState
+              icon={<KeyIcon size={22} weight="duotone" />}
+              title="No API tokens yet"
+              description="Create a manual token for scripts or CI/CD."
+              action={
+                <Button size="sm" onClick={() => setCreateOpen(true)}>
+                  <PlusIcon size={15} />
+                  Create Token
+                </Button>
+              }
+            />
+          }
+        />
+      </div>
 
       <Modal
         open={createOpen}

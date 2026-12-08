@@ -26,6 +26,7 @@ import { api, PanelApiError } from "./api";
 import { DevicePage } from "./pages/device";
 import { DomainsPage } from "./pages/domains";
 import { LoginPage } from "./pages/login";
+import { OAuthAuthorizePage } from "./pages/oauth-authorize";
 import { PoliciesPage } from "./pages/policies";
 import { SettingsPage } from "./pages/settings";
 import { SetupPage } from "./pages/setup";
@@ -42,6 +43,7 @@ type RouteId =
   | "policies"
   | "tokens"
   | "device"
+  | "oauth-authorize"
   | "settings";
 
 const ROUTES: Record<RouteId, string> = {
@@ -52,11 +54,13 @@ const ROUTES: Record<RouteId, string> = {
   policies: "/panel/policies",
   tokens: "/panel/tokens",
   device: "/panel/device",
+  "oauth-authorize": "/panel/oauth/authorize",
   settings: "/panel/settings",
 };
 
 function routeFromPath(pathname: string): RouteId {
   const clean = pathname.replace(/^\/panel\/?/, "").replace(/\/+$/, "");
+  if (clean === "oauth/authorize") return "oauth-authorize";
   if (clean in ROUTES) return clean as RouteId;
   return "tunnels";
 }
@@ -212,6 +216,19 @@ export function App() {
     return (
       <TooltipProvider>
         <LoginPage baseDomain={baseDomain} onLogin={setOwner} />
+        <Toaster theme={theme} richColors position="bottom-right" />
+      </TooltipProvider>
+    );
+  }
+
+  if (route === "oauth-authorize") {
+    return (
+      <TooltipProvider>
+        <OAuthAuthorizePage
+          baseDomain={baseDomain}
+          ownerEmail={owner.email}
+          onCancel={() => navigate("tunnels")}
+        />
         <Toaster theme={theme} richColors position="bottom-right" />
       </TooltipProvider>
     );

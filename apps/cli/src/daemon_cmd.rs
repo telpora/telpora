@@ -56,7 +56,6 @@ pub async fn run_daemon_action(
                 credentials_path: Some(config_dir.join("credentials.toml")),
                 allowlist_path: Some(config_dir.join("mcp-allowlist.toml")),
                 custom_decoders_dir: Some(config_dir.join("decoders")),
-                use_os_keychain: std::env::var("TELPORA_CONFIG_DIR").is_err(),
                 enable_inspector: !no_inspector,
                 inspector_port,
                 inspector_spa_router: Some(inspector_spa_router()),

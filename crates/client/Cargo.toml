@@ -18,7 +18,6 @@ http-body-util = "0.1.5"
 httparse = "1.10.1"
 hyper = { version = "1.13.0", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "tokio"] }
-keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store", "zbus-secret-service-keyring-store"] }
 mime_guess = "2.0.5"
 notify = "9.0.0"
 qrcode = "0.15.0"

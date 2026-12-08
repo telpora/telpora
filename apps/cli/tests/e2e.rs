@@ -143,6 +143,8 @@ async fn cli_e2e_tunnel_with_embedded_inspector_spa_capture_and_replay() {
     let handle = connect(TunnelConfig {
         edge_ws_url: format!("ws://{edge_addr}{CONNECT_PATH}"),
         token: "tlp_srv_cli_e2e".into(),
+        token_provider: None,
+        workspace_id: None,
         client_version: "0.1.0".into(),
         requested_region: None,
         routes: vec![RouteRequest {

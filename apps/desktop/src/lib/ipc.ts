@@ -10,7 +10,6 @@ import type {
   DecoderSummary,
   DetectedStack,
   DiscoveredService,
-  Edition,
   EntryDiffResult,
   ExportResponse,
   ManagedTunnel,
@@ -29,7 +28,13 @@ import type {
   StackPresetRecord,
   TargetHealth,
   TrafficStats,
+  WorkspaceSummary,
 } from "@telpora/shared";
+
+export interface WorkspacesResponse {
+  workspaces: WorkspaceSummary[];
+  active_workspace_id?: string | null;
+}
 
 export interface DesktopPrefs {
   notifications_enabled: boolean;
@@ -39,28 +44,6 @@ export interface DesktopPrefs {
   global_shortcut: string;
   onboarding_completed: boolean;
   theme: string;
-}
-
-export interface TokenStatusView {
-  profile: string;
-  slot: string;
-  configured: boolean;
-  masked: string | null;
-}
-
-export interface DeviceCodeResponse {
-  device_code: string;
-  user_code: string;
-  verification_uri: string;
-  verification_uri_complete?: string | null;
-  expires_in: number;
-  interval: number;
-}
-
-export interface DevicePollView {
-  status: string;
-  token_stored: boolean;
-  scopes: string[];
 }
 
 export interface UpdateCheckResult {
@@ -302,28 +285,35 @@ export const ipc = {
   deletePreset: (id: string, scope: PresetScope, profile?: string | null) =>
     call<boolean>("delete_preset", { id, scope, profile: profile ?? null }),
 
-  // Profiles & Auth
+  // Profiles & Auth (D22 OAuth 2.1 + Workspaces)
+  getDefaultCloudUrl: () => call<string>("get_default_cloud_url"),
+  loginWithBrowser: (serverUrl?: string | null, profileName?: string | null) =>
+    call<ProfileSnapshot>("login_with_browser", {
+      serverUrl: serverUrl ?? null,
+      profileName: profileName ?? null,
+    }),
+  cancelBrowserLogin: () => call<boolean>("cancel_browser_login"),
+  connectWithToken: (serverUrl: string | null, token: string, profileName?: string | null) =>
+    call<ProfileSnapshot>("connect_with_token", {
+      serverUrl,
+      token,
+      profileName: profileName ?? null,
+    }),
+  listWorkspaces: () => call<WorkspacesResponse>("list_workspaces"),
+  switchWorkspace: (workspaceId: string, profileName?: string | null) =>
+    call<ProfileSnapshot>("switch_workspace", {
+      profileName: profileName ?? null,
+      workspaceId,
+    }),
+  provisionMcpToken: (profileName?: string | null) =>
+    call<boolean>("provision_mcp_token", { profileName: profileName ?? null }),
   listProfiles: () => call<ProfileRecord[]>("list_profiles"),
   getActiveProfile: () => call<ProfileSnapshot>("get_active_profile"),
-  saveProfile: (request: {
-    name: string;
-    server_url: string;
-    edition: Edition;
-    workspace_id?: string | null;
-    default_region?: string | null;
-  }) => call<ProfileRecord>("save_profile", { request }),
   selectProfile: (name: string) => call<ProfileSnapshot>("select_profile", { name }),
+  logoutProfile: (name: string) => call<boolean>("logout_profile", { name }),
   deleteProfile: (name: string) => call<boolean>("delete_profile", { name }),
-  storeProfileToken: (profileName: string, slot: "interactive" | "mcp", token: string) =>
-    call<TokenStatusView>("store_profile_token", { profileName, slot, token }),
   deleteProfileToken: (profileName: string, slot: "interactive" | "mcp") =>
-    call<TokenStatusView>("delete_profile_token", { profileName, slot }),
-  getProfileTokenMasked: (profileName: string, slot: "interactive" | "mcp") =>
-    call<TokenStatusView>("get_profile_token_masked", { profileName, slot }),
-  startDeviceLogin: (serverUrl: string, mcpSlot: boolean) =>
-    call<DeviceCodeResponse>("start_device_login", { serverUrl, mcpSlot }),
-  pollDeviceLogin: (profileName: string, deviceCode: string, mcpSlot: boolean) =>
-    call<DevicePollView>("poll_device_login", { profileName, deviceCode, mcpSlot }),
+    call<boolean>("delete_profile_token", { profileName, slot }),
 
   // Cloud & Resources
   listRegions: (profileName?: string | null) =>
@@ -392,8 +382,8 @@ export const ipc = {
   getDaemonServiceStatus: () => call<ServiceStatus>("get_daemon_service_status"),
   installDaemonService: () => call<ServiceStatus>("install_daemon_service"),
   uninstallDaemonService: () => call<ServiceStatus>("uninstall_daemon_service"),
-  readDaemonLogs: (tailLines?: number) =>
-    call<string>("read_daemon_logs", { tailLines: tailLines ?? 200 }),
+  openLogsFolder: () => call<string>("open_logs_folder"),
+  buildDiagnosticsBundle: () => call<string>("build_diagnostics_bundle"),
   getCliInstallStatus: () => call<CliInstallStatus>("get_cli_install_status"),
   installCliToPath: () => call<CliInstallStatus>("install_cli_to_path"),
   uninstallCliFromPath: () => call<CliInstallStatus>("uninstall_cli_from_path"),

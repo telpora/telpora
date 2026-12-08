@@ -25,6 +25,8 @@ export interface NavSection {
 }
 
 export interface AppShellProps {
+  /** Layout chrome: `"floating"` (web consoles, default) or `"native"` (flush docked desktop workbench). */
+  variant?: "floating" | "native";
   brandName?: string;
   brandSlot?: React.ReactNode;
   onBrandClick?: () => void;
@@ -57,6 +59,7 @@ export interface AppShellProps {
 }
 
 export function AppShell({
+  variant = "floating",
   brandName = "telpora",
   brandSlot,
   onBrandClick,
@@ -85,6 +88,7 @@ export function AppShell({
     onCollapsedChange?.(next);
   };
 
+  const isNative = variant === "native";
   const renderedCta =
     typeof sidebarCta === "function" ? sidebarCta(isCollapsed) : sidebarCta;
   const renderedFooter =
@@ -93,7 +97,8 @@ export function AppShell({
   return (
     <div
       className={cn(
-        "flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground",
+        "flex h-dvh w-full flex-col overflow-hidden text-foreground",
+        isNative ? "bg-transparent" : "bg-background",
         className,
       )}
     >
@@ -102,58 +107,81 @@ export function AppShell({
         <div
           data-tauri-drag-region
           className={cn(
-            "flex h-11 shrink-0 items-center bg-background pr-3 pl-4 select-none",
-            desktopTitlebar.macosTrafficLights && "pl-[84px]",
+            "flex h-11 shrink-0 items-center select-none",
+            isNative
+              ? "border-b border-border/50 bg-background/95"
+              : "bg-background pr-3 pl-4",
+            !isNative && desktopTitlebar.macosTrafficLights && "pl-[84px]",
           )}
         >
-          <div className="flex h-7 items-center gap-0.5">
+          <div
+            data-tauri-drag-region
+            className={cn(
+              "flex h-full shrink-0 items-center gap-0.5",
+              isNative &&
+                cn(
+                  "border-r border-border/50 bg-sidebar/75 pr-2 transition-[width] duration-200",
+                  desktopTitlebar.macosTrafficLights ? "pl-[78px]" : "pl-3",
+                  isCollapsed ? "w-[64px] justify-center pl-0 pr-0" : "w-[220px] justify-end",
+                ),
+            )}
+          >
             <button
               type="button"
               onClick={toggleCollapsed}
               aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
               title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-              className="mr-1 flex size-7 items-center justify-center rounded-full text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+              className="flex size-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
             >
               <SidebarSimpleIcon size={15} weight={isCollapsed ? "duotone" : "regular"} />
             </button>
-            <button
-              type="button"
-              disabled={!desktopTitlebar.canGoBack}
-              onClick={desktopTitlebar.onBack}
-              aria-label="Go back"
-              className="flex size-7 items-center justify-center rounded-full text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
-            >
-              <CaretLeftIcon size={15} weight="bold" />
-            </button>
-            <button
-              type="button"
-              disabled={!desktopTitlebar.canGoForward}
-              onClick={desktopTitlebar.onForward}
-              aria-label="Go forward"
-              className="flex size-7 items-center justify-center rounded-full text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
-            >
-              <CaretRightIcon size={15} weight="bold" />
-            </button>
+            {!isNative || !isCollapsed ? (
+              <>
+                <button
+                  type="button"
+                  disabled={!desktopTitlebar.canGoBack}
+                  onClick={desktopTitlebar.onBack}
+                  aria-label="Go back"
+                  className="flex size-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
+                >
+                  <CaretLeftIcon size={14} weight="bold" />
+                </button>
+                <button
+                  type="button"
+                  disabled={!desktopTitlebar.canGoForward}
+                  onClick={desktopTitlebar.onForward}
+                  aria-label="Go forward"
+                  className="flex size-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-foreground/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-20"
+                >
+                  <CaretRightIcon size={14} weight="bold" />
+                </button>
+              </>
+            ) : null}
           </div>
           <div
             data-tauri-drag-region
-            className="flex h-full flex-1 items-center justify-center"
+            className={cn(
+              "flex h-full flex-1 items-center",
+              isNative ? "justify-between px-4" : "justify-center",
+            )}
           >
-            {desktopTitlebar.center}
-          </div>
-          <div className="flex h-7 items-center justify-end gap-1">
-            {desktopTitlebar.right}
-            {onToggleTheme ? (
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                aria-label="Toggle color theme"
-                title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-                className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
-              >
-                {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
-              </button>
-            ) : null}
+            <div data-tauri-drag-region className="flex min-w-0 items-center">
+              {desktopTitlebar.center}
+            </div>
+            <div className="flex h-7 items-center justify-end gap-1.5">
+              {desktopTitlebar.right}
+              {onToggleTheme ? (
+                <button
+                  type="button"
+                  onClick={onToggleTheme}
+                  aria-label="Toggle color theme"
+                  title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+                  className="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+                >
+                  {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+                </button>
+              ) : null}
+            </div>
           </div>
         </div>
       ) : null}
@@ -161,78 +189,100 @@ export function AppShell({
       {topBanner}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {/* Floating Rounded Sidebar */}
+        {/* Sidebar: Floating Rounded Card (web) OR Flush Docked Translucent (native desktop) */}
         <aside
           data-slot="app-sidebar"
           className={cn(
-            "ms-3 mb-3 flex shrink-0 flex-col overflow-hidden rounded-2xl border border-border/60 bg-card text-sidebar-foreground transition-[width] duration-200",
-            desktopTitlebar ? "mt-0" : "mt-3",
-            isCollapsed ? "w-[72px]" : "w-[248px]",
+            "flex shrink-0 flex-col overflow-hidden text-sidebar-foreground transition-[width] duration-200",
+            isNative
+              ? cn(
+                  "border-r border-border/50 bg-sidebar/75 select-none",
+                  isCollapsed ? "w-[64px]" : "w-[220px]",
+                )
+              : cn(
+                  "ms-3 mb-3 rounded-2xl border border-border/60 bg-card",
+                  desktopTitlebar ? "mt-0" : "mt-3",
+                  isCollapsed ? "w-[72px]" : "w-[248px]",
+                ),
           )}
         >
-          {/* Sidebar Header */}
-          <div
-            className={cn(
-              "flex items-center px-4 py-4",
-              isCollapsed
-                ? desktopTitlebar
-                  ? "justify-center px-2"
-                  : "flex-col gap-2.5 pb-3"
-                : "justify-between",
-            )}
-          >
-            <button
-              type="button"
-              onClick={onBrandClick}
-              className="flex min-w-0 items-center gap-2.5 text-left outline-none"
-            >
-              {brandSlot ?? (
-                <>
-                  <TelporaMark />
-                  {!isCollapsed ? (
-                    <span className="truncate text-[15px] font-semibold tracking-tight text-foreground lowercase">
-                      {brandName}
-                    </span>
-                  ) : null}
-                </>
-              )}
-            </button>
-
-            {!desktopTitlebar ? (
-              <div className={cn("flex items-center", isCollapsed ? "flex-col gap-1" : "gap-0.5")}>
-                {onToggleTheme ? (
-                  <button
-                    type="button"
-                    onClick={onToggleTheme}
-                    aria-label="Toggle color theme"
-                    title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-                    className="flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
-                  >
-                    {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
-                  </button>
-                ) : null}
+          {/* Sidebar Header (hidden in native variant when desktopTitlebar is present) */}
+          {!isNative || !desktopTitlebar ? (
+            <>
+              <div
+                className={cn(
+                  "flex items-center px-4 py-4",
+                  isCollapsed
+                    ? desktopTitlebar
+                      ? "justify-center px-2"
+                      : "flex-col gap-2.5 pb-3"
+                    : "justify-between",
+                )}
+              >
                 <button
                   type="button"
-                  onClick={toggleCollapsed}
-                  aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-                  title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-                  className="flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+                  onClick={onBrandClick}
+                  className="flex min-w-0 items-center gap-2.5 text-left outline-none"
                 >
-                  <SidebarSimpleIcon size={16} />
+                  {brandSlot ?? (
+                    <>
+                      <TelporaMark />
+                      {!isCollapsed ? (
+                        <span className="truncate text-[15px] font-semibold tracking-tight text-foreground lowercase">
+                          {brandName}
+                        </span>
+                      ) : null}
+                    </>
+                  )}
                 </button>
+
+                {!desktopTitlebar ? (
+                  <div
+                    className={cn(
+                      "flex items-center",
+                      isCollapsed ? "flex-col gap-1" : "gap-0.5",
+                    )}
+                  >
+                    {onToggleTheme ? (
+                      <button
+                        type="button"
+                        onClick={onToggleTheme}
+                        aria-label="Toggle color theme"
+                        title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+                        className="flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+                      >
+                        {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={toggleCollapsed}
+                      aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                      title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                      className="flex size-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+                    >
+                      <SidebarSimpleIcon size={16} />
+                    </button>
+                  </div>
+                ) : null}
               </div>
-            ) : null}
-          </div>
 
-          <div className="mx-3 h-px bg-border/60" />
+              <div className="mx-3 h-px bg-border/60" />
+            </>
+          ) : null}
 
-          {/* Scrollable Navigation Sections with soft bottom fade */}
+          {/* Scrollable Navigation Sections */}
           <div className="relative min-h-0 flex-1">
-            <nav className="h-full overflow-y-auto px-3 pt-3 pb-10">
+            <nav
+              className={cn(
+                "h-full overflow-y-auto",
+                isNative ? "px-2.5 pt-2.5 pb-4" : "px-3 pt-3 pb-10",
+              )}
+            >
               {navigation.map((section, sIdx) => (
                 <div
                   key={section.label ?? `section-${sIdx}`}
-                  className={sIdx > 0 ? "mt-5" : undefined}
+                  className={sIdx > 0 ? (isNative ? "mt-4" : "mt-5") : undefined}
                 >
                   {section.label && !isCollapsed ? (
                     <p className="mb-1.5 px-2.5 text-[10.5px] font-semibold tracking-widest text-muted-foreground/60 uppercase">
@@ -245,11 +295,22 @@ export function AppShell({
                   <div className="space-y-0.5">
                     {section.items.map((item) => {
                       const itemClass = cn(
-                        "relative flex w-full items-center rounded-xl px-3 py-2 text-[13.5px] font-medium transition-colors",
-                        isCollapsed ? "justify-center px-0" : "gap-3",
-                        item.active
-                          ? "bg-foreground/[0.075] text-foreground"
-                          : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
+                        "relative flex w-full items-center font-medium transition-colors",
+                        isNative
+                          ? cn(
+                              "rounded-lg px-2.5 py-1.5 text-[13px]",
+                              isCollapsed ? "justify-center px-0" : "gap-2.5",
+                              item.active
+                                ? "bg-foreground/[0.085] text-foreground"
+                                : "text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground",
+                            )
+                          : cn(
+                              "rounded-xl px-3 py-2 text-[13.5px]",
+                              isCollapsed ? "justify-center px-0" : "gap-3",
+                              item.active
+                                ? "bg-foreground/[0.075] text-foreground"
+                                : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
+                            ),
                       );
 
                       const content = (
@@ -323,16 +384,20 @@ export function AppShell({
                 </div>
               ))}
             </nav>
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-card to-transparent" />
+            {!isNative ? (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-card to-transparent" />
+            ) : null}
           </div>
 
           {/* Signature Primary CTA above footer */}
-          {renderedCta ? <div className="px-3 pb-2">{renderedCta}</div> : null}
+          {renderedCta ? (
+            <div className={isNative ? "px-2.5 pb-2" : "px-3 pb-2"}>{renderedCta}</div>
+          ) : null}
 
           {/* Footer / Account Section */}
           {renderedFooter ? (
-            <div className="px-3 pt-1 pb-3.5">
-              <div className="mx-1 mb-2.5 h-px bg-border/60" />
+            <div className={isNative ? "border-t border-border/50 px-2.5 py-2.5" : "px-3 pt-1 pb-3.5"}>
+              {!isNative ? <div className="mx-1 mb-2.5 h-px bg-border/60" /> : null}
               <div className={isCollapsed ? "flex justify-center" : undefined}>
                 {renderedFooter}
               </div>
@@ -340,22 +405,33 @@ export function AppShell({
           ) : null}
         </aside>
 
-        {/* Seamless Content Scroll Area */}
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain">
-          {headerActions ? (
-            <div className="mx-auto flex w-full max-w-[1440px] items-center justify-end gap-2 px-6 pt-4 lg:px-8">
-              {headerActions}
-            </div>
-          ) : null}
-          <div
+        {/* Seamless Content Area */}
+        {isNative ? (
+          <main
             className={cn(
-              "mx-auto w-full max-w-[1440px] px-6 py-5 lg:px-8",
+              "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background",
               contentClassName,
             )}
           >
             {children}
-          </div>
-        </main>
+          </main>
+        ) : (
+          <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain">
+            {headerActions ? (
+              <div className="mx-auto flex w-full max-w-[1440px] items-center justify-end gap-2 px-6 pt-4 lg:px-8">
+                {headerActions}
+              </div>
+            ) : null}
+            <div
+              className={cn(
+                "mx-auto w-full max-w-[1440px] px-6 py-5 lg:px-8",
+                contentClassName,
+              )}
+            >
+              {children}
+            </div>
+          </main>
+        )}
       </div>
     </div>
   );
