@@ -11,6 +11,7 @@ base64 = "0.23.1"
 bytes = "1.12.2"
 dirs = "7.0.0"
 ed25519-dalek = "3.0.0"
+flate2 = "1.1.11"
 futures-util = "0.3.34"
 hex = "0.4.3"
 http = "1.6.0"
@@ -28,6 +29,7 @@ serde_json.workspace = true
 sha2 = "0.11.3"
 similar = "3.2.1"
 subtle = "2.6.1"
+tar = "0.4.46"
 telpora-protocol.workspace = true
 thiserror.workspace = true
 time = { version = "0.3.55", features = ["serde", "formatting"] }
@@ -39,6 +41,7 @@ tracing.workspace = true
 url = "2.5.9"
 uuid.workspace = true
 yamux = "0.14.1"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 async-trait = "0.1.92"

@@ -113,7 +113,7 @@ pub async fn build_diagnostics_bundle(state: State<'_, AppState>) -> Result<Stri
     let mut out = String::new();
     out.push_str(&format!(
         "Telpora Desktop v{}\nOS: {} ({})\n",
-        env!("CARGO_PKG_VERSION"),
+        telpora_client::BUILD_VERSION,
         std::env::consts::OS,
         std::env::consts::ARCH
     ));
@@ -237,7 +237,7 @@ pub fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, Stri
 
 #[tauri::command]
 pub async fn check_cli_update() -> Result<UpdateCheckResult, String> {
-    check_for_update(env!("CARGO_PKG_VERSION")).await
+    check_for_update(telpora_client::BUILD_VERSION).await
 }
 
 #[tauri::command]

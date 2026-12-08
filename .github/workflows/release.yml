@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build (e.g. v0.1.0-alpha.1)'
+        description: 'Release tag to build (e.g. v0.0.1)'
         required: true
         type: string
 
@@ -50,25 +50,33 @@ jobs:
           PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           cat > /tmp/release-notes.md <<'EOF'
-          ## Telpora Release
+          ## Telpora __TAG__
 
           ### Quick Install
           **CLI (macOS & Linux):**
           ```bash
           curl -fsSL https://get.telpora.com | sh
           ```
-          **Homebrew (Recommended on macOS — automatically clears Gatekeeper quarantine):**
+          **CLI (Windows PowerShell):**
+          ```powershell
+          irm https://get.telpora.com | iex
+          ```
+          **Homebrew (Recommended on macOS):**
           ```bash
           brew install telpora/tap/telpora
           brew install --cask telpora/tap/telpora
+          ```
+          **Linux Desktop (Debian / Ubuntu / Linux Mint):**
+          ```bash
+          sudo apt install ./Telpora_*.deb
           ```
           **Self-Hosted Server (Docker):**
           ```bash
           docker pull ghcr.io/telpora/server:__TAG__
           ```
 
-          > **macOS Direct Download Note (Ad-Hoc Signed Alpha):**
-          > macOS builds are not Apple-notarized yet. If you download the `.dmg` directly instead of using Homebrew Cask, drag `Telpora.app` to `/Applications` and run once:
+          > **macOS Direct Download Note (Ad-Hoc Signed):**
+          > If you download the `.dmg` directly instead of using Homebrew Cask, drag `Telpora.app` to `/Applications` and run once:
           > ```bash
           > xattr -cr /Applications/Telpora.app
           > ```
@@ -97,24 +105,29 @@ jobs:
             target: aarch64-apple-darwin
             cli_archive: telpora-darwin-arm64.tar.gz
             build_server: false
+            use_zigbuild: false
           - os: macos-15-intel
             target: x86_64-apple-darwin
             cli_archive: telpora-darwin-amd64.tar.gz
             build_server: false
+            use_zigbuild: false
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             cli_archive: telpora-linux-amd64.tar.gz
             server_archive: telpora-server-linux-amd64.tar.gz
             build_server: true
+            use_zigbuild: true
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             cli_archive: telpora-linux-arm64.tar.gz
             server_archive: telpora-server-linux-arm64.tar.gz
             build_server: true
+            use_zigbuild: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             cli_archive: telpora-windows-amd64.zip
             build_server: false
+            use_zigbuild: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -124,6 +137,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: cli-server-${{ matrix.target }}
+
+      - name: Setup Zig & cargo-zigbuild for static Linux musl builds
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -141,11 +161,40 @@ jobs:
         shell: bash
 
       - name: Build telpora CLI
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin telpora
+        env:
+          TELPORA_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          AWS_LC_SYS_NO_ASM: ${{ matrix.use_zigbuild && '1' || '' }}
+        run: |
+          if [ "${{ matrix.use_zigbuild }}" = "true" ]; then
+            cargo zigbuild --release --locked --target ${{ matrix.target }} --bin telpora
+          else
+            cargo build --release --locked --target ${{ matrix.target }} --bin telpora
+          fi
+        shell: bash
 
       - name: Build telpora-server
         if: matrix.build_server
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin telpora-server
+        env:
+          TELPORA_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          AWS_LC_SYS_NO_ASM: ${{ matrix.use_zigbuild && '1' || '' }}
+        run: |
+          if [ "${{ matrix.use_zigbuild }}" = "true" ]; then
+            cargo zigbuild --release --locked --target ${{ matrix.target }} --bin telpora-server
+          else
+            cargo build --release --locked --target ${{ matrix.target }} --bin telpora-server
+          fi
+        shell: bash
+
+      - name: Verify static musl linkage (Linux)
+        if: matrix.use_zigbuild
+        shell: bash
+        run: |
+          for bin in "target/${{ matrix.target }}/release/telpora" "target/${{ matrix.target }}/release/telpora-server"; do
+            file "$bin"
+            OUT=$(ldd "$bin" 2>&1 || true)
+            echo "$OUT"
+            echo "$OUT" | grep -qiE 'not a dynamic executable|statically linked'
+          done
 
       - name: Package artifacts (Unix)
         if: runner.os != 'Windows'
@@ -180,8 +229,10 @@ jobs:
             target: aarch64-apple-darwin
           - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
@@ -202,16 +253,28 @@ jobs:
             apps/desktop/src-tauri -> target
           key: desktop-${{ matrix.target }}
 
-      - name: Install Linux Tauri dependencies
+      - name: Install Linux Tauri & AppStream dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf appstream
+
+      - name: Stamp & validate Linux AppStream metainfo
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          RELEASE_DATE="$(date -u +%Y-%m-%d)"
+          META="apps/desktop/src-tauri/linux/com.telpora.desktop.metainfo.xml"
+          sed -i -E "s|<release version=\"[^\"]+\" date=\"[^\"]+\" />|<release version=\"${RELEASE_VERSION}\" date=\"${RELEASE_DATE}\" />|" "$META"
+          appstreamcli validate --no-net "$META"
 
       - name: Install frontend dependencies & build release sidecar
         shell: bash
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
+          TELPORA_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           pnpm install --frozen-lockfile
           ./scripts/build-sidecar.sh release
@@ -237,16 +300,24 @@ jobs:
             fi
           fi
 
-      - name: Build Tauri Desktop bundle (ad-hoc signed on macOS, Ed25519 updater signed when key is set)
+      - name: Build Tauri Desktop bundle
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELPORA_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: '-'
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NO_STRIP: ${{ runner.os == 'Linux' && 'true' || '' }}
         with:
           projectPath: apps/desktop
           releaseId: ${{ needs.prepare.outputs.release_id }}
+          includeUpdaterJson: false
           args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
 
   server-docker-build:
@@ -277,6 +348,8 @@ jobs:
           context: .
           file: apps/server/Dockerfile
           platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
           outputs: type=image,name=ghcr.io/telpora/server,push-by-digest=true,push=true
           cache-from: type=registry,ref=ghcr.io/telpora/server:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=ghcr.io/telpora/server:buildcache-${{ matrix.arch }},mode=max
@@ -307,42 +380,104 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Create and push multi-arch ghcr.io/telpora/server manifest
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
-          TAG_ARGS=(-t "ghcr.io/telpora/server:${{ needs.prepare.outputs.tag }}")
-          if [ "${{ needs.prepare.outputs.prerelease }}" = "false" ]; then
+          TAG_ARGS=(-t "ghcr.io/telpora/server:${TAG}")
+          if [ "$PRERELEASE" = "false" ]; then
             TAG_ARGS+=(-t "ghcr.io/telpora/server:latest")
+            MAJOR="${VERSION%%.*}"
+            if [[ "$MAJOR" =~ ^[1-9][0-9]*$ ]]; then
+              TAG_ARGS+=(-t "ghcr.io/telpora/server:v${MAJOR}")
+            fi
           else
-            TAG_ARGS+=(-t "ghcr.io/telpora/server:alpha")
+            TAG_ARGS+=(-t "ghcr.io/telpora/server:pre")
           fi
           DIGESTS=()
           for f in /tmp/digests/*; do
             DIGESTS+=("ghcr.io/telpora/server@sha256:$(basename "$f")")
           done
           docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGESTS[@]}"
-          docker buildx imagetools inspect "ghcr.io/telpora/server:${{ needs.prepare.outputs.tag }}"
+          docker buildx imagetools inspect "ghcr.io/telpora/server:${TAG}"
 
   checksums-and-homebrew:
     needs: [prepare, build-cli-and-server, build-desktop]
     runs-on: ubuntu-latest
     steps:
-      - name: Download release assets & publish SHA256SUMS.txt
+      - name: Download release assets, assemble deterministic latest.json & publish SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          set -euo pipefail
           mkdir -p /tmp/release-assets
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" --dir /tmp/release-assets
           cd /tmp/release-assets
-          rm -f SHA256SUMS.txt
+          rm -f SHA256SUMS.txt latest.json
+
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          PLATFORMS_JSON="{}"
+          add_platform() {
+            local key="$1"
+            shift
+            local file=""
+            for cand in "$@"; do
+              case "$cand" in
+                *.sig) continue ;;
+              esac
+              if [ -f "$cand" ] && [ -f "${cand}.sig" ]; then
+                file="$cand"
+                break
+              fi
+            done
+            if [ -n "$file" ]; then
+              local sig
+              sig=$(cat "${file}.sig")
+              PLATFORMS_JSON=$(jq -n \
+                --argjson base "$PLATFORMS_JSON" \
+                --arg key "$key" \
+                --arg url "${BASE_URL}/${file}" \
+                --arg sig "$sig" \
+                '$base + {($key): {signature: $sig, url: $url}}')
+            fi
+          }
+
+          shopt -s nullglob
+          add_platform "darwin-aarch64" *aarch64*.app.tar.gz
+          add_platform "darwin-x86_64" *x64*.app.tar.gz
+          add_platform "linux-x86_64" *amd64*.AppImage *x86_64*.AppImage
+          add_platform "linux-aarch64" *aarch64*.AppImage *arm64*.AppImage
+          add_platform "windows-x86_64" *x64-setup.exe
+          shopt -u nullglob
+
+          if [ "$(echo "$PLATFORMS_JSON" | jq 'length')" -gt 0 ]; then
+            jq -n \
+              --arg version "$VERSION" \
+              --arg notes "Telpora ${TAG}" \
+              --arg pub_date "$PUB_DATE" \
+              --argjson platforms "$PLATFORMS_JSON" \
+              '{version: $version, notes: $notes, pub_date: $pub_date, platforms: $platforms}' > latest.json
+            echo "Generated latest.json:"
+            cat latest.json
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" latest.json --clobber
+          fi
+
           sha256sum * > SHA256SUMS.txt
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" SHA256SUMS.txt --clobber
 
-      - name: Update telpora/homebrew-tap (CLI Formula + Desktop Cask with quarantine postflight)
+      - name: Update telpora/homebrew-tap (CLI Formula + Desktop Cask)
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          set -euo pipefail
           if [ -z "$TAP_TOKEN" ]; then
             echo "HOMEBREW_TAP_TOKEN not configured — skipping Homebrew tap update."
             exit 0
@@ -354,8 +489,14 @@ jobs:
           SHA_LINUX_ARM64=$(grep 'telpora-linux-arm64.tar.gz' SHA256SUMS.txt | awk '{print $1}')
           DMG_ARM64=$(ls *aarch64*.dmg 2>/dev/null | head -n 1 || true)
           DMG_AMD64=$(ls *x64*.dmg 2>/dev/null | head -n 1 || true)
-          SHA_DMG_ARM64=$([ -n "$DMG_ARM64" ] && grep "$DMG_ARM64" SHA256SUMS.txt | awk '{print $1}' || echo "")
-          SHA_DMG_AMD64=$([ -n "$DMG_AMD64" ] && grep "$DMG_AMD64" SHA256SUMS.txt | awk '{print $1}' || echo "")
+
+          if [ -z "$DMG_ARM64" ] || [ -z "$DMG_AMD64" ]; then
+            echo "ERROR: Missing macOS DMG artifact(s): arm64='${DMG_ARM64}' x64='${DMG_AMD64}'" >&2
+            exit 1
+          fi
+
+          SHA_DMG_ARM64=$(grep "$DMG_ARM64" SHA256SUMS.txt | awk '{print $1}')
+          SHA_DMG_AMD64=$(grep "$DMG_AMD64" SHA256SUMS.txt | awk '{print $1}')
 
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/telpora/homebrew-tap.git" /tmp/tap
           mkdir -p /tmp/tap/Formula /tmp/tap/Casks
@@ -389,6 +530,7 @@ jobs:
 
             def install
               bin.install "telpora"
+              generate_completions_from_executable(bin/"telpora", "completion")
             end
 
             test do
@@ -397,8 +539,12 @@ jobs:
           end
           EOF
 
-          if [ -n "$DMG_ARM64" ] && [ -n "$DMG_AMD64" ]; then
-            cat > /tmp/tap/Casks/telpora.rb <<EOF
+          POSTFLIGHT_BLOCK=""
+          if [ "$HAS_APPLE_CERT" != "true" ]; then
+            POSTFLIGHT_BLOCK=$'\n  postflight do\n    system_command "/usr/bin/xattr",\n                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Telpora.app"],\n                   sudo: false\n  end\n'
+          fi
+
+          cat > /tmp/tap/Casks/telpora.rb <<EOF
           cask "telpora" do
             version "${VERSION}"
 
@@ -416,13 +562,7 @@ jobs:
             homepage "https://telpora.com"
 
             app "Telpora.app"
-
-            postflight do
-              system_command "/usr/bin/xattr",
-                             args: ["-dr", "com.apple.quarantine", "#{appdir}/Telpora.app"],
-                             sudo: false
-            end
-
+          ${POSTFLIGHT_BLOCK}
             zap trash: [
               "~/Library/Application Support/com.telpora.desktop",
               "~/Library/Caches/com.telpora.desktop",
@@ -430,7 +570,6 @@ jobs:
             ]
           end
           EOF
-          fi
 
           cd /tmp/tap
           git config user.name "telpora-release-bot"

@@ -182,8 +182,14 @@ pub struct ProfileStore {
 }
 
 impl ProfileStore {
-    /// Returns the default OS config path (`~/.config/telpora/profiles.toml`).
+    /// Returns the default OS config path (`~/.config/telpora/profiles.toml`,
+    /// respecting `TELPORA_CONFIG_DIR` when set).
     pub fn default_path() -> Result<PathBuf> {
+        if let Ok(override_dir) = std::env::var("TELPORA_CONFIG_DIR")
+            && !override_dir.trim().is_empty()
+        {
+            return Ok(PathBuf::from(override_dir).join(PROFILES_FILE_NAME));
+        }
         let base = dirs::config_dir()
             .ok_or_else(|| Error::Io(std::io::Error::other("could not resolve OS config dir")))?;
         Ok(base.join(CONFIG_DIR_NAME).join(PROFILES_FILE_NAME))

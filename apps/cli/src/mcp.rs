@@ -196,7 +196,7 @@ async fn handle_request(state: &Arc<McpState>, req: JsonRpcRequest) -> Option<Js
                 },
                 "serverInfo": {
                     "name": "telpora",
-                    "version": env!("CARGO_PKG_VERSION")
+                    "version": telpora_client::BUILD_VERSION
                 }
             }),
         )),
@@ -419,7 +419,7 @@ async fn tool_start_tunnel(state: &Arc<McpState>, args: Value) -> Result<Value, 
         token,
         token_provider: None,
         workspace_id: state.config.profile.workspace_id,
-        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        client_version: telpora_client::BUILD_VERSION.to_owned(),
         requested_region: state.config.profile.default_region.clone(),
         routes: vec![RouteRequest {
             id: route_id.clone(),

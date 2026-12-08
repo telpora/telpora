@@ -219,19 +219,98 @@ services:
     assert!(skill_status(false, Some(tmp.path())).unwrap().installed);
     assert!(!uninstall_skill(false, Some(tmp.path())).unwrap().installed);
 
-    // 5. Verified Ed25519 + SHA-256 Updater + Atomic Replace
+    // 5. Verified Ed25519 + SHA-256 Updater + SemVer + Archive Extraction + Atomic Replace
+    assert!(is_newer_version("0.0.1", "0.0.2"));
     assert!(is_newer_version("0.1.0", "0.2.0"));
+    assert!(is_newer_version("0.1.0-alpha.1", "0.1.0-alpha.2"));
+    assert!(is_newer_version("0.1.0-alpha.2", "0.1.0-alpha.10"));
+    assert!(is_newer_version("0.1.0-alpha.9", "0.1.0-beta.1"));
     assert!(is_newer_version("0.2.0-alpha.1", "0.2.0"));
+    assert!(!is_newer_version("0.1.0-alpha.2", "0.1.0-alpha.1"));
     assert!(!is_newer_version("0.2.0", "0.2.0"));
+    assert!(!is_newer_version("0.1.0", "0.1.0-rc.1"));
+
+    assert_eq!(
+        telpora_client::updater::expected_asset_name_for("macos", "aarch64"),
+        "telpora-darwin-arm64.tar.gz"
+    );
+    assert_eq!(
+        telpora_client::updater::expected_asset_name_for("linux", "x86_64"),
+        "telpora-linux-amd64.tar.gz"
+    );
+    assert_eq!(
+        telpora_client::updater::expected_asset_name_for("windows", "x86_64"),
+        "telpora-windows-amd64.zip"
+    );
+
+    // Managed install detection (Homebrew, system pkg manager, Desktop bundle)
+    assert!(
+        telpora_client::updater::detect_managed_install(std::path::Path::new(
+            "/opt/homebrew/bin/telpora"
+        ))
+        .unwrap()
+        .contains("brew upgrade telpora")
+    );
+    assert!(
+        telpora_client::updater::detect_managed_install(std::path::Path::new(
+            "/Applications/Telpora.app/Contents/MacOS/telpora"
+        ))
+        .unwrap()
+        .contains("Telpora Desktop")
+    );
+    #[cfg(unix)]
+    assert!(
+        telpora_client::updater::detect_managed_install(std::path::Path::new("/usr/bin/telpora"))
+            .unwrap()
+            .contains("system package manager")
+    );
 
     let payload = b"new-telpora-binary-bytes";
-    let digest = hex::encode(Sha256::digest(payload));
-    let sums = format!("{digest}  telpora-aarch64-apple-darwin\n");
+
+    // Build a real .tar.gz archive and extract `telpora`
+    let mut gz_buf = Vec::new();
+    {
+        let enc = flate2::write::GzEncoder::new(&mut gz_buf, flate2::Compression::default());
+        let mut tar_builder = tar::Builder::new(enc);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        tar_builder
+            .append_data(&mut header, "telpora", &payload[..])
+            .unwrap();
+        let enc = tar_builder.into_inner().unwrap();
+        enc.finish().unwrap();
+    }
+    let extracted_tar =
+        telpora_client::updater::extract_binary_from_asset("telpora-linux-amd64.tar.gz", &gz_buf)
+            .unwrap();
+    assert_eq!(extracted_tar, payload);
+
+    // Build a real .zip archive and extract `telpora.exe`
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        use std::io::Write;
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("telpora.exe", opts).unwrap();
+        zw.write_all(payload).unwrap();
+        zw.finish().unwrap();
+    }
+    let extracted_zip = telpora_client::updater::extract_binary_from_asset(
+        "telpora-windows-amd64.zip",
+        zip_buf.get_ref(),
+    )
+    .unwrap();
+    assert_eq!(extracted_zip, payload);
+
+    let digest = hex::encode(Sha256::digest(&gz_buf));
+    let sums = format!("{digest}  telpora-linux-amd64.tar.gz\n");
     assert_eq!(
-        parse_sha256sums(&sums, "telpora-aarch64-apple-darwin").as_deref(),
+        parse_sha256sums(&sums, "telpora-linux-amd64.tar.gz").as_deref(),
         Some(digest.as_str())
     );
-    assert!(verify_sha256_bytes(payload, &digest));
+    assert!(verify_sha256_bytes(&gz_buf, &digest));
 
     let signing_key = SigningKey::from_bytes(&[7u8; 32]);
     let sig = signing_key.sign(sums.as_bytes());
@@ -244,6 +323,32 @@ services:
     std::fs::write(&bin_target, b"old").unwrap();
     atomic_replace_binary(&bin_target, payload).unwrap();
     assert_eq!(std::fs::read(&bin_target).unwrap(), payload);
+
+    // 5b. Linux AppImage ephemeral mount forces managed copy instead of symlink
+    let appimage_bin = tmp.path().join(".mount_TelporaXYZ/usr/bin/telpora");
+    std::fs::create_dir_all(appimage_bin.parent().unwrap()).unwrap();
+    std::fs::write(&appimage_bin, b"#!/bin/sh\necho appimage\n").unwrap();
+    assert!(telpora_client::cli_installer::is_ephemeral_appimage_path(
+        &appimage_bin
+    ));
+    let appimage_dest = tmp.path().join("appimage-bin/telpora");
+    install_cli_from_to_candidates(&appimage_bin, std::slice::from_ref(&appimage_dest)).unwrap();
+    assert!(appimage_dest.is_file());
+    assert!(
+        !appimage_dest
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "AppImage CLI install must copy instead of symlinking into ephemeral mount"
+    );
+    assert!(
+        appimage_dest
+            .parent()
+            .unwrap()
+            .join(".telpora-desktop-managed")
+            .is_file()
+    );
 
     // 6. Local Herd/Valet TLS cert lookup
     let certs = tmp.path().join("valet-certs");

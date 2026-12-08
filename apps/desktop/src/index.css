@@ -17,6 +17,16 @@
     background: transparent !important;
   }
 
+  /* Linux renders opaque windows (no macOS vibrancy / Windows Mica). */
+  html.platform-linux,
+  html.platform-linux body,
+  html.platform-linux #root,
+  html.platform-linux #tray-root,
+  html.platform-linux:has(#tray-root),
+  html.platform-linux:has(#tray-root) body {
+    background: var(--background) !important;
+  }
+
   body {
     user-select: none;
   }

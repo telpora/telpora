@@ -8,6 +8,16 @@ use sha2::{Digest, Sha256};
 
 const MANAGED_MARKER_FILE: &str = ".telpora-desktop-managed";
 
+/// Returns `true` when `path` resides inside an ephemeral Linux AppImage FUSE mount
+/// (`/tmp/.mount_*`) or when the process is running from an AppImage (`APPIMAGE` env var).
+#[must_use]
+pub fn is_ephemeral_appimage_path(path: &Path) -> bool {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return true;
+    }
+    path.to_string_lossy().contains("/.mount_")
+}
+
 /// Installation state of the bundled `telpora` CLI binary on the host machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -280,6 +290,20 @@ fn install_single_link(bundled: &Path, dest: &Path) -> Result<(), String> {
 
     #[cfg(unix)]
     {
+        if is_ephemeral_appimage_path(bundled) {
+            // AppImage FUSE mounts disappear on exit; copy binary & drop managed marker instead.
+            fs::copy(bundled, dest).map_err(|e| e.to_string())?;
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dest, fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+            if let Some(parent) = dest.parent() {
+                let _ = fs::write(
+                    parent.join(MANAGED_MARKER_FILE),
+                    b"managed-by-telpora-desktop\n",
+                );
+            }
+            return Ok(());
+        }
         std::os::unix::fs::symlink(bundled, dest).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -322,16 +346,25 @@ fn is_dir_in_path(dir: &Path) -> bool {
 
 #[cfg(windows)]
 fn ensure_windows_user_path(dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let dir_str = dir.display().to_string();
     let script = format!(
         "$p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
-         if ($p -notlike '*{dir}*') {{ \
-           [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';{dir}'), 'User') \
+         $parts = @(); \
+         if (-not [string]::IsNullOrEmpty($p)) {{ \
+           $parts = @($p -split ';' | Where-Object {{ -not [string]::IsNullOrWhiteSpace($_) }}); \
+         }}; \
+         if ($parts -notcontains '{dir}') {{ \
+           $next = ($parts + '{dir}') -join ';'; \
+           [Environment]::SetEnvironmentVariable('Path', $next, 'User'); \
          }}",
         dir = dir_str.replace('\'', "''")
     );
     let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
     Ok(())
 }

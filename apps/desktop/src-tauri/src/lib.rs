@@ -23,7 +23,9 @@ use telpora_client::inspector::InspectorEvent;
 use telpora_client::tunnel::manager::TunnelManagerEvent;
 
 use crate::state::AppState;
-use crate::tray::{TrayMenuState, setup_tray, toggle_tray_popover, update_tray_tunnel_count};
+use crate::tray::{
+    TrayMenuState, setup_tray, show_main_window, toggle_tray_popover, update_tray_tunnel_count,
+};
 
 /// Runs the Tauri v2 Desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -31,9 +33,16 @@ pub fn run() {
     let app_state = AppState::new();
     app_state.set_bundled_cli_path(detect_bundled_cli_path());
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        show_main_window(app);
+    }));
+
+    builder
         .manage(app_state)
         .manage(TrayMenuState::default())
+        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
@@ -58,6 +67,12 @@ pub fn run() {
             setup_window_behaviors(app.handle());
             register_global_shortcut(app.handle());
             spawn_daemon_event_bridge(app.handle().clone());
+
+            // Main window starts hidden (`visible: false`) so `--minimized` autostart never flashes.
+            let start_minimized = std::env::args().any(|a| a == "--minimized");
+            if !start_minimized {
+                show_main_window(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

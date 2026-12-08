@@ -897,6 +897,16 @@ fn spawn_detached_daemon(bin: &Path, dir: &Path) -> Result<(), String> {
         cmd.process_group(0);
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Prevent console window flash and detach from parent console/process group.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
     cmd.spawn()
         .map_err(|e| format!("failed spawning `{}` daemon run: {e}", bin.display()))?;
     Ok(())

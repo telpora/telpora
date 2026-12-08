@@ -65,6 +65,7 @@ import {
   type DesktopPrefs,
   type InspectorEventPayload,
 } from "./lib/ipc";
+import { formatShortcut, isMac } from "./lib/platform";
 import { HomePage } from "./pages/home";
 import { NetworkPage } from "./pages/network";
 import { SettingsPage, type SettingsPane } from "./pages/settings";
@@ -439,7 +440,7 @@ export function App() {
         id: "new-tunnel",
         label: "New Tunnel",
         group: "Actions",
-        shortcut: "⌘N",
+        shortcut: formatShortcut("N"),
         icon: <PlusIcon size={15} />,
         onSelect: () => setDrawer({ open: true, mode: "http", target: "3000" }),
       },
@@ -447,42 +448,42 @@ export function App() {
         id: "nav-home",
         label: "Go to Home",
         group: "Navigate",
-        shortcut: "⌘1",
+        shortcut: formatShortcut("1"),
         onSelect: () => navigate({ view: "home" }),
       },
       {
         id: "nav-tunnels",
         label: "Go to Tunnels",
         group: "Navigate",
-        shortcut: "⌘2",
+        shortcut: formatShortcut("2"),
         onSelect: () => navigate({ view: "tunnels" }),
       },
       {
         id: "nav-traffic",
         label: "Go to Traffic",
         group: "Navigate",
-        shortcut: "⌘3",
+        shortcut: formatShortcut("3"),
         onSelect: () => navigate({ view: "traffic", trafficTab: "stream" }),
       },
       {
         id: "nav-stacks",
         label: "Go to Stacks",
         group: "Navigate",
-        shortcut: "⌘4",
+        shortcut: formatShortcut("4"),
         onSelect: () => navigate({ view: "stacks" }),
       },
       {
         id: "nav-network",
         label: "Go to Network",
         group: "Navigate",
-        shortcut: "⌘5",
+        shortcut: formatShortcut("5"),
         onSelect: () => navigate({ view: "network" }),
       },
       {
         id: "nav-settings",
         label: "Open Settings",
         group: "Navigate",
-        shortcut: "⌘,",
+        shortcut: formatShortcut(","),
         onSelect: () => navigate({ view: "settings" }),
       },
     ];
@@ -567,7 +568,7 @@ export function App() {
         theme={theme}
         onToggleTheme={toggleTheme}
         desktopTitlebar={{
-          macosTrafficLights: true,
+          macosTrafficLights: isMac,
           canGoBack,
           canGoForward,
           onBack: () => setHistoryIdx((idx) => Math.max(0, idx - 1)),
@@ -589,11 +590,11 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setPaletteOpen(true)}
-                title="Command Palette (⌘K)"
+                title={`Command Palette (${formatShortcut("K")})`}
                 className="flex h-7 items-center gap-1.5 rounded-md border border-border/50 bg-muted/40 px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
               >
                 <MagnifyingGlassIcon size={13} />
-                <span className="font-mono text-[10.5px]">⌘K</span>
+                <span className="font-mono text-[10.5px]">{formatShortcut("K")}</span>
               </button>
               {notifications.length > 0 ? (
                 <NotificationBell
@@ -627,7 +628,7 @@ export function App() {
               "flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-brand-accent text-xs font-semibold text-brand-accent-foreground transition-all hover:brightness-95 active:scale-[0.99]",
               collapsed ? "px-0" : "px-3",
             )}
-            title="New Tunnel (⌘N)"
+            title={`New Tunnel (${formatShortcut("N")})`}
           >
             <PlusIcon size={14} weight="bold" />
             {!collapsed ? <span>New Tunnel</span> : null}

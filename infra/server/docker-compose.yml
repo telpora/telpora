@@ -15,7 +15,7 @@ services:
       - caddy_config:/config
 
   server:
-    image: ghcr.io/telpora/telpora-server:latest
+    image: ghcr.io/telpora/server:latest
     restart: unless-stopped
     depends_on:
       - caddy

@@ -22,6 +22,15 @@ pub mod updater;
 
 pub use telpora_protocol as protocol;
 
+/// Effective release version reported by CLI, daemon, MCP, and Desktop diagnostics.
+///
+/// Honors compile-time `TELPORA_BUILD_VERSION` (injected by CI from the Git tag) without
+/// mutating `Cargo.lock`, falling back to `CARGO_PKG_VERSION`.
+pub const BUILD_VERSION: &str = match option_env!("TELPORA_BUILD_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// Version of the wire protocol spoken by this client library.
 #[must_use]
 pub const fn protocol_version() -> u16 {

@@ -1,15 +1,19 @@
 //! Cryptographically verified (SHA-256 + Ed25519) atomic self-updater for the `telpora` CLI binary.
 
+use std::cmp::Ordering;
 use std::fs;
-use std::path::Path;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Default GitHub releases metadata endpoint (overridable via `TELPORA_UPDATE_URL`).
-pub const DEFAULT_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/telpora/telpora/releases/latest";
+/// Default edge-cached release metadata endpoint (overridable via `TELPORA_UPDATE_URL`).
+pub const DEFAULT_RELEASE_API_URL: &str = "https://get.telpora.com/release.json";
+
+const MANAGED_MARKER_FILE: &str = ".telpora-desktop-managed";
 
 /// Result of checking for a newer `telpora` release.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,33 +28,96 @@ pub struct UpdateCheckResult {
 }
 
 #[derive(Debug, Deserialize)]
-struct GithubRelease {
+struct ReleasePayload {
     tag_name: String,
     #[serde(default)]
-    assets: Vec<GithubAsset>,
+    assets: Vec<ReleaseAsset>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GithubAsset {
+struct ReleaseAsset {
     name: String,
     browser_download_url: String,
 }
 
-/// Returns the expected release asset filename for the current OS and CPU architecture.
+/// Returns the expected release archive filename for the current OS and CPU architecture.
 #[must_use]
 pub fn expected_asset_name() -> String {
-    let os = match std::env::consts::OS {
-        "macos" => "apple-darwin",
-        "linux" => "unknown-linux-gnu",
-        "windows" => "pc-windows-msvc",
-        other => other,
-    };
-    let arch = std::env::consts::ARCH;
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    format!("telpora-{arch}-{os}{ext}")
+    expected_asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Parses a standard `SHA256SUMS` file (`<hex>  <filename>`) and extracts the expected digest.
+/// Deterministic release archive filename lookup matching `selfhosted/.github/workflows/release.yml`.
+#[must_use]
+pub fn expected_asset_name_for(os: &str, arch: &str) -> String {
+    let norm_os = match os {
+        "macos" => "darwin",
+        "linux" => "linux",
+        "windows" => "windows",
+        other => other,
+    };
+    let norm_arch = match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let ext = if norm_os == "windows" {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    format!("telpora-{norm_os}-{norm_arch}.{ext}")
+}
+
+/// Detects whether `exe` is managed by Homebrew, a system package manager, or Telpora Desktop,
+/// returning an actionable upgrade hint instead of attempting an unsafe in-place overwrite.
+#[must_use]
+pub fn detect_managed_install(exe: &Path) -> Option<String> {
+    let mut candidates: Vec<PathBuf> = vec![exe.to_path_buf()];
+    if let Ok(canon) = exe.canonicalize()
+        && canon != exe
+    {
+        candidates.push(canon);
+    }
+
+    for path in &candidates {
+        let s = path.to_string_lossy();
+        let lower = s.to_ascii_lowercase();
+
+        if s.starts_with("/opt/homebrew/")
+            || s.starts_with("/usr/local/Cellar/")
+            || s.starts_with("/home/linuxbrew/.linuxbrew/")
+            || lower.contains("/homebrew/cellar/")
+        {
+            return Some(
+                "telpora is managed by Homebrew. Upgrade with: brew upgrade telpora".to_owned(),
+            );
+        }
+
+        if lower.contains("telpora.app/")
+            || path
+                .parent()
+                .map(|p| p.join(MANAGED_MARKER_FILE).is_file())
+                .unwrap_or(false)
+        {
+            return Some(
+                "telpora CLI is managed by Telpora Desktop. Update Telpora Desktop via Settings -> General -> Updates."
+                    .to_owned(),
+            );
+        }
+
+        #[cfg(unix)]
+        if s.starts_with("/usr/bin/") || s.starts_with("/bin/") {
+            return Some(
+                "telpora is managed by your system package manager. Upgrade it using apt, dnf, or pacman."
+                    .to_owned(),
+            );
+        }
+    }
+
+    None
+}
+
+/// Parses a standard `SHA256SUMS.txt` / `SHA256SUMS` file (`<hex>  <filename>`) and extracts the expected digest.
 #[must_use]
 pub fn parse_sha256sums(contents: &str, asset_name: &str) -> Option<String> {
     for line in contents.lines() {
@@ -98,36 +165,170 @@ pub fn verify_ed25519_hex(message: &[u8], signature_hex: &str, pubkey_hex: &str)
     verifying_key.verify(message, &signature).is_ok()
 }
 
-/// Compares semantic versions (`v1.2.3` vs `1.2.4`), returning `true` when `candidate > current`.
-#[must_use]
-pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    let parse = |v: &str| -> Option<(u64, u64, u64, bool)> {
-        let stripped = v.trim().trim_start_matches('v');
-        let (core, pre) = match stripped.split_once('-') {
-            Some((c, _)) => (c, true),
-            None => (stripped, false),
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdentifier {
+    Numeric(u64),
+    Alpha(String),
+}
+
+impl Ord for PreIdentifier {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            // SemVer 2.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+            (Self::Numeric(_), Self::Alpha(_)) => Ordering::Less,
+            (Self::Alpha(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdentifier {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreIdentifier>,
+}
+
+impl SemVer {
+    fn parse(raw: &str) -> Option<Self> {
+        let stripped = raw.trim().trim_start_matches('v');
+        // Strip SemVer build metadata (`+...`) which does not affect precedence.
+        let without_build = stripped.split('+').next().unwrap_or(stripped);
+        let (core, pre_str) = match without_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (without_build, None),
         };
         let mut parts = core.split('.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;
         let patch = parts.next().unwrap_or("0").parse().ok()?;
-        Some((major, minor, patch, pre))
-    };
+        let pre = match pre_str {
+            Some(p) if !p.is_empty() => p
+                .split('.')
+                .map(|ident| match ident.parse::<u64>() {
+                    Ok(n) => PreIdentifier::Numeric(n),
+                    Err(_) => PreIdentifier::Alpha(ident.to_owned()),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+}
 
-    match (parse(current), parse(candidate)) {
-        (Some((c_maj, c_min, c_pat, c_pre)), Some((n_maj, n_min, n_pat, n_pre))) => {
-            if (n_maj, n_min, n_pat) != (c_maj, c_min, c_pat) {
-                (n_maj, n_min, n_pat) > (c_maj, c_min, c_pat)
-            } else {
-                // Stable release is newer than pre-release of the same major.minor.patch.
-                c_pre && !n_pre
-            }
-        }
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                // Stable release has higher precedence than pre-release of same core version.
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Compares SemVer 2.0 versions (`v0.0.1`, `0.1.0-alpha.1` vs `0.1.0-alpha.10`),
+/// returning `true` when `candidate > current`.
+#[must_use]
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (SemVer::parse(current), SemVer::parse(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
         _ => false,
     }
 }
 
+/// Extracts the `telpora` / `telpora.exe` binary from a verified `.tar.gz` or `.zip` archive,
+/// or returns `bytes` verbatim if `asset_name` is a raw executable payload.
+pub fn extract_binary_from_asset(asset_name: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+    let is_zip = bytes.len() >= 4 && &bytes[..4] == b"PK\x03\x04";
+
+    if asset_name.ends_with(".tar.gz") || asset_name.ends_with(".tgz") || is_gzip {
+        let gz = GzDecoder::new(Cursor::new(bytes));
+        let mut archive = tar::Archive::new(gz);
+        let entries = archive
+            .entries()
+            .map_err(|e| format!("failed reading tar.gz archive: {e}"))?;
+        for entry_res in entries {
+            let mut entry =
+                entry_res.map_err(|e| format!("failed reading tar.gz archive entry: {e}"))?;
+            let file_name = entry
+                .path()
+                .map_err(|e| format!("invalid path in tar.gz archive: {e}"))?
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_owned();
+            if file_name == "telpora" || file_name == "telpora.exe" {
+                let mut out = Vec::new();
+                entry
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("failed extracting {file_name} from tar.gz: {e}"))?;
+                return Ok(out);
+            }
+        }
+        return Err(format!(
+            "archive '{asset_name}' did not contain a 'telpora' binary"
+        ));
+    }
+
+    if asset_name.ends_with(".zip") || is_zip {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+            .map_err(|e| format!("failed opening zip archive: {e}"))?;
+        for idx in 0..archive.len() {
+            let mut entry = archive
+                .by_index(idx)
+                .map_err(|e| format!("failed reading zip archive entry: {e}"))?;
+            let name = entry
+                .name()
+                .map_err(|e| format!("invalid zip archive entry name: {e}"))?
+                .into_owned();
+            let base = Path::new(&name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if base.eq_ignore_ascii_case("telpora.exe") || base.eq_ignore_ascii_case("telpora") {
+                let mut out = Vec::new();
+                entry
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("failed extracting {base} from zip: {e}"))?;
+                return Ok(out);
+            }
+        }
+        return Err(format!(
+            "archive '{asset_name}' did not contain a 'telpora.exe' binary"
+        ));
+    }
+
+    Ok(bytes.to_vec())
+}
+
 /// Atomically replaces `target_path` with `new_bytes` using temp file + sync + executable mode + rename.
+///
+/// On Windows, renames the currently running `.exe` to `.exe.old` first because Windows locks
+/// active executables against direct overwrite.
 pub fn atomic_replace_binary(target_path: &Path, new_bytes: &[u8]) -> std::io::Result<()> {
     let parent = target_path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -151,7 +352,32 @@ pub fn atomic_replace_binary(target_path: &Path, new_bytes: &[u8]) -> std::io::R
         let file = fs::OpenOptions::new().read(true).open(&tmp_path)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp_path, target_path)?;
+
+        #[cfg(windows)]
+        {
+            let backup_path = target_path.with_extension("exe.old");
+            if backup_path.exists() {
+                let _ = fs::remove_file(&backup_path);
+            }
+            let moved_old = if target_path.exists() {
+                fs::rename(target_path, &backup_path)?;
+                true
+            } else {
+                false
+            };
+            if let Err(err) = fs::rename(&tmp_path, target_path) {
+                if moved_old {
+                    let _ = fs::rename(&backup_path, target_path);
+                }
+                return Err(err);
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp_path, target_path)?;
+        }
+
         Ok(())
     })();
 
@@ -163,10 +389,17 @@ pub fn atomic_replace_binary(target_path: &Path, new_bytes: &[u8]) -> std::io::R
 
 /// Queries the release endpoint to check if a newer version is available.
 pub async fn check_for_update(current_version: &str) -> Result<UpdateCheckResult, String> {
-    let endpoint = std::env::var("TELPORA_UPDATE_URL")
+    let mut endpoint = std::env::var("TELPORA_UPDATE_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_RELEASE_API_URL.to_owned());
+
+    if current_version.contains('-')
+        && endpoint == DEFAULT_RELEASE_API_URL
+        && !endpoint.contains('?')
+    {
+        endpoint.push_str("?pre=1");
+    }
 
     let client = reqwest::Client::builder()
         .user_agent(format!("telpora/{current_version}"))
@@ -185,7 +418,7 @@ pub async fn check_for_update(current_version: &str) -> Result<UpdateCheckResult
         ));
     }
 
-    let release: GithubRelease = resp
+    let release: ReleasePayload = resp
         .json()
         .await
         .map_err(|e| format!("invalid release JSON: {e}"))?;
@@ -200,12 +433,12 @@ pub async fn check_for_update(current_version: &str) -> Result<UpdateCheckResult
     let sha256sums_url = release
         .assets
         .iter()
-        .find(|a| a.name == "SHA256SUMS")
+        .find(|a| a.name == "SHA256SUMS.txt" || a.name == "SHA256SUMS")
         .map(|a| a.browser_download_url.clone());
     let signature_url = release
         .assets
         .iter()
-        .find(|a| a.name == "SHA256SUMS.sig")
+        .find(|a| a.name == "SHA256SUMS.txt.sig" || a.name == "SHA256SUMS.sig")
         .map(|a| a.browser_download_url.clone());
 
     Ok(UpdateCheckResult {
@@ -220,7 +453,7 @@ pub async fn check_for_update(current_version: &str) -> Result<UpdateCheckResult
 }
 
 /// Downloads, verifies SHA-256 (and optional Ed25519 signature when `pubkey_hex` is supplied),
-/// and atomically replaces the current executable.
+/// extracts the CLI binary from its release archive, and atomically replaces the current executable.
 pub async fn apply_update(
     check: &UpdateCheckResult,
     pubkey_hex: Option<&str>,
@@ -231,6 +464,12 @@ pub async fn apply_update(
             check.current_version
         ));
     }
+
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate current exe: {e}"))?;
+    if let Some(hint) = detect_managed_install(&exe) {
+        return Err(hint);
+    }
+
     let download_url = check
         .download_url
         .as_deref()
@@ -238,7 +477,7 @@ pub async fn apply_update(
     let sums_url = check
         .sha256sums_url
         .as_deref()
-        .ok_or_else(|| "release is missing SHA256SUMS verification file".to_owned())?;
+        .ok_or_else(|| "release is missing SHA256SUMS.txt verification file".to_owned())?;
 
     let client = reqwest::Client::builder()
         .user_agent(format!("telpora/{}", check.current_version))
@@ -260,14 +499,14 @@ pub async fn apply_update(
         let sig_url = check
             .signature_url
             .as_deref()
-            .ok_or_else(|| "release is missing SHA256SUMS.sig Ed25519 signature".to_owned())?;
+            .ok_or_else(|| "release is missing SHA256SUMS signature file".to_owned())?;
         let sig_hex = client
             .get(sig_url)
             .send()
             .await
-            .map_err(|e| format!("failed downloading SHA256SUMS.sig: {e}"))?
+            .map_err(|e| format!("failed downloading SHA256SUMS signature: {e}"))?
             .error_for_status()
-            .map_err(|e| format!("SHA256SUMS.sig HTTP error: {e}"))?
+            .map_err(|e| format!("SHA256SUMS signature HTTP error: {e}"))?
             .text()
             .await
             .map_err(|e| e.to_string())?;
@@ -283,22 +522,23 @@ pub async fn apply_update(
         )
     })?;
 
-    let binary_bytes = client
+    let asset_bytes = client
         .get(download_url)
         .send()
         .await
-        .map_err(|e| format!("failed downloading release binary: {e}"))?
+        .map_err(|e| format!("failed downloading release archive: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("release binary HTTP error: {e}"))?
+        .map_err(|e| format!("release archive HTTP error: {e}"))?
         .bytes()
         .await
         .map_err(|e| e.to_string())?;
 
-    if !verify_sha256_bytes(&binary_bytes, &expected_sha) {
-        return Err("SHA-256 verification failed for downloaded binary".to_owned());
+    if !verify_sha256_bytes(&asset_bytes, &expected_sha) {
+        return Err("SHA-256 verification failed for downloaded archive".to_owned());
     }
 
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate current exe: {e}"))?;
+    let binary_bytes = extract_binary_from_asset(&check.asset_name, &asset_bytes)?;
+
     atomic_replace_binary(&exe, &binary_bytes)
         .map_err(|e| format!("failed replacing binary {}: {e}", exe.display()))?;
 

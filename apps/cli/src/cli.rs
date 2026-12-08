@@ -37,7 +37,7 @@ use crate::stack_cmd::{
 
 /// Telpora CLI — secure tunnels, live local Inspector, and Local MCP server.
 #[derive(Debug, Parser)]
-#[command(name = "telpora", version, about)]
+#[command(name = "telpora", version = telpora_client::BUILD_VERSION, about)]
 pub struct Cli {
     /// Named profile to use instead of the active default profile.
     #[arg(short, long, global = true)]
@@ -898,7 +898,7 @@ async fn run_standalone_http(
         token,
         token_provider: None,
         workspace_id: profile.workspace_id,
-        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        client_version: telpora_client::BUILD_VERSION.to_owned(),
         requested_region: args
             .region
             .clone()
@@ -976,7 +976,7 @@ async fn run_standalone_tcp(
         token,
         token_provider: None,
         workspace_id: profile.workspace_id,
-        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        client_version: telpora_client::BUILD_VERSION.to_owned(),
         requested_region: args
             .region
             .clone()
@@ -1764,7 +1764,7 @@ fn run_config_action(
 }
 
 async fn run_update(check_only: bool, json_out: bool) -> Result<(), String> {
-    let check = check_for_update(env!("CARGO_PKG_VERSION")).await?;
+    let check = check_for_update(telpora_client::BUILD_VERSION).await?;
     if check_only || !check.update_available {
         if json_out {
             println!(

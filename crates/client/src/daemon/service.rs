@@ -7,6 +7,10 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::cli_installer::detect_bundled_cli_path;
+#[cfg(target_os = "linux")]
+use crate::cli_installer::{install_bundled_cli, is_ephemeral_appimage_path};
+#[cfg(target_os = "windows")]
+use crate::daemon::daemon_dir;
 use crate::daemon::{ensure_private_dir, log_file_path};
 
 /// Current OS background service installation status.
@@ -77,8 +81,11 @@ pub fn service_status() -> Result<ServiceStatus, String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let output = Command::new("schtasks")
             .args(["/Query", "/TN", "TelporaDaemon"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         let installed = output.map(|o| o.status.success()).unwrap_or(false);
         Ok(ServiceStatus {
@@ -160,6 +167,27 @@ pub fn install_service() -> Result<ServiceStatus, String> {
 
     #[cfg(target_os = "linux")]
     {
+        // Never persist an ephemeral AppImage FUSE mount (`/tmp/.mount_*`) into systemd ExecStart.
+        let effective_bin = if is_ephemeral_appimage_path(&bin) {
+            if let Ok(installed) = install_bundled_cli() {
+                installed
+            } else {
+                let fallback = crate::daemon::daemon_dir()?.join("bin").join("telpora");
+                if let Some(parent) = fallback.parent() {
+                    ensure_private_dir(parent)?;
+                }
+                std::fs::copy(&bin, &fallback).map_err(|e| {
+                    format!("Failed copying AppImage CLI to {}: {e}", fallback.display())
+                })?;
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("Failed chmod on {}: {e}", fallback.display()))?;
+                fallback
+            }
+        } else {
+            bin
+        };
+
         let unit_path = systemd_unit_path()?;
         if let Some(parent) = unit_path.parent() {
             std::fs::create_dir_all(parent)
@@ -167,7 +195,7 @@ pub fn install_service() -> Result<ServiceStatus, String> {
         }
         let unit = format!(
             "[Unit]\nDescription=Telpora Unified Local Tunnel & Inspector Daemon\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=\"{bin}\" daemon run\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n",
-            bin = bin.display(),
+            bin = effective_bin.display(),
         );
         std::fs::write(&unit_path, unit)
             .map_err(|e| format!("Failed writing {}: {e}", unit_path.display()))?;
@@ -188,7 +216,22 @@ pub fn install_service() -> Result<ServiceStatus, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let cmd = format!("\"{}\" daemon run", bin.display());
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // Wrap console binary in a hidden WScript launcher so Windows logon never opens a CMD window.
+        let vbs_path = windows_launcher_vbs_path()?;
+        if let Some(parent) = vbs_path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let escaped_bin = bin.display().to_string().replace('"', "\"\"");
+        let vbs = format!(
+            "Set shell = CreateObject(\"WScript.Shell\")\r\nshell.Run \"\"\"{escaped_bin}\"\" daemon run\", 0, False\r\n"
+        );
+        std::fs::write(&vbs_path, vbs)
+            .map_err(|e| format!("Failed writing {}: {e}", vbs_path.display()))?;
+
+        let cmd = format!("wscript.exe //B //Nologo \"{}\"", vbs_path.display());
         let out = Command::new("schtasks")
             .args([
                 "/Create",
@@ -200,6 +243,7 @@ pub fn install_service() -> Result<ServiceStatus, String> {
                 "/TR",
                 &cmd,
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("Failed invoking schtasks: {e}"))?;
         if !out.status.success() {
@@ -249,9 +293,17 @@ pub fn uninstall_service() -> Result<ServiceStatus, String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = Command::new("schtasks")
             .args(["/Delete", "/F", "/TN", "TelporaDaemon"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
+        if let Ok(vbs_path) = windows_launcher_vbs_path()
+            && vbs_path.exists()
+        {
+            let _ = std::fs::remove_file(&vbs_path);
+        }
         service_status()
     }
 
@@ -279,4 +331,9 @@ fn current_uid() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "501".to_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_launcher_vbs_path() -> Result<PathBuf, String> {
+    Ok(daemon_dir()?.join("launch-daemon.vbs"))
 }

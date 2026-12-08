@@ -134,7 +134,7 @@ impl DaemonRuntime {
         DaemonHealthResponse {
             ok: true,
             pid: std::process::id(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: crate::BUILD_VERSION.to_owned(),
             uptime_secs: self.uptime_secs(),
             active_tunnels: self.tunnels.active_count(),
             total_tunnels: self.tunnels.list().len(),
@@ -396,7 +396,7 @@ impl DaemonServerHandle {
 
             let metadata = DaemonMetadata {
                 pid: std::process::id(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
+                version: crate::BUILD_VERSION.to_owned(),
                 started_at_ms,
                 socket_path: Some(sock.display().to_string()),
                 bind_addr: None,
@@ -439,7 +439,7 @@ impl DaemonServerHandle {
 
             let metadata = DaemonMetadata {
                 pid: std::process::id(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
+                version: crate::BUILD_VERSION.to_owned(),
                 started_at_ms,
                 socket_path: None,
                 bind_addr: Some(addr.to_string()),

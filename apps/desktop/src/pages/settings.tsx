@@ -40,6 +40,8 @@ import {
   cn,
   toast,
 } from "@telpora/ui";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import { ipc, type DesktopPrefs, type UpdateCheckResult } from "../lib/ipc";
 
 export type SettingsPane = "connections" | "daemon" | "mcp" | "decoders" | "general";
@@ -120,6 +122,10 @@ export function SettingsPage({
   const [autostart, setAutostart] = useState(false);
   const [shortcutDraft, setShortcutDraft] = useState(prefs?.global_shortcut ?? "CommandOrControl+Shift+T");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialDecoderToml) {
@@ -872,23 +878,87 @@ export function SettingsPage({
                 <SettingRow
                   title="Updates"
                   description={
-                    updateInfo
-                      ? updateInfo.update_available
-                        ? `Version ${updateInfo.latest_version} is available.`
-                        : `You’re up to date (v${updateInfo.current_version}).`
-                      : "Check for new Telpora releases."
+                    installingUpdate
+                      ? (downloadProgress ?? "Downloading verified update…")
+                      : pendingUpdate
+                        ? `Version ${pendingUpdate.version} is ready to install.`
+                        : updateInfo
+                          ? updateInfo.update_available
+                            ? `Version ${updateInfo.latest_version} is available.`
+                            : `You’re up to date (v${updateInfo.current_version}).`
+                          : "Check for signed Telpora Desktop releases."
                   }
                   action={
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={async () => {
-                        const res = await ipc.checkCliUpdate().catch(() => null);
-                        if (res) setUpdateInfo(res);
-                      }}
-                    >
-                      Check Now
-                    </Button>
+                    pendingUpdate ? (
+                      <Button
+                        size="sm"
+                        disabled={installingUpdate}
+                        onClick={async () => {
+                          setInstallingUpdate(true);
+                          setDownloadProgress("Downloading update…");
+                          try {
+                            let downloaded = 0;
+                            let total = 0;
+                            await pendingUpdate.downloadAndInstall((event) => {
+                              if (event.event === "Started") {
+                                total = event.data.contentLength ?? 0;
+                                setDownloadProgress("Downloading update…");
+                              } else if (event.event === "Progress") {
+                                downloaded += event.data.chunkLength;
+                                if (total > 0) {
+                                  const pct = Math.min(100, Math.round((downloaded / total) * 100));
+                                  setDownloadProgress(`Downloading update… ${pct}%`);
+                                }
+                              } else if (event.event === "Finished") {
+                                setDownloadProgress("Installing and restarting…");
+                              }
+                            });
+                            await relaunch();
+                          } catch (err) {
+                            toast.error(err instanceof Error ? err.message : String(err));
+                            setInstallingUpdate(false);
+                            setDownloadProgress(null);
+                          }
+                        }}
+                      >
+                        {installingUpdate ? "Installing…" : "Install & Restart"}
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={checkingUpdate}
+                        onClick={async () => {
+                          setCheckingUpdate(true);
+                          try {
+                            const ota = await check();
+                            if (ota) {
+                              setPendingUpdate(ota);
+                              toast.success(`Version ${ota.version} is available`);
+                            } else {
+                              setPendingUpdate(null);
+                              const fallback = await ipc.checkCliUpdate().catch(() => null);
+                              if (fallback) {
+                                setUpdateInfo(fallback);
+                              } else {
+                                toast.success("You’re up to date");
+                              }
+                            }
+                          } catch {
+                            const fallback = await ipc.checkCliUpdate().catch(() => null);
+                            if (fallback) {
+                              setUpdateInfo(fallback);
+                            } else {
+                              toast.error("Unable to check for updates right now");
+                            }
+                          } finally {
+                            setCheckingUpdate(false);
+                          }
+                        }}
+                      >
+                        {checkingUpdate ? "Checking…" : "Check Now"}
+                      </Button>
+                    )
                   }
                 />
               </div>

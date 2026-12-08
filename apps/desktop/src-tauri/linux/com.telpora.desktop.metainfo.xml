@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.telpora.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <name>Telpora</name>
+  <summary>Native desktop workbench for localhost tunnels, request inspection, and multi-service stacks</summary>
+  <developer id="com.telpora">
+    <name>Telpora</name>
+  </developer>
+  <description>
+    <p>
+      Telpora is a fast, open-source developer workbench for exposing local HTTP, WebSocket,
+      SSE, and raw TCP services over encrypted tunnels with a built-in live request inspector,
+      webhook decoders, breakpoints, mocks, multi-service stack orchestration, and isolated
+      local MCP server controls.
+    </p>
+  </description>
+  <launchable type="desktop-id">Telpora.desktop</launchable>
+  <icon type="stock">telpora-desktop</icon>
+  <categories>
+    <category>Development</category>
+  </categories>
+  <url type="homepage">https://telpora.com</url>
+  <url type="bugtracker">https://github.com/telpora/telpora/issues</url>
+  <url type="vcs-browser">https://github.com/telpora/telpora</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.0.1" date="2026-12-08" />
+  </releases>
+</component>
