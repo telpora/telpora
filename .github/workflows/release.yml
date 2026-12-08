@@ -298,6 +298,36 @@ jobs:
             fi
           fi
 
+      - name: Configure platform signing & bundling environment
+        shell: bash
+        env:
+          RUNNER_OS_NAME: ${{ runner.os }}
+          SECRET_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          SECRET_APPLE_CERT_PW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SECRET_APPLE_SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SECRET_APPLE_PW: ${{ secrets.APPLE_PASSWORD }}
+          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ "$RUNNER_OS_NAME" = "Linux" ]; then
+            echo "NO_STRIP=true" >> "$GITHUB_ENV"
+          elif [ "$RUNNER_OS_NAME" = "macOS" ]; then
+            if [ -n "$SECRET_APPLE_CERT" ]; then
+              {
+                echo "APPLE_CERTIFICATE<<EOF_CERT"
+                echo "$SECRET_APPLE_CERT"
+                echo "EOF_CERT"
+                echo "APPLE_CERTIFICATE_PASSWORD=${SECRET_APPLE_CERT_PW}"
+                echo "APPLE_SIGNING_IDENTITY=${SECRET_APPLE_SIGN_ID}"
+                [ -n "$SECRET_APPLE_ID" ] && echo "APPLE_ID=${SECRET_APPLE_ID}"
+                [ -n "$SECRET_APPLE_PW" ] && echo "APPLE_PASSWORD=${SECRET_APPLE_PW}"
+                [ -n "$SECRET_APPLE_TEAM_ID" ] && echo "APPLE_TEAM_ID=${SECRET_APPLE_TEAM_ID}"
+              } >> "$GITHUB_ENV"
+            else
+              echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            fi
+          fi
+
       - name: Build Tauri Desktop bundle
         uses: tauri-apps/tauri-action@v0
         env:
@@ -305,13 +335,6 @@ jobs:
           TELPORA_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          NO_STRIP: ${{ runner.os == 'Linux' && 'true' || '' }}
         with:
           projectPath: apps/desktop
           releaseId: ${{ needs.prepare.outputs.release_id }}

@@ -23,7 +23,6 @@
   </categories>
   <url type="homepage">https://telpora.com</url>
   <url type="bugtracker">https://github.com/telpora/telpora/issues</url>
-  <url type="vcs-browser">https://github.com/telpora/telpora</url>
   <content_rating type="oars-1.1" />
   <releases>
     <release version="0.0.1" date="2026-12-08" />
