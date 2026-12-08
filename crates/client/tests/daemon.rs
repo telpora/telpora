@@ -10,9 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use telpora_client::daemon::client::DaemonClient;
-use telpora_client::daemon::protocol::{
-    ConfirmMcpPortRequest, DaemonEvent, HEADER_DAEMON_TOKEN, SaveProfileRequest,
-};
+use telpora_client::daemon::protocol::{ConfirmMcpPortRequest, DaemonEvent, SaveProfileRequest};
 use telpora_client::daemon::server::{DaemonServerHandle, DaemonStartOptions};
 use telpora_client::detect::vite::ViteHotGuard;
 use telpora_client::inspector::breakpoints::BreakpointRule;
@@ -91,6 +89,7 @@ async fn daemon_ipc_auth_zero_polling_ws_push_state_persistence_and_vite_recover
         use http_body_util::Full;
         use hyper::client::conn::http1;
         use hyper_util::rt::TokioIo;
+        use telpora_client::daemon::protocol::HEADER_DAEMON_TOKEN;
         let sock = handle.metadata.socket_path.as_deref().unwrap();
         let stream = tokio::net::UnixStream::connect(sock).await.unwrap();
         let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();

@@ -155,6 +155,7 @@ pub fn check_cli_status() -> CliInstallStatus {
     )
 }
 
+#[cfg(unix)]
 fn is_homebrew_path(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     lower.contains("/cellar/") || lower.contains("/homebrew/") || lower.contains("/.linuxbrew/")
@@ -315,7 +316,10 @@ pub fn uninstall_cli_from_candidates(
     bundled: &Path,
     candidates: &[PathBuf],
 ) -> Result<Option<PathBuf>, String> {
+    #[cfg(unix)]
     let bundled_canon = clean_canonical(bundled.to_path_buf());
+    #[cfg(not(unix))]
+    let _ = bundled;
 
     for dest in candidates {
         if dest.symlink_metadata().is_err() {
@@ -542,7 +546,7 @@ fn ensure_windows_user_path(dir: &Path) -> Result<(), String> {
             _ => RegType::REG_EXPAND_SZ,
         };
         let raw_val = RegValue {
-            bytes: encode_utf16_reg_sz(&next),
+            bytes: encode_utf16_reg_sz(&next).into(),
             vtype: target_type,
         };
         env_key

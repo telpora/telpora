@@ -143,7 +143,7 @@ pub fn clean_canonical(path: std::path::PathBuf) -> std::path::PathBuf {
     #[cfg(windows)]
     {
         let cleaned = clean_path_str(&resolved.to_string_lossy());
-        return std::path::PathBuf::from(cleaned);
+        std::path::PathBuf::from(cleaned)
     }
     #[cfg(not(windows))]
     resolved

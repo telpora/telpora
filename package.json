@@ -3,6 +3,8 @@
   "private": true,
   "packageManager": "pnpm@12.26.0",
   "scripts": {
-    "check": "./scripts/check.sh"
+    "check": "./scripts/check.sh",
+    "preflight": "./scripts/preflight.sh",
+    "preflight:cross": "./scripts/preflight.sh --cross"
   }
 }

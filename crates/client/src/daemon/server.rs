@@ -36,7 +36,7 @@ use crate::daemon::refresh::{TokenRefreshCoordinator, TokenResolveError};
 use crate::daemon::store::DaemonStateStore;
 use crate::daemon::{
     append_log_to, daemon_dir, ensure_private_dir, generate_hex_secret, load_or_create_oob_secret,
-    socket_path_in, write_private_file_atomic,
+    write_private_file_atomic,
 };
 use crate::decoder::{DecoderRegistry, DecoderSummary};
 use crate::detect::services::{DiscoveredService, discover_local_services};
@@ -414,7 +414,7 @@ impl DaemonServerHandle {
         #[cfg(unix)]
         let (metadata, server_task) = {
             use std::os::unix::fs::PermissionsExt;
-            let sock = socket_path_in(&dir);
+            let sock = crate::daemon::socket_path_in(&dir);
             if let Some(parent) = sock.parent() {
                 ensure_private_dir(parent)?;
             }

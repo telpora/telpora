@@ -115,7 +115,6 @@ pub async fn start_stdio_http_bridge(command: &[String]) -> Result<StdioHttpBrid
 fn build_stdio_command(program: &str, args: &[String]) -> Command {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
