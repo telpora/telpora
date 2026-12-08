@@ -163,7 +163,6 @@ jobs:
       - name: Build telpora CLI
         env:
           TELPORA_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
-          AWS_LC_SYS_NO_ASM: ${{ matrix.use_zigbuild && '1' || '' }}
         run: |
           if [ "${{ matrix.use_zigbuild }}" = "true" ]; then
             cargo zigbuild --release --locked --target ${{ matrix.target }} --bin telpora
@@ -176,7 +175,6 @@ jobs:
         if: matrix.build_server
         env:
           TELPORA_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
-          AWS_LC_SYS_NO_ASM: ${{ matrix.use_zigbuild && '1' || '' }}
         run: |
           if [ "${{ matrix.use_zigbuild }}" = "true" ]; then
             cargo zigbuild --release --locked --target ${{ matrix.target }} --bin telpora-server

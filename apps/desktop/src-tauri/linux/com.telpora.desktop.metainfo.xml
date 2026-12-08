@@ -4,7 +4,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>AGPL-3.0-only</project_license>
   <name>Telpora</name>
-  <summary>Native desktop workbench for localhost tunnels, request inspection, and multi-service stacks</summary>
+  <summary>Localhost tunnels, request inspector, and stack workbench</summary>
   <developer id="com.telpora">
     <name>Telpora</name>
   </developer>
