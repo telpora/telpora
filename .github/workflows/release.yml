@@ -136,7 +136,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: cli-server-${{ matrix.target }}
+          key: cli-server-${{ matrix.os }}-${{ matrix.target }}
 
       - name: Setup Zig & cargo-zigbuild for static Linux musl builds
         if: matrix.use_zigbuild
@@ -249,7 +249,7 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
-          key: desktop-${{ matrix.target }}
+          key: desktop-${{ matrix.os }}-${{ matrix.target }}
 
       - name: Install Linux Tauri & AppStream dependencies
         if: runner.os == 'Linux'
