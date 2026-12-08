@@ -23,6 +23,8 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       release_id: ${{ steps.create.outputs.release_id }}
+      has_winget: ${{ steps.meta.outputs.has_winget }}
+      has_aur: ${{ steps.meta.outputs.has_aur }}
     steps:
       - uses: actions/checkout@v4
       - name: Run repository hygiene checks
@@ -30,6 +32,9 @@ jobs:
 
       - name: Resolve release metadata
         id: meta
+        env:
+          HAS_WINGET: ${{ secrets.WINGET_TOKEN != '' }}
+          HAS_AUR: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"
@@ -41,6 +46,8 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "has_winget=${HAS_WINGET}" >> "$GITHUB_OUTPUT"
+          echo "has_aur=${HAS_AUR}" >> "$GITHUB_OUTPUT"
 
       - name: Create or update GitHub Release
         id: create
@@ -601,4 +608,151 @@ jobs:
           if ! git diff --cached --quiet; then
             git commit -m "chore: release telpora ${TAG}"
             git push origin HEAD
+          fi
+
+  winget:
+    needs: [prepare, checksums-and-homebrew]
+    if: needs.prepare.outputs.has_winget == 'true' && needs.prepare.outputs.prerelease != 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Publish Telpora.Telpora to WinGet
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: Telpora.Telpora
+          version: ${{ needs.prepare.outputs.version }}
+          installers-regex: 'x64-setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}
+
+  aur:
+    needs: [prepare, checksums-and-homebrew]
+    if: needs.prepare.outputs.has_aur == 'true' && needs.prepare.outputs.prerelease != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p /tmp/aur-assets
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern 'SHA256SUMS.txt' --dir /tmp/aur-assets
+
+      - name: Update AUR packages (telpora-cli-bin & telpora-bin)
+        env:
+          AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PKGVER="${VERSION//-/.}"
+          SHA_CLI_X64=$(grep 'telpora-linux-amd64.tar.gz' /tmp/aur-assets/SHA256SUMS.txt | awk '{print $1}')
+          SHA_CLI_ARM64=$(grep 'telpora-linux-arm64.tar.gz' /tmp/aur-assets/SHA256SUMS.txt | awk '{print $1}')
+          SHA_DEB_X64=$(grep "Telpora_${VERSION}_amd64.deb" /tmp/aur-assets/SHA256SUMS.txt | awk '{print $1}')
+          SHA_DEB_ARM64=$(grep "Telpora_${VERSION}_arm64.deb" /tmp/aur-assets/SHA256SUMS.txt | awk '{print $1}')
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$AUR_KEY" > ~/.ssh/aur_id
+          chmod 600 ~/.ssh/aur_id
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur_id -o IdentitiesOnly=yes"
+
+          # 1. telpora-cli-bin
+          git clone ssh://aur@aur.archlinux.org/telpora-cli-bin.git /tmp/aur-cli
+          cat > /tmp/aur-cli/PKGBUILD <<EOF
+          pkgname=telpora-cli-bin
+          pkgver=${PKGVER}
+          pkgrel=1
+          pkgdesc='Fast, open-source localhost tunnel, webhook inspector, and MCP CLI'
+          arch=('x86_64' 'aarch64')
+          url='https://telpora.com'
+          license=('AGPL-3.0-only')
+          provides=('telpora')
+          conflicts=('telpora' 'telpora-cli')
+          source_x86_64=("telpora-\${pkgver}-x86_64.tar.gz::https://github.com/${REPO}/releases/download/${TAG}/telpora-linux-amd64.tar.gz")
+          source_aarch64=("telpora-\${pkgver}-aarch64.tar.gz::https://github.com/${REPO}/releases/download/${TAG}/telpora-linux-arm64.tar.gz")
+          sha256sums_x86_64=('${SHA_CLI_X64}')
+          sha256sums_aarch64=('${SHA_CLI_ARM64}')
+
+          package() {
+            install -Dm755 "\${srcdir}/telpora" "\${pkgdir}/usr/bin/telpora"
+          }
+          EOF
+          cat > /tmp/aur-cli/.SRCINFO <<EOF
+          pkgbase = telpora-cli-bin
+          	pkgdesc = Fast, open-source localhost tunnel, webhook inspector, and MCP CLI
+          	pkgver = ${PKGVER}
+          	pkgrel = 1
+          	url = https://telpora.com
+          	arch = x86_64
+          	arch = aarch64
+          	license = AGPL-3.0-only
+          	provides = telpora
+          	conflicts = telpora
+          	conflicts = telpora-cli
+          	source_x86_64 = telpora-${PKGVER}-x86_64.tar.gz::https://github.com/${REPO}/releases/download/${TAG}/telpora-linux-amd64.tar.gz
+          	sha256sums_x86_64 = ${SHA_CLI_X64}
+          	source_aarch64 = telpora-${PKGVER}-aarch64.tar.gz::https://github.com/${REPO}/releases/download/${TAG}/telpora-linux-arm64.tar.gz
+          	sha256sums_aarch64 = ${SHA_CLI_ARM64}
+
+          pkgname = telpora-cli-bin
+          EOF
+          cd /tmp/aur-cli
+          git config user.name "telpora-release-bot"
+          git config user.email "release@telpora.com"
+          git add PKGBUILD .SRCINFO
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: release ${PKGVER}"
+            git push origin HEAD:master
+          fi
+
+          # 2. telpora-bin (Desktop)
+          git clone ssh://aur@aur.archlinux.org/telpora-bin.git /tmp/aur-desktop
+          cat > /tmp/aur-desktop/PKGBUILD <<EOF
+          pkgname=telpora-bin
+          pkgver=${PKGVER}
+          pkgrel=1
+          pkgdesc='Native desktop workbench for localhost tunnels, request inspection, and stacks'
+          arch=('x86_64' 'aarch64')
+          url='https://telpora.com'
+          license=('AGPL-3.0-only')
+          depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator')
+          provides=('telpora-desktop')
+          conflicts=('telpora-desktop')
+          source_x86_64=("telpora-\${pkgver}-amd64.deb::https://github.com/${REPO}/releases/download/${TAG}/Telpora_${VERSION}_amd64.deb")
+          source_aarch64=("telpora-\${pkgver}-arm64.deb::https://github.com/${REPO}/releases/download/${TAG}/Telpora_${VERSION}_arm64.deb")
+          sha256sums_x86_64=('${SHA_DEB_X64}')
+          sha256sums_aarch64=('${SHA_DEB_ARM64}')
+
+          package() {
+            bsdtar -xf "\${srcdir}/data.tar."* -C "\${pkgdir}"
+          }
+          EOF
+          cat > /tmp/aur-desktop/.SRCINFO <<EOF
+          pkgbase = telpora-bin
+          	pkgdesc = Native desktop workbench for localhost tunnels, request inspection, and stacks
+          	pkgver = ${PKGVER}
+          	pkgrel = 1
+          	url = https://telpora.com
+          	arch = x86_64
+          	arch = aarch64
+          	license = AGPL-3.0-only
+          	depends = webkit2gtk-4.1
+          	depends = gtk3
+          	depends = libayatana-appindicator
+          	provides = telpora-desktop
+          	conflicts = telpora-desktop
+          	source_x86_64 = telpora-${PKGVER}-amd64.deb::https://github.com/${REPO}/releases/download/${TAG}/Telpora_${VERSION}_amd64.deb
+          	sha256sums_x86_64 = ${SHA_DEB_X64}
+          	source_aarch64 = telpora-${PKGVER}-arm64.deb::https://github.com/${REPO}/releases/download/${TAG}/Telpora_${VERSION}_arm64.deb
+          	sha256sums_aarch64 = ${SHA_DEB_ARM64}
+
+          pkgname = telpora-bin
+          EOF
+          cd /tmp/aur-desktop
+          git config user.name "telpora-release-bot"
+          git config user.email "release@telpora.com"
+          git add PKGBUILD .SRCINFO
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: release ${PKGVER}"
+            git push origin HEAD:master
           fi
