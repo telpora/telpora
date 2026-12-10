@@ -1,3 +1,6 @@
+[![M8ven Score](https://m8ven.ai/badge/mcp/telpora-telpora-g2u7gp?v=869b9c0b67bd37c8c8590ab5636410ec)](https://m8ven.ai/mcp/telpora-telpora-g2u7gp?s=readme)
+
+
 # Telpora
 
 Fast, self-hostable tunneling server, CLI, local web inspector, and desktop workbench written in Rust.
