@@ -14,7 +14,7 @@ import {
   WarningCircleIcon,
 } from "@phosphor-icons/react";
 import type { CliInstallStatus, ProfileSnapshot } from "@telpora/shared";
-import { Button, TelporaMark, TextInput, cn, toast } from "@telpora/ui";
+import { Button, SwitchInput, TelporaMark, TextInput, cn, toast } from "@telpora/ui";
 import { ipc, type DesktopPrefs } from "../lib/ipc";
 import { isMac } from "../lib/platform";
 import { WindowControls } from "./window-controls";
@@ -29,7 +29,7 @@ export interface AuthGateProps {
   theme: "light" | "dark";
   onToggleTheme: () => void;
   onAuthenticated: (snapshot: ProfileSnapshot) => Promise<void>;
-  onFinishSetup: () => Promise<void>;
+  onFinishSetup: (crashReporting: boolean) => Promise<void>;
   onCliInstalled: (status: CliInstallStatus) => void;
 }
 
@@ -60,6 +60,7 @@ export function AuthGate({
   const [error, setError] = useState<string | null>(null);
   const [switchingWsId, setSwitchingWsId] = useState<string | null>(null);
   const [installingCli, setInstallingCli] = useState(false);
+  const [crashReporting, setCrashReporting] = useState<boolean>(prefs?.crash_reporting ?? true);
 
   useEffect(() => {
     void ipc
@@ -75,6 +76,12 @@ export function AuthGate({
       setMode("setup");
     }
   }, [showPostAuthSetup]);
+
+  useEffect(() => {
+    if (prefs) {
+      setCrashReporting(prefs.crash_reporting);
+    }
+  }, [prefs]);
 
   const startBrowserSignIn = async (targetUrl: string | null, label: string) => {
     setError(null);
@@ -293,10 +300,24 @@ export function AuthGate({
               </div>
             ) : null}
 
+            <div className="mb-6 flex items-center justify-between gap-3 rounded-xl border border-border/60 bg-card px-3.5 py-3">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium">Anonymous crash reports</div>
+                <div className="text-[11px] text-muted-foreground">
+                  Send crash &amp; error diagnostics (tokens scrubbed) to help stabilize Telpora
+                </div>
+              </div>
+              <SwitchInput
+                label=""
+                checked={crashReporting}
+                onChange={setCrashReporting}
+              />
+            </div>
+
             <Button
               className="w-full"
               size="lg"
-              onClick={() => void onFinishSetup()}
+              onClick={() => void onFinishSetup(crashReporting)}
             >
               Open Workbench
               <ArrowRightIcon size={15} className="ml-1.5" />

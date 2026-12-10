@@ -44,6 +44,7 @@ export interface DesktopPrefs {
   global_shortcut: string;
   onboarding_completed: boolean;
   theme: string;
+  crash_reporting: boolean;
 }
 
 export interface PlatformInfo {

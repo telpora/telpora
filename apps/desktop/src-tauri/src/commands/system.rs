@@ -245,6 +245,7 @@ pub fn save_desktop_prefs(
     let prev_shortcut = prev.global_shortcut;
     let next_shortcut = prefs.global_shortcut.trim().to_owned();
     prefs.theme = normalize_theme_pref(&prefs.theme).to_owned();
+    crate::state::set_crash_reporting_enabled(prefs.crash_reporting);
 
     if prev_shortcut.trim() != next_shortcut && !is_linux_wayland() {
         let gs = app.global_shortcut();

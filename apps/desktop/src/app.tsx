@@ -78,6 +78,7 @@ import {
   type ResolvedTheme,
   type ThemePreference,
 } from "./lib/theme";
+import { setSentryCrashReporting } from "./lib/sentry";
 import { HomePage } from "./pages/home";
 import { NetworkPage } from "./pages/network";
 import { SettingsPage, type SettingsPane } from "./pages/settings";
@@ -231,6 +232,9 @@ export function App() {
       setCliStatus(cli);
       setAiConfig(ai);
       setPrefs(pr);
+      if (pr) {
+        setSentryCrashReporting(pr.crash_reporting);
+      }
       if (pr?.theme) {
         const pref = normalizeThemePreference(pr.theme);
         setThemePref(pref);
@@ -564,10 +568,12 @@ export function App() {
             setActiveSnapshot(nextSnap);
             await hydrate();
           }}
-          onFinishSetup={async () => {
+          onFinishSetup={async (crashReporting) => {
             if (prefs) {
+              setSentryCrashReporting(crashReporting);
               const saved = await ipc.saveDesktopPrefs({
                 ...prefs,
+                crash_reporting: crashReporting,
                 onboarding_completed: true,
               });
               setPrefs(saved);

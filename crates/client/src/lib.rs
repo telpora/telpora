@@ -265,6 +265,35 @@ pub fn write_config_file_atomic(path: &std::path::Path, content: &[u8]) -> Resul
 
 /// Awaits OS termination signals (`SIGINT` / `Ctrl+C`, plus `SIGTERM` on Unix and
 /// console close/logoff/shutdown on Windows).
+/// Scrubs Telpora API/OAuth/MCP/refresh tokens from strings before telemetry export.
+#[must_use]
+pub fn redact_secrets_for_sentry(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let next_pos = ["tlp_usr_", "tlp_ci_", "tlp_mcp_", "tlp_srv_", "tlp_rfr_"]
+            .iter()
+            .filter_map(|p| rest.find(p))
+            .min();
+        match next_pos {
+            Some(idx) => {
+                out.push_str(&rest[..idx]);
+                out.push_str("[REDACTED_TOKEN]");
+                let after = &rest[idx..];
+                let end = after
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(after.len());
+                rest = &after[end..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {

@@ -88,6 +88,7 @@
   [role="option"]:not([aria-disabled="true"]),
   [role="switch"]:not([aria-disabled="true"]),
   [role="checkbox"]:not([aria-disabled="true"]),
+  [role="menuitem"]:not([aria-disabled="true"]),
   a[href],
   summary,
   select:not(:disabled),
@@ -110,6 +111,7 @@
     opacity: 0;
     transform: translateY(3px);
   }
+
   to {
     opacity: 1;
     transform: translateY(0);

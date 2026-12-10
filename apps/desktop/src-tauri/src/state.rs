@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,8 @@ pub struct DesktopPrefs {
     pub onboarding_completed: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_true")]
+    pub crash_reporting: bool,
 }
 
 fn default_true() -> bool {
@@ -58,8 +61,22 @@ impl Default for DesktopPrefs {
             global_shortcut: default_shortcut(),
             onboarding_completed: false,
             theme: default_theme(),
+            crash_reporting: true,
         }
     }
+}
+
+static CRASH_REPORTING_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Updates the runtime crash-reporting opt-in flag read by Sentry's `before_send` hook.
+pub fn set_crash_reporting_enabled(enabled: bool) {
+    CRASH_REPORTING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether anonymous crash & error reporting is currently enabled.
+#[must_use]
+pub fn crash_reporting_enabled() -> bool {
+    CRASH_REPORTING_ENABLED.load(Ordering::Relaxed)
 }
 
 impl DesktopPrefs {
@@ -71,11 +88,13 @@ impl DesktopPrefs {
 
     #[must_use]
     pub fn load() -> Self {
-        Self::path()
+        let loaded = Self::path()
             .ok()
             .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|raw| toml::from_str::<Self>(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        set_crash_reporting_enabled(loaded.crash_reporting);
+        loaded
     }
 
     pub fn save(&self) -> Result<(), String> {

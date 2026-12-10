@@ -348,6 +348,23 @@ jobs:
           includeUpdaterJson: false
           args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
 
+      - name: Upload Sentry sourcemaps & debug symbols (optional)
+        if: ${{ secrets.SENTRY_AUTH_TOKEN != '' }}
+        shell: bash
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: telpora
+          SENTRY_PROJECT: telpora-desktop
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          pnpm --dir apps/desktop dlx @sentry/cli sourcemaps upload \
+            --release "telpora-desktop@${RELEASE_VERSION}" \
+            apps/desktop/dist || true
+          pnpm --dir apps/desktop dlx @sentry/cli debug-files upload \
+            --include-sources \
+            "apps/desktop/src-tauri/target/${TARGET_TRIPLE}/release" || true
+
   server-docker-build:
     needs: prepare
     strategy:

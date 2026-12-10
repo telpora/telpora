@@ -51,6 +51,7 @@ import {
   type UpdateCheckResult,
 } from "../lib/ipc";
 import { isMac } from "../lib/platform";
+import { setSentryCrashReporting } from "../lib/sentry";
 import type { ThemePreference } from "../lib/theme";
 
 export type SettingsPane = "connections" | "daemon" | "mcp" | "decoders" | "general";
@@ -247,6 +248,9 @@ export function SettingsPage({
   const updatePrefs = async (patch: Partial<DesktopPrefs>) => {
     if (!prefs) return;
     const next = { ...prefs, ...patch };
+    if (typeof patch.crash_reporting === "boolean") {
+      setSentryCrashReporting(patch.crash_reporting);
+    }
     try {
       const saved = await ipc.saveDesktopPrefs(next);
       onPrefsChanged(saved);
@@ -922,6 +926,19 @@ export function SettingsPage({
                           checked={prefs.notifications_enabled}
                           onChange={(checked) =>
                             void updatePrefs({ notifications_enabled: checked })
+                          }
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="Crash & Error Reporting"
+                      description="Send anonymous crash and UI error reports (tokens scrubbed; toggle off anytime)."
+                      action={
+                        <SwitchInput
+                          label=""
+                          checked={prefs.crash_reporting}
+                          onChange={(checked) =>
+                            void updatePrefs({ crash_reporting: checked })
                           }
                         />
                       }
