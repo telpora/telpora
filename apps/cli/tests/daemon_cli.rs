@@ -171,20 +171,40 @@ async fn cli_commands_drive_live_daemon_profiles_policy_inspector_and_shutdown()
     let profiles = daemon.profiles_list().await.unwrap();
     assert!(profiles.iter().any(|p| p.name == "local"));
 
-    // MCP out-of-band port override & revoke via CLI -> live daemon policy
-    let allow = Cli::try_parse_from([
-        "telpora",
-        "--config-dir",
-        &cfg_str,
-        "mcp",
-        "allow-port",
-        "5432",
-        "--reason",
-        "integration test",
-        "--yes",
-    ])
-    .unwrap();
-    run_with_cli(allow).await.unwrap();
+    // Security invariant (LOW-8): non-TTY subprocesses MUST NOT grant port overrides via `--yes`.
+    let non_tty_out = std::process::Command::new(env!("CARGO_BIN_EXE_telpora"))
+        .args([
+            "--config-dir",
+            &cfg_str,
+            "mcp",
+            "allow-port",
+            "5432",
+            "--reason",
+            "integration test",
+            "--yes",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn telpora binary");
+    assert!(
+        !non_tty_out.status.success(),
+        "non-TTY allow-port --yes must be rejected"
+    );
+    let non_tty_stderr = String::from_utf8_lossy(&non_tty_out.stderr);
+    assert!(
+        non_tty_stderr.contains("interactive terminal"),
+        "unexpected stderr: {non_tty_stderr}"
+    );
+
+    // Out-of-band human confirmation via live daemon IPC succeeds and CLI revoke removes it.
+    daemon
+        .mcp_policy_confirm(&telpora_client::daemon::protocol::ConfirmMcpPortRequest {
+            port: 5432,
+            reason: "integration test".to_owned(),
+            confirmation_phrase: "ALLOW PORT 5432".to_owned(),
+        })
+        .await
+        .unwrap();
 
     let policy = daemon.mcp_policy_get().await.unwrap();
     assert!(policy.overrides.iter().any(|o| o.port == 5432));

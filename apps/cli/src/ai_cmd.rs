@@ -1,7 +1,7 @@
 //! `telpora mcp`, `telpora ai`, and `telpora decoders` command handlers.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -150,6 +150,16 @@ pub async fn run_mcp(
             run_mcp_expose(expose_args, profile_override, config_dir, json_out).await
         }
         Some(McpAction::AllowPort { port, reason, yes }) => {
+            // Security invariant (LOW-8 / AGENTS.md §2.7): out-of-band human confirmation
+            // MUST happen on an interactive terminal so an AI agent subprocess cannot
+            // silently execute `telpora mcp allow-port 5432 --yes`.
+            if !io::stdin().is_terminal() {
+                return Err(
+                    "mcp allow-port requires an interactive terminal for out-of-band human confirmation"
+                        .to_owned(),
+                );
+            }
+
             if !yes {
                 print!(
                     "Confirm out-of-band MCP override to expose localhost:{port} (reason: '{reason}')? [y/N]: "

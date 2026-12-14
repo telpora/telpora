@@ -3,3 +3,6 @@ packages:
   - "apps/server/web"
   - "apps/inspector"
   - "apps/desktop"
+
+overrides:
+  css-what: ">=8.1.0"

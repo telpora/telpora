@@ -618,6 +618,13 @@ async fn send_reject_and_close<T, W>(
         }),
     )
     .await;
+    // Drain outbound Yamux DATA/FIN frames to the WebSocket and let the client read Reject
+    // before sending GoAway/TCP FIN (exits immediately once peer closes, capped at 100ms).
+    let _ = tokio::time::timeout(
+        Duration::from_millis(100),
+        drive_while(conn, std::future::pending::<()>()),
+    )
+    .await;
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         std::future::poll_fn(|cx| conn.poll_close(cx)),

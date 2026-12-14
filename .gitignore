@@ -17,6 +17,8 @@ apps/desktop/src-tauri/binaries/
 *.crt
 *.p12
 /certs/
+/data/
+data/
 
 # Environment & secrets
 .env
