@@ -363,9 +363,12 @@ fn merge_route_policy(
     if merged.hmac.is_none() {
         merged.hmac = client.hmac.clone();
     }
-    for cidr in &client.ip_allow {
-        if !merged.ip_allow.contains(cidr) {
-            merged.ip_allow.push(cidr.clone());
+    // Never widen a server-configured ip_allow allowlist with client-supplied CIDRs.
+    if merged.ip_allow.is_empty() {
+        for cidr in &client.ip_allow {
+            if !merged.ip_allow.contains(cidr) {
+                merged.ip_allow.push(cidr.clone());
+            }
         }
     }
     for cidr in &client.ip_deny {
@@ -385,4 +388,27 @@ fn has_scope(scopes: &[String], required: &str) -> bool {
         || scopes
             .iter()
             .any(|s| s == "*" || s == "tunnel:*" || s == required)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_route_policy;
+    use telpora_protocol::Policy;
+
+    #[test]
+    fn client_ip_allow_cannot_widen_server_ip_allow() {
+        let server = Policy {
+            ip_allow: vec!["203.0.113.0/24".to_string()],
+            ..Policy::default()
+        };
+        let client = Policy {
+            ip_allow: vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
+            ip_deny: vec!["198.51.100.5/32".to_string()],
+            ..Policy::default()
+        };
+
+        let merged = merge_route_policy(Some(server), Some(&client)).expect("merged policy");
+        assert_eq!(merged.ip_allow, vec!["203.0.113.0/24".to_string()]);
+        assert_eq!(merged.ip_deny, vec!["198.51.100.5/32".to_string()]);
+    }
 }
