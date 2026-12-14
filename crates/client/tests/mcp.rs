@@ -172,3 +172,34 @@ fn mcp_local_privilege_ceiling_enforced_across_cloud_and_server() {
         );
     }
 }
+
+#[test]
+fn mcp_hardening_blocks_sensitive_static_folders_readonly_mutations_tmp_chmod_and_base64url_tokens()
+{
+    use telpora_client::daemon::{ensure_private_dir, socket_path_in};
+    use telpora_client::mcp::tools::{is_mutating_tool, validate_mcp_static_folder};
+    use telpora_client::redact_secrets_for_sentry;
+
+    // 1. RUST-C3: Long socket paths NEVER use `/tmp` directly as parent, and ensure_private_dir refuses `/tmp`.
+    let long_dir = std::path::PathBuf::from(format!("/{}", "a".repeat(120)));
+    let sock = socket_path_in(&long_dir);
+    assert_ne!(sock.parent(), Some(std::path::Path::new("/tmp")));
+    assert!(ensure_private_dir(std::path::Path::new("/tmp")).is_err());
+
+    // 2. RUST-C5: MCP tunnel_start_static rejects /etc, $HOME, and dirs with `.env` / `credentials.toml`.
+    assert!(validate_mcp_static_folder("/etc").is_err());
+    if let Some(home) = dirs::home_dir() {
+        assert!(validate_mcp_static_folder(&home.to_string_lossy()).is_err());
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join(".env"), "SECRET=1").unwrap();
+    assert!(validate_mcp_static_folder(&tmp.path().to_string_lossy()).is_err());
+
+    // 3. RUST-H14: `--read-only` classifies breakpoint_delete and breakpoint_set_global as mutating.
+    assert!(is_mutating_tool("breakpoint_delete"));
+    assert!(is_mutating_tool("breakpoint_set_global"));
+
+    // 4. RUST-M5: Sentry scrubber strips full Base64URL tokens containing `-`.
+    let scrubbed = redact_secrets_for_sentry("Authorization: Bearer tlp_usr_abc-DEF_123-xyz done");
+    assert_eq!(scrubbed, "Authorization: Bearer [REDACTED_TOKEN] done");
+}

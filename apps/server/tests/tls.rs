@@ -171,7 +171,18 @@ async fn internal_tls_enforces_loopback_or_secret_and_domain_authorization() {
         StatusCode::OK
     );
 
-    // 4. Loopback checks for authorized domains -> 200 OK
+    // 4. Loopback WITHOUT secret when internal_secret is configured -> 403 Forbidden
+    //    (prevents reverse-proxy visitors arriving over 127.0.0.1 from bypassing auth).
+    let req = Request::builder()
+        .uri("/internal/tls?domain=tunnel.test")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        srv.oneshot_with_peer(req, loopback_peer).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 5. Loopback WITH valid secret for authorized domains -> 200 OK
     for allowed in [
         "tunnel.test",
         "t1.tunnel.test",
@@ -181,6 +192,7 @@ async fn internal_tls_enforces_loopback_or_secret_and_domain_authorization() {
     ] {
         let req = Request::builder()
             .uri(format!("/internal/tls?domain={allowed}"))
+            .header(INTERNAL_SECRET_HEADER, "test-internal-secret")
             .body(Body::empty())
             .unwrap();
         assert_eq!(
@@ -190,7 +202,7 @@ async fn internal_tls_enforces_loopback_or_secret_and_domain_authorization() {
         );
     }
 
-    // 5. Loopback checks for unauthorized domains -> 404 Not Found
+    // 6. Loopback WITH valid secret for unauthorized domains -> 404 Not Found
     for denied in [
         "pending.example.org",
         "unknown.tunnel.test",
@@ -201,6 +213,7 @@ async fn internal_tls_enforces_loopback_or_secret_and_domain_authorization() {
     ] {
         let req = Request::builder()
             .uri(format!("/internal/tls?domain={denied}"))
+            .header(INTERNAL_SECRET_HEADER, "test-internal-secret")
             .body(Body::empty())
             .unwrap();
         assert_eq!(

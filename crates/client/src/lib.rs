@@ -281,7 +281,7 @@ pub fn redact_secrets_for_sentry(raw: &str) -> String {
                 out.push_str("[REDACTED_TOKEN]");
                 let after = &rest[idx..];
                 let end = after
-                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
                     .unwrap_or(after.len());
                 rest = &after[end..];
             }

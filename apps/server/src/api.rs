@@ -77,16 +77,29 @@ impl ApiState {
 
     /// Returns `true` when session cookies should carry the `Secure` attribute.
     #[must_use]
-    pub fn secure_cookies(&self) -> bool {
-        self.config.tls_mode != TlsMode::Proxy
+    pub fn secure_cookies_for(&self, headers: &HeaderMap) -> bool {
+        if self.config.tls_mode != TlsMode::Proxy {
+            return true;
+        }
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    }
+
+    fn extract_session_from_headers(headers: &HeaderMap) -> Option<&str> {
+        for val in headers.get_all(COOKIE) {
+            if let Ok(cookie_header) = val.to_str()
+                && let Some(raw) = Auth::extract_session_cookie(cookie_header)
+            {
+                return Some(raw);
+            }
+        }
+        None
     }
 
     async fn require_session(&self, headers: &HeaderMap) -> Result<(), Error> {
-        let cookie_header = headers
-            .get(COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| Error::Unauthorized("missing session cookie".into()))?;
-        let raw = Auth::extract_session_cookie(cookie_header)
+        let raw = Self::extract_session_from_headers(headers)
             .ok_or_else(|| Error::Unauthorized("missing session cookie".into()))?;
         let valid = self.storage.verify_session(raw, &self.auth).await?;
         if !valid {
@@ -346,6 +359,7 @@ pub struct OwnerResponse {
 
 pub async fn panel_setup(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Json(req): Json<SetupRequest>,
 ) -> Result<Response, Error> {
     if state.storage.get_owner().await?.is_some() {
@@ -353,7 +367,10 @@ pub async fn panel_setup(
             "owner account is already initialized".into(),
         ));
     }
-    let password_hash = Auth::hash_password(&req.password)?;
+    let password = req.password.clone();
+    let password_hash = tokio::task::spawn_blocking(move || Auth::hash_password(&password))
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))??;
     let owner = state
         .storage
         .create_owner(&req.email, &password_hash)
@@ -362,7 +379,11 @@ pub async fn panel_setup(
     let (raw_session, session_hash) = state.auth.mint_session_token();
     state.storage.create_session(&session_hash).await?;
 
-    let cookie = Auth::build_session_cookie(&raw_session, state.secure_cookies(), SESSION_TTL_SECS);
+    let cookie = Auth::build_session_cookie(
+        &raw_session,
+        state.secure_cookies_for(&headers),
+        SESSION_TTL_SECS,
+    );
     let mut resp = (
         StatusCode::CREATED,
         Json(OwnerResponse {
@@ -386,6 +407,7 @@ pub struct LoginRequest {
 
 pub async fn panel_login(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, Error> {
     let Some(owner) = state.storage.get_owner().await? else {
@@ -395,7 +417,12 @@ pub async fn panel_login(
     };
 
     let email_matches = owner.email.eq_ignore_ascii_case(req.email.trim());
-    let password_ok = Auth::verify_password(&req.password, &owner.password_hash)?;
+    let password = req.password.clone();
+    let stored_hash = owner.password_hash.clone();
+    let password_ok =
+        tokio::task::spawn_blocking(move || Auth::verify_password(&password, &stored_hash))
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))??;
     if !email_matches || !password_ok {
         return Err(Error::Unauthorized("invalid email or password".into()));
     }
@@ -403,7 +430,11 @@ pub async fn panel_login(
     let (raw_session, session_hash) = state.auth.mint_session_token();
     state.storage.create_session(&session_hash).await?;
 
-    let cookie = Auth::build_session_cookie(&raw_session, state.secure_cookies(), SESSION_TTL_SECS);
+    let cookie = Auth::build_session_cookie(
+        &raw_session,
+        state.secure_cookies_for(&headers),
+        SESSION_TTL_SECS,
+    );
     let mut resp = (
         StatusCode::OK,
         Json(OwnerResponse {
@@ -423,13 +454,11 @@ pub async fn panel_logout(
     State(state): State<ApiState>,
     headers: HeaderMap,
 ) -> Result<Response, Error> {
-    if let Some(cookie_header) = headers.get(COOKIE).and_then(|v| v.to_str().ok())
-        && let Some(raw) = Auth::extract_session_cookie(cookie_header)
-    {
+    if let Some(raw) = ApiState::extract_session_from_headers(&headers) {
         let _ = state.storage.delete_session(raw, &state.auth).await;
     }
 
-    let clear = Auth::clear_session_cookie(state.secure_cookies());
+    let clear = Auth::clear_session_cookie(state.secure_cookies_for(&headers));
     let mut resp = StatusCode::NO_CONTENT.into_response();
     resp.headers_mut().insert(
         SET_COOKIE,

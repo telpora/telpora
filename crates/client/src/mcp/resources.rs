@@ -75,7 +75,12 @@ pub async fn read_resource(daemon: &DaemonClient, uri: &str) -> Result<Value, St
         }
         "telpora://rules/breakpoints" => {
             let rules = daemon.breakpoints_list().await?;
-            let paused = daemon.breakpoints_paused().await?;
+            let paused: Vec<Value> = daemon
+                .breakpoints_paused()
+                .await?
+                .into_iter()
+                .map(|p| p.for_ai())
+                .collect();
             json!({ "rules": rules, "paused": paused })
         }
         "telpora://rules/mocks" => {

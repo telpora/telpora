@@ -314,3 +314,53 @@ async fn rfc8628_device_flow_approve_poll_and_deny() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(denied["error"], "access_denied");
 }
+
+#[tokio::test]
+async fn server_hardening_utf8_user_code_h2_multi_cookie_and_panel_csrf() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::net::SocketAddr;
+    use telpora_server::auth::Auth;
+
+    // 1. RUST-H2: Multi-byte UTF-8 input whose byte len == 8 must never panic.
+    assert_eq!(Auth::normalize_user_code("éééé"), "éééé");
+    assert_eq!(Auth::normalize_user_code("😀😀"), "😀😀");
+
+    let srv = TestServer::start_default().await;
+    let cookie = srv
+        .setup_owner("owner@example.com", "strong-password-123")
+        .await;
+    let peer = SocketAddr::from(([127, 0, 0, 1], 40000));
+
+    // 2. RUST-H13: HTTP/2 multiple Cookie headers authenticate panel sessions & set X-Frame-Options: DENY.
+    let h2_req = Request::builder()
+        .method(Method::GET)
+        .uri("/panel/api/me")
+        .header("host", "tunnel.test")
+        .header("cookie", "other=1")
+        .header("cookie", &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let h2_resp = srv.oneshot_with_peer(h2_req, peer).await;
+    assert_eq!(h2_resp.status(), StatusCode::OK);
+    assert_eq!(
+        h2_resp
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+
+    // 3. RUST-H13: Cross-origin POST /panel/api/tokens rejected with 403 Forbidden.
+    let csrf_req = Request::builder()
+        .method(Method::POST)
+        .uri("/panel/api/tokens")
+        .header("host", "tunnel.test")
+        .header("origin", "https://evil.example")
+        .header("cookie", &cookie)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"evil","scopes":["tunnel:http"]}"#))
+        .unwrap();
+    let csrf_resp = srv.oneshot_with_peer(csrf_req, peer).await;
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+}

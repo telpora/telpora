@@ -518,10 +518,19 @@ fn ensure_windows_user_path(dir: &Path) -> Result<(), String> {
 
     let (existing, reg_type) = match env_key.get_raw_value("Path") {
         Ok(val) => {
-            let decoded: String = env_key.get_value("Path").unwrap_or_default();
+            let decoded: String = env_key.get_value("Path").map_err(|e| {
+                format!(
+                    "Refusing to modify HKCU\\Environment\\Path because the existing value could not be decoded safely: {e}"
+                )
+            })?;
             (decoded, val.vtype)
         }
-        Err(_) => (String::new(), RegType::REG_EXPAND_SZ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (String::new(), RegType::REG_EXPAND_SZ)
+        }
+        Err(err) => {
+            return Err(format!("Failed reading HKCU\\Environment\\Path: {err}"));
+        }
     };
 
     let target_norm = crate::normalize_path_for_cmp(dir);

@@ -542,6 +542,26 @@ impl Storage {
 
         let (plaintext, token_hash) = auth.mint_server_token();
         let token_name = format!("{client_name} (device)");
+
+        // Atomically transition pending -> approved first so concurrent approvals can never
+        // mint duplicate live tokens (`RUST-H13`).
+        let updated = sqlx::query(
+            "UPDATE device_codes SET status = 'approved', minted_token = ?, approved_at = ? WHERE device_code_hash = ? AND status = 'pending' AND expires_at > ?",
+        )
+        .bind(&plaintext)
+        .bind(now)
+        .bind(&device_code_hash)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Storage(e.to_string()))?;
+
+        if updated.rows_affected() == 0 {
+            return Err(Error::BadRequest(
+                "device code is expired or already processed".into(),
+            ));
+        }
+
         let token_record = self
             .create_token_with_kind(
                 &token_name,
@@ -552,16 +572,6 @@ impl Storage {
                 None,
             )
             .await?;
-
-        sqlx::query(
-            "UPDATE device_codes SET status = 'approved', minted_token = ?, approved_at = ? WHERE device_code_hash = ?",
-        )
-        .bind(&plaintext)
-        .bind(now)
-        .bind(&device_code_hash)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| Error::Storage(e.to_string()))?;
 
         Ok(token_record)
     }
@@ -619,13 +629,16 @@ impl Storage {
                 let Some(token) = minted else {
                     return Ok(DevicePollResult::Expired);
                 };
-                sqlx::query(
-                    "UPDATE device_codes SET status = 'consumed', minted_token = NULL WHERE device_code_hash = ?",
+                let consumed = sqlx::query(
+                    "UPDATE device_codes SET status = 'consumed', minted_token = NULL WHERE device_code_hash = ? AND status = 'approved'",
                 )
                 .bind(&hash)
                 .execute(&self.pool)
                 .await
                 .map_err(|e| Error::Storage(e.to_string()))?;
+                if consumed.rows_affected() == 0 {
+                    return Ok(DevicePollResult::Expired);
+                }
                 Ok(DevicePollResult::Approved { token, scopes })
             }
             _ => Ok(DevicePollResult::Expired),

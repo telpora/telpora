@@ -9,7 +9,9 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -192,14 +194,32 @@ async fn serve_file(root: &Path, path: &Path) -> Response {
     if !canon.starts_with(root) {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
-    let Ok(bytes) = fs::read(&canon).await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "failed reading file").into_response();
+    let Ok(file) = fs::File::open(&canon).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "failed opening file").into_response();
     };
+    let content_len = file.metadata().await.ok().map(|m| m.len());
+    // Stream file in 64 KiB chunks instead of buffering the entire file in RAM.
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some((Bytes::from(buf), f)))
+            }
+            Err(err) => Err(err),
+        }
+    });
     let mime = mime_guess::from_path(&canon).first_or_octet_stream();
-    let mut resp = Response::new(Body::from(bytes));
+    let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     if let Ok(val) = HeaderValue::from_str(mime.as_ref()) {
         resp.headers_mut().insert(header::CONTENT_TYPE, val);
+    }
+    if let Some(len) = content_len
+        && let Ok(val) = HeaderValue::from_str(&len.to_string())
+    {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, val);
     }
     resp
 }
@@ -231,16 +251,20 @@ async fn render_dir_listing(root: &Path, url_path: &str, dir: &Path) -> Response
     }
     entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let decoded_base = percent_decode_utf8(url_path).unwrap_or_else(|| url_path.to_owned());
+    // Normalize leading slashes so protocol-relative paths (`//evil.com/`) never generate
+    // external links in the directory listing.
+    let normalized_url_path = format!("/{}", url_path.trim_start_matches('/'));
+    let decoded_base =
+        percent_decode_utf8(&normalized_url_path).unwrap_or_else(|| normalized_url_path.clone());
     let base_display = if decoded_base.ends_with('/') {
         decoded_base
     } else {
         format!("{decoded_base}/")
     };
-    let base_href = if url_path.ends_with('/') {
-        url_path.to_owned()
+    let base_href = if normalized_url_path.ends_with('/') {
+        normalized_url_path
     } else {
-        format!("{url_path}/")
+        format!("{normalized_url_path}/")
     };
 
     let mut html = format!(

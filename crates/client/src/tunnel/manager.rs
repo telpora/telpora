@@ -380,7 +380,9 @@ impl TunnelManager {
             TunnelOrigin::Mcp => TokenSlot::Mcp,
         };
 
-        // Strict host-binding validation whenever connecting to the profile's own URL.
+        // Strict host-binding validation whenever connecting to the profile's own URL,
+        // and safe scheme/host check for explicit `edge_url` overrides so profile tokens
+        // can never be exfiltrated to arbitrary third-party hosts.
         let (token, provider) = if edge_url_override.is_none() {
             profile
                 .validate_target_url(&ws_url)
@@ -406,6 +408,7 @@ impl TunnelManager {
             };
             (tok, provider)
         } else {
+            validate_edge_url_override(&profile, &ws_url)?;
             let tok = keychain
                 .resolve_token_with_env(&profile, slot, |k| std::env::var(k).ok())
                 .map_err(|e| e.to_string())?
@@ -620,12 +623,18 @@ impl TunnelManager {
             .unwrap_or_else(|| format!("http-{}", default_target.port));
 
         let ttl_secs = match req.origin {
-            TunnelOrigin::Mcp => Some(req.ttl_secs.unwrap_or(DEFAULT_MCP_TUNNEL_TTL_SECS)),
-            TunnelOrigin::User => req.ttl_secs,
+            TunnelOrigin::Mcp => Some(
+                req.ttl_secs
+                    .unwrap_or(DEFAULT_MCP_TUNNEL_TTL_SECS)
+                    .min(MAX_TUNNEL_TTL_SECS),
+            ),
+            TunnelOrigin::User => req.ttl_secs.map(|s| s.min(MAX_TUNNEL_TTL_SECS)),
         };
         let started_at_unix_ms = now_unix_ms();
-        let expires_at_unix_ms = ttl_secs
-            .map(|s| started_at_unix_ms.saturating_add(i64::try_from(s).unwrap_or(0) * 1000));
+        let expires_at_unix_ms = ttl_secs.map(|s| {
+            let ms = i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX);
+            started_at_unix_ms.saturating_add(ms)
+        });
 
         let snapshot = ManagedTunnelSnapshot {
             id: id.clone(),
@@ -745,12 +754,18 @@ impl TunnelManager {
             .unwrap_or_default();
 
         let ttl_secs = match req.origin {
-            TunnelOrigin::Mcp => Some(req.ttl_secs.unwrap_or(DEFAULT_MCP_TUNNEL_TTL_SECS)),
-            TunnelOrigin::User => req.ttl_secs,
+            TunnelOrigin::Mcp => Some(
+                req.ttl_secs
+                    .unwrap_or(DEFAULT_MCP_TUNNEL_TTL_SECS)
+                    .min(MAX_TUNNEL_TTL_SECS),
+            ),
+            TunnelOrigin::User => req.ttl_secs.map(|s| s.min(MAX_TUNNEL_TTL_SECS)),
         };
         let started_at_unix_ms = now_unix_ms();
-        let expires_at_unix_ms = ttl_secs
-            .map(|s| started_at_unix_ms.saturating_add(i64::try_from(s).unwrap_or(0) * 1000));
+        let expires_at_unix_ms = ttl_secs.map(|s| {
+            let ms = i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX);
+            started_at_unix_ms.saturating_add(ms)
+        });
 
         let name = req
             .name
@@ -792,11 +807,16 @@ impl TunnelManager {
         &self,
         req: StartStaticFolderRequest,
     ) -> Result<ManagedTunnelSnapshot, String> {
-        let root = PathBuf::from(&req.folder_path);
+        let (root, dir_listing) = if req.origin == TunnelOrigin::Mcp {
+            let safe = crate::mcp::tools::validate_mcp_static_folder(&req.folder_path)?;
+            (safe, false)
+        } else {
+            (PathBuf::from(&req.folder_path), req.dir_listing)
+        };
         let static_handle = start_static_server(StaticServerOptions {
             root: root.clone(),
             spa: req.spa,
-            dir_listing: req.dir_listing,
+            dir_listing,
         })
         .await
         .map_err(|e| format!("failed starting static server for {}: {e}", root.display()))?;
@@ -1019,7 +1039,8 @@ impl TunnelManager {
         });
 
         // Optional TTL auto-close (mandatory 30m default for MCP-opened tunnels).
-        if let Some(secs) = ttl_secs {
+        if let Some(raw_secs) = ttl_secs {
+            let secs = raw_secs.min(MAX_TUNNEL_TTL_SECS);
             let manager = self.clone();
             let ttl_cancel = cancel;
             tokio::spawn(async move {
@@ -1161,6 +1182,59 @@ async fn resolve_cloud_region(
         return (ws, Some(best.region.slug));
     }
     (None, Some("auto".to_owned()))
+}
+
+/// Maximum tunnel TTL (30 days) to avoid `i64` overflow and Tokio timer panics.
+const MAX_TUNNEL_TTL_SECS: u64 = 30 * 24 * 3600;
+
+/// Validates an explicit `edge_url` override so profile credentials cannot be sent to
+/// an untrusted third-party host (`RUST-M3`). Permits loopback (`127.0.0.1` / `localhost`
+/// / `[::1]`) or hosts matching the profile's server host / parent domain.
+fn validate_edge_url_override(profile: &Profile, edge_url: &str) -> Result<(), String> {
+    let parsed =
+        url::Url::parse(edge_url).map_err(|e| format!("invalid edge_url '{edge_url}': {e}"))?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        return Err(format!(
+            "edge_url must use ws:// or wss:// scheme, got '{}'",
+            parsed.scheme()
+        ));
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return Err("edge_url must include a host".to_owned());
+    };
+    let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+    if clean_host == "localhost"
+        || clean_host == "127.0.0.1"
+        || clean_host == "::1"
+        || clean_host.ends_with(".localhost")
+    {
+        return Ok(());
+    }
+    if parsed.scheme() != "wss" {
+        return Err("non-loopback edge_url must use wss://".to_owned());
+    }
+    let profile_host = url::Url::parse(&profile.server_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    if profile_host.is_empty() {
+        return Err("cannot verify edge_url against profile server_url".to_owned());
+    }
+    let base_domain = {
+        let parts: Vec<&str> = profile_host.split('.').collect();
+        if parts.len() >= 2 {
+            format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+        } else {
+            profile_host.clone()
+        }
+    };
+    if host == profile_host || host == base_domain || host.ends_with(&format!(".{base_domain}")) {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to send profile '{}' credentials to untrusted edge_url host '{host}' (expected '{profile_host}' or '*.{base_domain}')",
+        profile.name
+    ))
 }
 
 /// Renders a crisp SVG QR code for a public tunnel URL (used by Desktop QR modal).

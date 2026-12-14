@@ -7,12 +7,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, State};
-use axum::http::header::{CONNECTION, HOST, UPGRADE, WWW_AUTHENTICATE};
+use axum::http::header::{CONNECTION, CONTENT_LENGTH, HOST, UPGRADE, WWW_AUTHENTICATE};
 use axum::http::{Extensions, HeaderMap, Request, Response, StatusCode, Uri};
 use axum::routing::get;
 use http_body_util::BodyExt;
@@ -21,6 +22,7 @@ use telpora_protocol::{
     AuthRequest, CONNECT_PATH, ControlFrame, Reject, RejectCode, StreamHeader, StreamKind, VERSION,
     extract_bearer, reject_query_token,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tower::Service;
 use tracing::{debug, warn};
@@ -39,6 +41,7 @@ use crate::transport::{WsIo, read_control, write_control};
 pub struct ClientIp(pub IpAddr);
 
 const DEFAULT_MAX_HMAC_BODY_BYTES: usize = 10 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Composable HTTP/WS/SSE visitor proxy implementing [`tower::Service`].
 pub struct Proxy<S: Store, C: Client, F: Fallback> {
@@ -123,18 +126,46 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
             return policy_denied_response(denied);
         }
 
-        // Evaluate HMAC policy if configured (buffers body up to payload cap).
-        let (parts, body) = req.into_parts();
+        // Evaluate HMAC policy if configured (buffers body up to payload cap),
+        // or enforce `max_payload_bytes` and meter `bytes_in` for all non-HMAC requests.
+        let max_payload_bytes = binding.session.grant.limits.max_payload_bytes;
+        if let Some(limit) = max_payload_bytes
+            && let Some(content_length) = req
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            && content_length > limit
+        {
+            return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds limit");
+        }
+
+        let (mut parts, body) = req.into_parts();
+
+        // Normalize absolute-form HTTP/2 URIs to origin-form for HTTP/1.1 local servers,
+        // and ensure a single Host header is preserved without duplication.
+        if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
+            if !parts.headers.contains_key(HOST)
+                && let Some(auth) = parts.uri.authority()
+                && let Ok(hv) = axum::http::HeaderValue::from_str(auth.as_str())
+            {
+                parts.headers.insert(HOST, hv);
+            }
+            let pq = parts
+                .uri
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/");
+            if let Ok(origin_uri) = pq.parse::<Uri>() {
+                parts.uri = origin_uri;
+            }
+        }
+
         let (forward_body, body_bytes_in): (Body, u64) =
             if let Some(hmac_pol) = binding.route.policy.as_ref().and_then(|p| p.hmac.as_ref()) {
-                let max_bytes = binding
-                    .session
-                    .grant
-                    .limits
-                    .max_payload_bytes
-                    .map_or(DEFAULT_MAX_HMAC_BODY_BYTES, |b| {
-                        usize::try_from(b).unwrap_or(DEFAULT_MAX_HMAC_BODY_BYTES)
-                    });
+                let max_bytes = max_payload_bytes.map_or(DEFAULT_MAX_HMAC_BODY_BYTES, |b| {
+                    usize::try_from(b).unwrap_or(DEFAULT_MAX_HMAC_BODY_BYTES)
+                });
                 match http_body_util::Limited::new(body, max_bytes)
                     .collect()
                     .await
@@ -155,7 +186,13 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
                     }
                 }
             } else {
-                (body, 0)
+                let metered_in = MeteredRequestBody {
+                    inner: body,
+                    meter: Arc::clone(&binding.session.meter),
+                    seen: 0,
+                    limit: max_payload_bytes,
+                };
+                (Body::new(metered_in), 0)
             };
 
         let mut req = Request::from_parts(parts, forward_body);
@@ -356,14 +393,23 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
     let io = WsIo::new(socket);
     let mut conn = server_yamux(io);
 
-    // Wait for Stream 0 opened by client carrying ControlFrame::Hello.
-    let mut control_stream = std::future::poll_fn(|cx| conn.poll_next_inbound(cx))
-        .await
-        .ok_or(crate::Error::SessionClosed)?
-        .map_err(|e| crate::Error::Yamux(e.to_string()))?;
+    // Wait for Stream 0 opened by client carrying ControlFrame::Hello (bounded by HANDSHAKE_TIMEOUT).
+    let mut control_stream = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        std::future::poll_fn(|cx| conn.poll_next_inbound(cx)),
+    )
+    .await
+    .map_err(|_| crate::Error::SessionClosed)?
+    .ok_or(crate::Error::SessionClosed)?
+    .map_err(|e| crate::Error::Yamux(e.to_string()))?;
 
     let mut control_io = tokio_util::compat::FuturesAsyncReadCompatExt::compat(&mut control_stream);
-    let hello = read_control(&mut control_io).await?;
+    let hello = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        drive_while(&mut conn, read_control(&mut control_io)),
+    )
+    .await
+    .map_err(|_| crate::Error::SessionClosed)???;
 
     let ControlFrame::Hello {
         protocol_version,
@@ -374,26 +420,28 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
         routes,
     } = hello
     else {
-        let _ = write_control(
+        send_reject_and_close(
+            &mut conn,
             &mut control_io,
-            &ControlFrame::Reject(Reject {
+            Reject {
                 code: RejectCode::InvalidRequest,
                 message: "expected Hello frame on stream 0".into(),
                 retry_after_secs: None,
-            }),
+            },
         )
         .await;
         return Err(crate::Error::SessionClosed);
     };
 
     if protocol_version != VERSION {
-        let _ = write_control(
+        send_reject_and_close(
+            &mut conn,
             &mut control_io,
-            &ControlFrame::Reject(Reject {
+            Reject {
                 code: RejectCode::ClientOutdated,
                 message: format!("unsupported protocol version {protocol_version}"),
                 retry_after_secs: None,
-            }),
+            },
         )
         .await;
         return Err(crate::Error::Protocol(
@@ -408,6 +456,7 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
         } else {
             authenticate_via_client(
                 &proxy,
+                &mut conn,
                 &mut control_io,
                 AuthRequest {
                     token,
@@ -426,6 +475,7 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
     } else {
         authenticate_via_client(
             &proxy,
+            &mut conn,
             &mut control_io,
             AuthRequest {
                 token,
@@ -442,30 +492,47 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
         .await?
     };
 
-    let session_id = grant.session_id;
+    let max_session_seconds = grant.limits.max_session_seconds;
     let grant_frame = ControlFrame::from_grant(&grant)?;
     let (inbound_tx, _inbound_rx) = mpsc::channel::<TunnelStream>(8);
 
     // Register into pool BEFORE sending Grant so visitor traffic can immediately resolve the route.
-    let handle = match proxy.pool.register(grant, conn, Some(inbound_tx)).await {
+    let handle = match proxy.pool.try_register(grant, conn, Some(inbound_tx)).await {
         Ok(h) => h,
-        Err(crate::Error::RouteTaken(host)) => {
-            let _ = write_control(
+        Err((crate::Error::RouteTaken(host), mut conn)) => {
+            send_reject_and_close(
+                &mut conn,
                 &mut control_io,
-                &ControlFrame::Reject(Reject {
+                Reject {
                     code: RejectCode::RouteTaken,
                     message: format!("route already active: {host}"),
                     retry_after_secs: None,
-                }),
+                },
             )
             .await;
             return Err(crate::Error::RouteTaken(host));
         }
-        Err(err) => return Err(err),
+        Err((err, _conn)) => return Err(err),
     };
 
     // Now that Yamux driver is running in background, we can safely write Grant and service control frames.
     write_control(&mut control_io, &grant_frame).await?;
+    let _ = control_io.flush().await;
+
+    // Enforce max_session_seconds if configured on the grant.
+    if let Some(max_secs) = max_session_seconds
+        && max_secs > 0
+    {
+        let timer_cancel = handle.cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = timer_cancel.cancelled() => {}
+                () = tokio::time::sleep(Duration::from_secs(max_secs)) => {
+                    timer_cancel.cancel();
+                }
+            }
+        });
+    }
 
     let mut graceful_shutdown = false;
     loop {
@@ -476,6 +543,8 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
                     &ControlFrame::Shutdown { reason: "disconnected_by_server".into() },
                 )
                 .await;
+                let _ = control_io.flush().await;
+                let _ = control_io.shutdown().await;
                 break;
             }
             frame = read_control(&mut control_io) => {
@@ -498,24 +567,118 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
 
     proxy
         .pool
-        .disconnect_with_grace(session_id, graceful_shutdown, Arc::clone(&proxy.client))
+        .disconnect_handle_with_grace(&handle, graceful_shutdown, Arc::clone(&proxy.client))
         .await;
     Ok(())
 }
 
-async fn authenticate_via_client<S: Store, C: Client, F: Fallback, W>(
+/// Polls `conn.poll_next_inbound` concurrently while awaiting `fut` so multi-frame Yamux
+/// handshakes and outbound `ControlFrame::Reject` writes make progress before `drive_yamux` starts.
+async fn drive_while<T, F, O>(conn: &mut yamux::Connection<T>, fut: F) -> Result<O, crate::Error>
+where
+    T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin,
+    F: Future<Output = O>,
+{
+    tokio::pin!(fut);
+    std::future::poll_fn(|cx| {
+        loop {
+            match conn.poll_next_inbound(cx) {
+                Poll::Ready(Some(Ok(_))) => {}
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready(Err(crate::Error::Yamux(err.to_string())));
+                }
+                Poll::Ready(None) => return Poll::Ready(Err(crate::Error::SessionClosed)),
+                Poll::Pending => break,
+            }
+        }
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            let _ = conn.poll_next_inbound(cx);
+            return Poll::Ready(Ok(out));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn send_reject_and_close<T, W>(
+    conn: &mut yamux::Connection<T>,
+    control_io: &mut W,
+    reject: Reject,
+) where
+    T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let frame = ControlFrame::Reject(reject);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        drive_while(conn, async {
+            let _ = write_control(control_io, &frame).await;
+            let _ = control_io.flush().await;
+            let _ = control_io.shutdown().await;
+        }),
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| conn.poll_close(cx)),
+    )
+    .await;
+}
+
+async fn authenticate_via_client<S: Store, C: Client, F: Fallback, T, W>(
     proxy: &Proxy<S, C, F>,
+    conn: &mut yamux::Connection<T>,
     control_io: &mut W,
     req: AuthRequest,
 ) -> Result<telpora_protocol::Grant, crate::Error>
 where
+    T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     match proxy.client.authenticate(req).await? {
         Ok(grant) => Ok(grant),
         Err(reject) => {
-            let _ = write_control(control_io, &ControlFrame::Reject(reject)).await;
+            send_reject_and_close(conn, control_io, reject).await;
             Err(crate::Error::SessionClosed)
+        }
+    }
+}
+
+/// Streams visitor request body chunks while enforcing optional `max_payload_bytes`
+/// and accounting exact `bytes_in`.
+struct MeteredRequestBody {
+    inner: Body,
+    meter: Arc<crate::meter::Meter>,
+    seen: u64,
+    limit: Option<u64>,
+}
+
+impl hyper::body::Body for MeteredRequestBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let len = data.len() as u64;
+                    self.seen = self.seen.saturating_add(len);
+                    if let Some(limit) = self.limit
+                        && self.seen > limit
+                    {
+                        return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "request body exceeds limit",
+                        )))));
+                    }
+                    self.meter.add_in(len);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            other => other,
         }
     }
 }
@@ -550,8 +713,15 @@ fn extract_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     let raw = headers
         .get(HOST)
         .and_then(|v| v.to_str().ok())
-        .or_else(|| uri.host())?;
-    let host = raw.split(':').next().unwrap_or(raw).trim();
+        .or_else(|| uri.host())?
+        .trim();
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        // Bracketed IPv6 literal: `[::1]:8080` or `[::1]`
+        let end = rest.find(']')?;
+        &raw[..=end + 1]
+    } else {
+        raw.split(':').next().unwrap_or(raw).trim()
+    };
     if host.is_empty() {
         None
     } else {
@@ -571,13 +741,17 @@ fn extract_client_ip(req: &Request<Body>) -> IpAddr {
 
 fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     let has_upgrade = headers
-        .get(UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        .get_all(UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"));
     let has_conn = headers
-        .get(CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"));
     has_upgrade && has_conn
 }
 

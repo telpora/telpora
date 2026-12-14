@@ -171,6 +171,10 @@ pub struct CapturedExchange {
     #[serde(default)]
     pub mocked: bool,
     #[serde(default)]
+    pub intercepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakpoint_rule: Option<String>,
+    #[serde(default)]
     pub ws_frames: Vec<WsFrameRecord>,
     #[serde(default)]
     pub sse_events: Vec<SseEventRecord>,
@@ -258,6 +262,7 @@ pub enum InspectorEvent {
     BreakpointResolved {
         pause_id: String,
     },
+    RulesChanged,
     Cleared {
         tunnel: Option<String>,
     },
@@ -296,6 +301,12 @@ pub struct TrafficStats {
     pub mocked_entries: usize,
     pub avg_duration_ms: u64,
     pub paused_breakpoints: usize,
+    #[serde(default = "default_true_stat")]
+    pub breakpoints_global_enabled: bool,
+}
+
+fn default_true_stat() -> bool {
+    true
 }
 
 /// Payload for replaying a captured or synthetic HTTP request with modified fields.
@@ -357,6 +368,7 @@ impl Inspector {
         let (rich_events, _) = broadcast::channel(512);
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self {
@@ -459,6 +471,11 @@ impl Inspector {
         let _ = self
             .rich_events
             .send(InspectorEvent::BreakpointResolved { pause_id });
+    }
+
+    /// Emits a `RulesChanged` push event when hit counters or one-shot rules update.
+    pub fn emit_rules_changed(&self) {
+        let _ = self.rich_events.send(InspectorEvent::RulesChanged);
     }
 
     /// Hydrates persisted traffic entries during daemon startup.
@@ -699,6 +716,7 @@ impl Inspector {
             mocked_entries,
             avg_duration_ms,
             paused_breakpoints: self.breakpoints.list_paused().len(),
+            breakpoints_global_enabled: self.breakpoints.is_global_enabled(),
         }
     }
 
@@ -781,13 +799,26 @@ impl Inspector {
     ) -> Result<CapturedExchange> {
         let parent = payload.parent_entry_id.and_then(|id| self.get(id));
 
-        let base = payload.target_base_url.trim_end_matches('/');
-        let path = if payload.path.starts_with('/') {
-            payload.path.clone()
+        let safe_base = validate_loopback_replay_base(&payload.target_base_url)?;
+        let raw_path = payload.path.trim();
+        let path = if raw_path.is_empty() {
+            "/".to_owned()
+        } else if raw_path.starts_with('/') {
+            raw_path.to_owned()
         } else {
-            format!("/{}", payload.path)
+            format!("/{raw_path}")
         };
-        let url = format!("{base}{path}");
+        if path.starts_with("//")
+            || path.starts_with("/\\")
+            || path.contains('\r')
+            || path.contains('\n')
+            || path.contains('\0')
+        {
+            return Err(Error::Inspector(
+                "invalid replay path: must be a relative origin-form path".into(),
+            ));
+        }
+        let url = format!("{safe_base}{path}");
 
         let method = reqwest::Method::from_bytes(payload.method.as_bytes())
             .map_err(|e| Error::Inspector(format!("invalid HTTP method: {e}")))?;
@@ -846,6 +877,8 @@ impl Inspector {
             response_body,
             decoded_webhook: None,
             mocked: false,
+            intercepted: false,
+            breakpoint_rule: None,
             ws_frames: Vec::new(),
             sse_events: Vec::new(),
         };
@@ -897,8 +930,21 @@ impl Inspector {
                 "/_inspector/api/breakpoints",
                 get(api_bp_list).post(api_bp_upsert),
             )
+            .route(
+                "/_inspector/api/breakpoints/status",
+                get(api_bp_status_get).put(api_bp_status_set),
+            )
+            .route("/_inspector/api/breakpoints/preview", post(api_bp_preview))
+            .route(
+                "/_inspector/api/breakpoints/{id}/reset-hits",
+                post(api_bp_reset_hits),
+            )
             .route("/_inspector/api/breakpoints/{id}", delete(api_bp_delete))
             .route("/_inspector/api/breakpoints/paused", get(api_bp_paused))
+            .route(
+                "/_inspector/api/breakpoints/paused/resolve-all",
+                post(api_bp_resolve_all),
+            )
             .route(
                 "/_inspector/api/breakpoints/paused/{id}/resolve",
                 post(api_bp_resolve),
@@ -909,8 +955,121 @@ impl Inspector {
             )
             .route("/_inspector/api/mocks/{id}", delete(api_mock_delete))
             .route("/_inspector/api/clear", post(api_clear))
+            .layer(axum::middleware::from_fn(enforce_local_inspector_origin))
             .with_state(state)
     }
+}
+
+/// Validates that a replay base URL strictly targets loopback (`127.0.0.1` / `localhost` / `[::1]`)
+/// over `http://` or `https://` with no embedded credentials (`RUST-C4`).
+fn validate_loopback_replay_base(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| Error::Inspector(format!("invalid replay target URL '{raw}': {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Error::Inspector(format!(
+            "replay target scheme '{}' not allowed (must be http or https)",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(Error::Inspector(
+            "replay target URL must not contain embedded credentials".into(),
+        ));
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return Err(Error::Inspector("replay target URL is missing host".into()));
+    };
+    let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+    if clean_host != "127.0.0.1"
+        && clean_host != "localhost"
+        && clean_host != "::1"
+        && !clean_host.ends_with(".localhost")
+    {
+        return Err(Error::Inspector(format!(
+            "replay target host '{host}' blocked: Inspector replay is restricted to loopback addresses"
+        )));
+    }
+    let port_suffix = parsed.port().map_or_else(String::new, |p| format!(":{p}"));
+    let formatted_host = if clean_host.contains(':') {
+        format!("[{clean_host}]")
+    } else {
+        clean_host.to_owned()
+    };
+    Ok(format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        formatted_host,
+        port_suffix
+    ))
+}
+
+fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    host == "127.0.0.1" || host == "localhost" || host == "::1" || host.ends_with(".localhost")
+}
+
+fn is_loopback_origin(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    parsed.host_str().is_some_and(is_loopback_host_header)
+}
+
+/// Blocks cross-site WebSocket hijacking (CSWSH), DNS rebinding, and cross-site browser requests
+/// against `/_inspector/api/*` (`RUST-C4`).
+async fn enforce_local_inspector_origin(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(host) = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        && !is_loopback_host_header(host)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "non-loopback Host header rejected" })),
+        )
+            .into_response();
+    }
+
+    if let Some(origin) = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        && !is_loopback_origin(origin)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "cross-origin Inspector access rejected" })),
+        )
+            .into_response();
+    }
+
+    if let Some(fetch_site) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        && fetch_site.eq_ignore_ascii_case("cross-site")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "cross-site Inspector request rejected" })),
+        )
+            .into_response();
+    }
+
+    next.run(req).await
 }
 
 #[derive(Clone)]
@@ -965,7 +1124,12 @@ async fn api_events_ws(ws: WebSocketUpgrade, State(state): State<ApiState>) -> R
 
 async fn handle_inspector_ws(mut socket: WebSocket, inspector: Inspector) {
     let mut rx = inspector.subscribe_events();
-    while let Ok(evt) = rx.recv().await {
+    loop {
+        let evt = match rx.recv().await {
+            Ok(evt) => evt,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
         if let Ok(text) = serde_json::to_string(&evt)
             && socket.send(Message::Text(text.into())).await.is_err()
         {
@@ -1137,8 +1301,18 @@ async fn api_bp_list(State(state): State<ApiState>) -> Json<Vec<BreakpointRule>>
 async fn api_bp_upsert(
     State(state): State<ApiState>,
     Json(rule): Json<BreakpointRule>,
-) -> Json<BreakpointRule> {
-    Json(state.inspector.breakpoints().upsert_rule(rule))
+) -> Response {
+    match state.inspector.breakpoints().upsert_rule_validated(rule) {
+        Ok(saved) => {
+            state.inspector.emit_rules_changed();
+            Json(saved).into_response()
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_bp_delete(
@@ -1146,7 +1320,84 @@ async fn api_bp_delete(
     Path(id): Path<String>,
 ) -> Json<serde_json::Value> {
     let deleted = state.inspector.breakpoints().delete_rule(&id);
+    if deleted {
+        state.inspector.emit_rules_changed();
+    }
     Json(serde_json::json!({ "deleted": deleted }))
+}
+
+async fn api_bp_status_get(State(state): State<ApiState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "enabled": state.inspector.breakpoints().is_global_enabled()
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct BpGlobalStatusBody {
+    enabled: bool,
+}
+
+async fn api_bp_status_set(
+    State(state): State<ApiState>,
+    Json(body): Json<BpGlobalStatusBody>,
+) -> Json<serde_json::Value> {
+    state
+        .inspector
+        .breakpoints()
+        .set_global_enabled(body.enabled);
+    state.inspector.emit_rules_changed();
+    Json(serde_json::json!({ "enabled": body.enabled }))
+}
+
+async fn api_bp_preview(
+    State(state): State<ApiState>,
+    Json(rule): Json<BreakpointRule>,
+) -> Response {
+    let entries = state.inspector.list();
+    match state
+        .inspector
+        .breakpoints()
+        .preview_matches(&rule, &entries)
+    {
+        Ok(preview) => Json(preview).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_bp_reset_hits(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
+    if let Some(updated) = state.inspector.breakpoints().reset_rule_hits(&id) {
+        state.inspector.emit_rules_changed();
+        Json(updated).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "breakpoint rule not found" })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveAllBpBody {
+    #[serde(default)]
+    action: String,
+}
+
+async fn api_bp_resolve_all(
+    State(state): State<ApiState>,
+    Json(body): Json<ResolveAllBpBody>,
+) -> Json<serde_json::Value> {
+    let abort = body.action.eq_ignore_ascii_case("abort");
+    let ids = state.inspector.breakpoints().resolve_all(abort);
+    let count = ids.len();
+    for id in ids {
+        state.inspector.emit_breakpoint_resolved(id);
+    }
+    Json(serde_json::json!({ "resolved_count": count }))
 }
 
 async fn api_bp_paused(State(state): State<ApiState>) -> Json<Vec<PausedRequest>> {

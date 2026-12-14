@@ -270,22 +270,28 @@ pub fn resolve_client_ip(
 }
 
 /// Returns `true` if a request to `/internal/tls` is authorized:
-/// either originating from loopback (`127.0.0.1` / `::1`) OR carrying a valid
-/// `X-Telpora-Internal-Secret` header matching `internal_secret` in constant time.
+/// - When `internal_secret` is configured (non-empty), strictly requires a constant-time
+///   matching `X-Telpora-Internal-Secret` header (no blind loopback bypass behind proxies).
+/// - When no `internal_secret` is configured, allows direct loopback peers ONLY when no
+///   reverse-proxy forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-Ip`) are present.
 #[must_use]
 pub fn is_internal_tls_authorized(
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
     internal_secret: Option<&str>,
 ) -> bool {
-    if let Some(secret) = internal_secret
-        && !secret.is_empty()
-        && let Some(provided) = headers
+    if let Some(secret) = internal_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        return headers
             .get(INTERNAL_SECRET_HEADER)
             .and_then(|v| v.to_str().ok())
-        && ct_eq_str(provided.trim(), secret)
-    {
-        return true;
+            .is_some_and(|provided| ct_eq_str(provided.trim(), secret));
+    }
+
+    let has_forwarded_headers = headers.contains_key("x-forwarded-for")
+        || headers.contains_key("forwarded")
+        || headers.contains_key("x-real-ip");
+    if has_forwarded_headers {
+        return false;
     }
 
     peer.is_some_and(|addr| addr.ip().is_loopback())

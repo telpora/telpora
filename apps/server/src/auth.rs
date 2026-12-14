@@ -163,7 +163,7 @@ impl Auth {
     /// Normalizes a user-entered Crockford Base32 device code (case-insensitive, `I`/`L`->`1`, `O`->`0`).
     #[must_use]
     pub fn normalize_user_code(input: &str) -> String {
-        let cleaned: String = input
+        let chars: Vec<char> = input
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '-')
             .map(|c| match c.to_ascii_uppercase() {
@@ -172,10 +172,12 @@ impl Auth {
                 other => other,
             })
             .collect();
-        if cleaned.len() == 8 {
-            format!("{}-{}", &cleaned[..4], &cleaned[4..])
+        if chars.len() == 8 {
+            let left: String = chars[..4].iter().collect();
+            let right: String = chars[4..].iter().collect();
+            format!("{left}-{right}")
         } else {
-            cleaned
+            chars.into_iter().collect()
         }
     }
 

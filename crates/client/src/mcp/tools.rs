@@ -7,7 +7,10 @@ use uuid::Uuid;
 
 use crate::api_client::ControlPlaneApi;
 use crate::daemon::client::DaemonClient;
-use crate::inspector::breakpoints::{BreakpointResolution, BreakpointRule};
+use crate::inspector::breakpoints::{
+    BreakpointCondition, BreakpointPhase, BreakpointResolution, BreakpointRule, PathMatchMode,
+    TimeoutAction, WsDirectionFilter, parse_quick_filter,
+};
 use crate::inspector::mocks::MockRule;
 use crate::inspector::{EntryFilter, ReplayModifiedPayload};
 use crate::keychain::{Keychain, TokenSlot};
@@ -28,6 +31,8 @@ const MUTATING_TOOLS: &[&str] = &[
     "traffic_clear",
     "capture_toggle",
     "breakpoint_upsert",
+    "breakpoint_delete",
+    "breakpoint_set_global",
     "breakpoint_resolve",
     "mock_upsert",
     "mock_delete",
@@ -253,24 +258,52 @@ pub fn list_tools(read_only: bool) -> Value {
         ),
         tool_def(
             "breakpoint_upsert",
-            "Create or update a mid-flight breakpoint rule.",
+            "Create or update a mid-flight HTTP/WebSocket breakpoint rule (supports Request, Response, Both, WebSocket, composable conditions, quick_filter, one-shot max_hits, and timeouts).",
             json!({
                 "type": "object",
-                "required": ["path_pattern"],
                 "properties": {
                     "id": { "type": "string" },
                     "name": { "type": "string" },
                     "enabled": { "type": "boolean" },
+                    "phase": { "type": "string", "enum": ["request", "response", "both", "websocket"] },
+                    "ws_direction": { "type": "string", "enum": ["both", "client_to_server", "server_to_client"] },
                     "scope_key": { "type": "string" },
                     "method": { "type": "string" },
-                    "path_pattern": { "type": "string" }
+                    "path_pattern": { "type": "string" },
+                    "path_match_mode": { "type": "string", "enum": ["glob", "regex", "exact", "prefix"] },
+                    "conditions": { "type": "array", "items": { "type": "object" } },
+                    "quick_filter": { "type": "string" },
+                    "skip_binary_assets": { "type": "boolean" },
+                    "max_hits": { "type": "integer" },
+                    "timeout_secs": { "type": "integer" },
+                    "timeout_action": { "type": "string", "enum": ["continue", "abort"] }
                 }
             }),
             local_mutate,
         ),
         tool_def(
+            "breakpoint_delete",
+            "Delete a mid-flight breakpoint rule by ID.",
+            json!({
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string" } }
+            }),
+            destructive,
+        ),
+        tool_def(
+            "breakpoint_set_global",
+            "Enable or mute all breakpoints globally without modifying individual rules.",
+            json!({
+                "type": "object",
+                "required": ["enabled"],
+                "properties": { "enabled": { "type": "boolean" } }
+            }),
+            local_mutate,
+        ),
+        tool_def(
             "breakpoint_resolve",
-            "Resolve a paused mid-flight request (action: continue, respond, or abort).",
+            "Resolve a paused mid-flight request, response, or WebSocket frame (action: continue, continue_response, respond, continue_ws_frame, drop_ws_frame, or abort).",
             json!({
                 "type": "object",
                 "required": ["pause_id", "resolution"],
@@ -420,15 +453,14 @@ pub async fn call_tool(
         }
         "tunnel_start_static" => {
             let folder_path = req_str(args, "folder_path")?;
+            validate_mcp_static_folder(&folder_path)?;
             let snap = daemon
                 .tunnels_start_static(&StartStaticFolderRequest {
                     profile: opt_str(args, "profile"),
                     folder_path,
                     spa: args.get("spa").and_then(Value::as_bool).unwrap_or(false),
-                    dir_listing: args
-                        .get("dir_listing")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    // Never allow AI agents to publish directory listings publicly (`RUST-C5`).
+                    dir_listing: false,
                     origin: TunnelOrigin::Mcp,
                     ..StartStaticFolderRequest::default()
                 })
@@ -480,11 +512,11 @@ pub async fn call_tool(
         }
         "traffic_replay" => {
             let id = parse_uuid(req_str(args, "id")?)?;
-            let target = match opt_str(args, "target") {
-                Some(raw) => Some(validate_mcp_replay_url(daemon, &raw).await?),
-                None => None,
-            };
-            let replayed = daemon.inspector_replay(id, target.as_deref()).await?;
+            let raw_target = opt_str(args, "target").ok_or_else(|| {
+                "traffic_replay via MCP requires an explicit loopback 'target' (e.g. 'http://127.0.0.1:3000')".to_owned()
+            })?;
+            let target = validate_mcp_replay_url(daemon, &raw_target).await?;
+            let replayed = daemon.inspector_replay(id, Some(&target)).await?;
             json!(replayed.for_ai())
         }
         "traffic_replay_modified" => {
@@ -520,7 +552,8 @@ pub async fn call_tool(
         "traffic_diff" => {
             let left_id = parse_uuid(req_str(args, "left_id")?)?;
             let right_id = parse_uuid(req_str(args, "right_id")?)?;
-            json!(daemon.inspector_diff(left_id, right_id).await?)
+            let raw = json!(daemon.inspector_diff(left_id, right_id).await?);
+            redact_ai_json(raw)
         }
         "traffic_clear" => {
             let tunnel = opt_str(args, "tunnel");
@@ -540,19 +573,87 @@ pub async fn call_tool(
         }
         "breakpoints_list" => {
             let rules = daemon.breakpoints_list().await?;
-            let paused = daemon.breakpoints_paused().await?;
-            json!({ "rules": rules, "paused": paused })
+            let paused: Vec<Value> = daemon
+                .breakpoints_paused()
+                .await?
+                .into_iter()
+                .map(|p| p.for_ai())
+                .collect();
+            let global = daemon
+                .breakpoints_global_status()
+                .await
+                .map(|s| s.enabled)
+                .unwrap_or(true);
+            json!({ "global_enabled": global, "rules": rules, "paused": paused })
         }
         "breakpoint_upsert" => {
-            let rule = BreakpointRule {
+            let mut rule = BreakpointRule {
                 id: opt_str(args, "id").unwrap_or_default(),
                 name: opt_str(args, "name").unwrap_or_default(),
                 enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 scope_key: opt_str(args, "scope_key"),
                 method: opt_str(args, "method"),
-                path_pattern: req_str(args, "path_pattern")?,
+                path_pattern: opt_str(args, "path_pattern").unwrap_or_else(|| "*".to_owned()),
+                skip_binary_assets: args
+                    .get("skip_binary_assets")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                max_hits: args.get("max_hits").and_then(Value::as_u64),
+                timeout_secs: args.get("timeout_secs").and_then(Value::as_u64),
+                ..Default::default()
             };
+            if let Some(qf) = opt_str(args, "quick_filter") {
+                let patch = parse_quick_filter(&qf)?;
+                if let Some(p) = patch.phase {
+                    rule.phase = p;
+                }
+                if let Some(m) = patch.method {
+                    rule.method = Some(m);
+                }
+                if let Some(pat) = patch.path_pattern {
+                    rule.path_pattern = pat;
+                }
+                if let Some(mode) = patch.path_match_mode {
+                    rule.path_match_mode = mode;
+                }
+                rule.conditions.extend(patch.conditions);
+                if rule.max_hits.is_none() {
+                    rule.max_hits = patch.max_hits;
+                }
+            }
+            if let Some(v) = args.get("phase") {
+                rule.phase = serde_json::from_value::<BreakpointPhase>(v.clone())
+                    .map_err(|e| format!("invalid phase: {e}"))?;
+            }
+            if let Some(v) = args.get("ws_direction") {
+                rule.ws_direction = serde_json::from_value::<WsDirectionFilter>(v.clone())
+                    .map_err(|e| format!("invalid ws_direction: {e}"))?;
+            }
+            if let Some(v) = args.get("path_match_mode") {
+                rule.path_match_mode = serde_json::from_value::<PathMatchMode>(v.clone())
+                    .map_err(|e| format!("invalid path_match_mode: {e}"))?;
+            }
+            if let Some(v) = args.get("timeout_action") {
+                rule.timeout_action = serde_json::from_value::<TimeoutAction>(v.clone())
+                    .map_err(|e| format!("invalid timeout_action: {e}"))?;
+            }
+            if let Some(v) = args.get("conditions") {
+                let extra = serde_json::from_value::<Vec<BreakpointCondition>>(v.clone())
+                    .map_err(|e| format!("invalid conditions: {e}"))?;
+                rule.conditions.extend(extra);
+            }
             json!(daemon.breakpoints_upsert(&rule).await?)
+        }
+        "breakpoint_delete" => {
+            let id = req_str(args, "id")?;
+            json!({ "deleted": daemon.breakpoints_delete(&id).await? })
+        }
+        "breakpoint_set_global" => {
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "missing boolean 'enabled'".to_owned())?;
+            json!(daemon.breakpoints_set_global(enabled).await?)
         }
         "breakpoint_resolve" => {
             let pause_id = req_str(args, "pause_id")?;
@@ -610,7 +711,7 @@ pub async fn call_tool(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok());
-            api.list_inbox(limit).await?
+            redact_ai_json(api.list_inbox(limit).await?)
         }
         "inbox_replay" => {
             let api = mcp_cloud_api(opt_str(args, "profile").as_deref())?;
@@ -685,13 +786,12 @@ async fn validate_mcp_replay_url(
     let host_check = if host == "[::1]" { "127.0.0.1" } else { host };
     let host_port = format!("{host_check}:{port}");
     crate::mcp::validate_mcp_target(&host_port).map_err(|e| e.to_string())?;
-    if crate::mcp::is_hard_blocked_port(port) {
-        let pol = daemon.mcp_policy_get().await?;
-        if !pol.overrides.iter().any(|o| o.port == port) {
-            return Err(format!(
-                "port {port} is hard-blocked for MCP replay (require out-of-band human confirmation)"
-            ));
-        }
+    let pol = daemon.mcp_policy_get().await?;
+    let blocked = crate::mcp::is_hard_blocked_port(port) || pol.hard_blocked_ports.contains(&port);
+    if blocked && !pol.overrides.iter().any(|o| o.port == port) {
+        return Err(format!(
+            "port {port} is hard-blocked for MCP replay (require out-of-band human confirmation)"
+        ));
     }
     let formatted_host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
@@ -699,6 +799,151 @@ async fn validate_mcp_replay_url(
         host.to_owned()
     };
     Ok(format!("{scheme}://{formatted_host}:{port}"))
+}
+
+/// Validates that `folder_path` is safe for an AI agent to publish via `tunnel_start_static`
+/// (`RUST-C5`): blocks filesystem roots, system directories, home directory itself, dot-config
+/// / credential directories (`~/.ssh`, `~/.config`, `~/.aws`, `~/.gnupg`, `~/.telpora`, etc.),
+/// and directories containing credential files.
+pub fn validate_mcp_static_folder(folder_path: &str) -> Result<std::path::PathBuf, String> {
+    let raw = std::path::Path::new(folder_path.trim());
+    let canon = std::fs::canonicalize(raw)
+        .map_err(|e| format!("invalid static folder '{folder_path}': {e}"))?;
+    if !canon.is_dir() {
+        return Err(format!("'{}' is not a directory", canon.display()));
+    }
+    if canon.parent().is_none() {
+        return Err("refusing to expose filesystem root via MCP".to_owned());
+    }
+
+    let blocked_system_roots = [
+        "/etc",
+        "/private/etc",
+        "/var",
+        "/private/var",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/root",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/System",
+        "/Library",
+    ];
+    for sys_root in blocked_system_roots {
+        let p = std::path::Path::new(sys_root);
+        if canon == p || canon.starts_with(p) {
+            return Err(format!(
+                "refusing to expose protected system directory '{}' via MCP",
+                canon.display()
+            ));
+        }
+    }
+
+    if let Some(home) = dirs::home_dir().and_then(|h| std::fs::canonicalize(h).ok()) {
+        if canon == home {
+            return Err("refusing to expose user home directory via MCP".to_owned());
+        }
+        let sensitive_home_subdirs = [
+            ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config", ".telpora", ".npm", ".cargo",
+            "Library", "AppData",
+        ];
+        for sub in sensitive_home_subdirs {
+            let blocked = home.join(sub);
+            if canon == blocked || canon.starts_with(&blocked) {
+                return Err(format!(
+                    "refusing to expose sensitive directory '{}' via MCP",
+                    canon.display()
+                ));
+            }
+        }
+    }
+
+    let forbidden_files = [
+        "credentials.toml",
+        "mcp-oob.secret",
+        "id_rsa",
+        "id_ed25519",
+        ".env",
+        ".env.local",
+        ".env.production",
+    ];
+    for fname in forbidden_files {
+        if canon.join(fname).exists() {
+            return Err(format!(
+                "refusing to expose directory containing sensitive file '{fname}' via MCP"
+            ));
+        }
+    }
+
+    Ok(canon)
+}
+
+fn is_sensitive_ai_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+            | "x-telpora-token"
+            | "x-telpora-secret"
+            | "x-webhook-secret"
+            | "x-hub-signature"
+            | "x-hub-signature-256"
+            | "stripe-signature"
+            | "webhook-signature"
+            | "password"
+            | "secret"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+    )
+}
+
+/// Recursively redacts sensitive headers/keys and scrubs secret token patterns from JSON
+/// payloads returned to AI agents (`RUST-H14`).
+fn redact_ai_json(val: Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(crate::redact_secrets_for_sentry(&s)),
+        Value::Array(arr) => {
+            // Handle `[header_name, header_value]` 2-element string tuples.
+            if arr.len() == 2
+                && let (Some(k), Some(_)) = (arr[0].as_str(), arr[1].as_str())
+                && is_sensitive_ai_key(k)
+            {
+                return Value::Array(vec![
+                    Value::String(k.to_owned()),
+                    Value::String("[REDACTED]".to_owned()),
+                ]);
+            }
+            Value::Array(arr.into_iter().map(redact_ai_json).collect())
+        }
+        Value::Object(map) => {
+            // Handle `{ "name": "authorization", "left": "...", "right": "..." }` diff rows.
+            let is_sensitive_named = map
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(is_sensitive_ai_key);
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_ai_key(&k)
+                    || (is_sensitive_named
+                        && matches!(k.as_str(), "value" | "left" | "right" | "old" | "new"))
+                {
+                    out.insert(k, Value::String("[REDACTED]".to_owned()));
+                } else {
+                    out.insert(k, redact_ai_json(v));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
 }
 
 fn parse_uuid(raw: String) -> Result<Uuid, String> {

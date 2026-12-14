@@ -4,23 +4,34 @@
 use serde_json::Value;
 use tauri::State;
 use telpora_client::api_client::ControlPlaneApi;
+use telpora_client::daemon::refresh::TokenRefreshCoordinator;
 use telpora_client::discovery::{DiscoveryClient, RegionInfo};
 use telpora_client::keychain::TokenSlot;
 
 use crate::state::AppState;
 
-fn build_api(state: &AppState, profile_name: Option<&str>) -> Result<ControlPlaneApi, String> {
+async fn build_api(
+    state: &AppState,
+    profile_name: Option<&str>,
+) -> Result<ControlPlaneApi, String> {
     let store = state.load_profile_store()?;
     let profile = match profile_name {
         Some(name) if !name.trim().is_empty() => store
             .get(name)
-            .ok_or_else(|| format!("profile '{name}' not found"))?,
+            .ok_or_else(|| format!("profile '{name}' not found"))?
+            .clone(),
         _ => store
             .active()
-            .ok_or_else(|| "no active profile configured".to_owned())?,
+            .ok_or_else(|| "no active profile configured".to_owned())?
+            .clone(),
     };
     let kc = state.open_keychain()?;
-    ControlPlaneApi::from_profile(profile, &kc, TokenSlot::Interactive)
+    let coordinator = TokenRefreshCoordinator::new();
+    let token = coordinator
+        .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
+        .await
+        .map_err(|e| format!("no active session for '{}': {e}", profile.name))?;
+    Ok(ControlPlaneApi::new(&profile.server_url, token).with_workspace(profile.workspace_id))
 }
 
 #[tauri::command]
@@ -32,16 +43,19 @@ pub async fn list_regions(
     let profile = match profile_name.as_deref() {
         Some(name) if !name.trim().is_empty() => store
             .get(name)
-            .ok_or_else(|| format!("profile '{name}' not found"))?,
+            .ok_or_else(|| format!("profile '{name}' not found"))?
+            .clone(),
         _ => store
             .active()
-            .ok_or_else(|| "no active profile configured".to_owned())?,
+            .ok_or_else(|| "no active profile configured".to_owned())?
+            .clone(),
     };
     let kc = state.open_keychain()?;
-    let tok = kc
-        .resolve_token(profile, TokenSlot::Interactive, &profile.server_url)
-        .ok()
-        .flatten();
+    let coordinator = TokenRefreshCoordinator::new();
+    let tok = coordinator
+        .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
+        .await
+        .ok();
     let client = DiscoveryClient::new().map_err(|e| e.to_string())?;
     client
         .regions(&profile.server_url, tok.as_deref())
@@ -54,7 +68,8 @@ pub async fn list_subdomains(
     state: State<'_, AppState>,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .list_subdomains()
         .await
 }
@@ -65,7 +80,8 @@ pub async fn reserve_subdomain(
     name: String,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .reserve_subdomain(&name)
         .await
 }
@@ -76,7 +92,8 @@ pub async fn delete_subdomain(
     id: String,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .delete_subdomain(&id)
         .await
 }
@@ -86,7 +103,8 @@ pub async fn list_domains(
     state: State<'_, AppState>,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .list_domains()
         .await
 }
@@ -97,7 +115,8 @@ pub async fn add_domain(
     host: String,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .add_domain(&host)
         .await
 }
@@ -108,7 +127,8 @@ pub async fn verify_domain(
     id: String,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .verify_domain(&id)
         .await
 }
@@ -119,7 +139,8 @@ pub async fn delete_domain(
     id: String,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .delete_domain(&id)
         .await
 }
@@ -129,7 +150,8 @@ pub async fn list_tcp_ports(
     state: State<'_, AppState>,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .list_tcp_ports()
         .await
 }
@@ -140,7 +162,8 @@ pub async fn reserve_tcp_port(
     port: Option<u16>,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .reserve_tcp_port(port)
         .await
 }
@@ -151,7 +174,8 @@ pub async fn delete_tcp_port(
     id: String,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .delete_tcp_port(&id)
         .await
 }
@@ -162,7 +186,8 @@ pub async fn list_inbox(
     limit: Option<usize>,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .list_inbox(limit)
         .await
 }
@@ -173,7 +198,8 @@ pub async fn replay_inbox(
     delivery_id: String,
     profile_name: Option<String>,
 ) -> Result<Value, String> {
-    build_api(&state, profile_name.as_deref())?
+    build_api(&state, profile_name.as_deref())
+        .await?
         .replay_inbox(&delivery_id)
         .await
 }

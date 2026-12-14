@@ -22,17 +22,20 @@ use uuid::Uuid;
 use crate::cli_installer::detect_bundled_cli_path;
 use crate::daemon::daemon_dir;
 use crate::daemon::protocol::{
-    CaptureToggleRequest, CloudUrlResponse, ConfirmMcpPortRequest, DaemonEvent,
-    DaemonHealthResponse, DaemonMetadata, DecoderSaveRequest, DecoderTestRequest,
+    BreakpointsGlobalStatus, CaptureToggleRequest, CloudUrlResponse, ConfirmMcpPortRequest,
+    DaemonEvent, DaemonHealthResponse, DaemonMetadata, DecoderSaveRequest, DecoderTestRequest,
     DetectFolderStackRequest, DiffRequest, ExportResponse, HEADER_DAEMON_TOKEN,
     LinkStackFileRequest, McpPolicySnapshot, OkResponse, PausedCapturesResponse, ProfileRecord,
-    ProfileSnapshot, ProvisionMcpTokenRequest, ResolveBreakpointRequest, SavePresetRequest,
-    SaveProfileRequest, SaveStackRequest, StackEnvResponse, StopByQueryRequest,
-    StopByQueryResponse, SwitchWorkspaceRequest, WorkspacesResponse,
+    ProfileSnapshot, ProvisionMcpTokenRequest, ResolveAllBreakpointsRequest,
+    ResolveAllBreakpointsResponse, ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest,
+    SaveStackRequest, StackEnvResponse, StopByQueryRequest, StopByQueryResponse,
+    SwitchWorkspaceRequest, WorkspacesResponse,
 };
 use crate::decoder::DecoderSummary;
 use crate::detect::services::DiscoveredService;
-use crate::inspector::breakpoints::{BreakpointResolution, BreakpointRule, PausedRequest};
+use crate::inspector::breakpoints::{
+    BreakpointResolution, BreakpointRule, PausedRequest, RuleMatchPreview,
+};
 use crate::inspector::diff::EntryDiffResult;
 use crate::inspector::mocks::MockRule;
 use crate::inspector::{CapturedExchange, EntryFilter, ReplayModifiedPayload, TrafficStats};
@@ -379,20 +382,32 @@ impl DaemonClient {
     }
 
     pub async fn profiles_select(&self, name: &str) -> Result<ProfileSnapshot, String> {
-        self.request_json::<(), _>(Method::POST, &format!("/v1/profiles/{name}/select"), None)
-            .await
+        self.request_json::<(), _>(
+            Method::POST,
+            &format!("/v1/profiles/{}/select", urlencoding_simple(name)),
+            None,
+        )
+        .await
     }
 
     pub async fn profiles_logout(&self, name: &str) -> Result<bool, String> {
         let resp: OkResponse = self
-            .request_json::<(), _>(Method::POST, &format!("/v1/profiles/{name}/logout"), None)
+            .request_json::<(), _>(
+                Method::POST,
+                &format!("/v1/profiles/{}/logout", urlencoding_simple(name)),
+                None,
+            )
             .await?;
         Ok(resp.ok)
     }
 
     pub async fn profiles_delete(&self, name: &str) -> Result<bool, String> {
         let resp: OkResponse = self
-            .request_json::<(), _>(Method::DELETE, &format!("/v1/profiles/{name}"), None)
+            .request_json::<(), _>(
+                Method::DELETE,
+                &format!("/v1/profiles/{}", urlencoding_simple(name)),
+                None,
+            )
             .await?;
         Ok(resp.ok)
     }
@@ -438,7 +453,11 @@ impl DaemonClient {
 
     pub async fn tunnels_stop(&self, id: &str) -> Result<bool, String> {
         let resp: OkResponse = self
-            .request_json::<(), _>(Method::DELETE, &format!("/v1/tunnels/{id}"), None)
+            .request_json::<(), _>(
+                Method::DELETE,
+                &format!("/v1/tunnels/{}", urlencoding_simple(id)),
+                None,
+            )
             .await?;
         Ok(resp.ok)
     }
@@ -613,7 +632,11 @@ impl DaemonClient {
 
     pub async fn breakpoints_delete(&self, id: &str) -> Result<bool, String> {
         let resp: OkResponse = self
-            .request_json::<(), _>(Method::DELETE, &format!("/v1/breakpoints/{id}"), None)
+            .request_json::<(), _>(
+                Method::DELETE,
+                &format!("/v1/breakpoints/{}", urlencoding_simple(id)),
+                None,
+            )
             .await?;
         Ok(resp.ok)
     }
@@ -631,11 +654,61 @@ impl DaemonClient {
         let resp: OkResponse = self
             .request_json(
                 Method::POST,
-                &format!("/v1/breakpoints/paused/{pause_id}/resolve"),
+                &format!(
+                    "/v1/breakpoints/paused/{}/resolve",
+                    urlencoding_simple(pause_id)
+                ),
                 Some(&ResolveBreakpointRequest { resolution }),
             )
             .await?;
         Ok(resp.ok)
+    }
+
+    pub async fn breakpoints_global_status(&self) -> Result<BreakpointsGlobalStatus, String> {
+        self.request_json::<(), _>(Method::GET, "/v1/breakpoints/status", None)
+            .await
+    }
+
+    pub async fn breakpoints_set_global(
+        &self,
+        enabled: bool,
+    ) -> Result<BreakpointsGlobalStatus, String> {
+        self.request_json(
+            Method::PUT,
+            "/v1/breakpoints/status",
+            Some(&BreakpointsGlobalStatus { enabled }),
+        )
+        .await
+    }
+
+    pub async fn breakpoints_preview(
+        &self,
+        rule: &BreakpointRule,
+    ) -> Result<RuleMatchPreview, String> {
+        self.request_json(Method::POST, "/v1/breakpoints/preview", Some(rule))
+            .await
+    }
+
+    pub async fn breakpoints_reset_hits(&self, id: &str) -> Result<BreakpointRule, String> {
+        self.request_json::<(), _>(
+            Method::POST,
+            &format!("/v1/breakpoints/{}/reset-hits", urlencoding_simple(id)),
+            None,
+        )
+        .await
+    }
+
+    pub async fn breakpoints_resolve_all(&self, abort: bool) -> Result<usize, String> {
+        let resp: ResolveAllBreakpointsResponse = self
+            .request_json(
+                Method::POST,
+                "/v1/breakpoints/paused/resolve-all",
+                Some(&ResolveAllBreakpointsRequest {
+                    action: if abort { "abort" } else { "continue" }.to_owned(),
+                }),
+            )
+            .await?;
+        Ok(resp.resolved_count)
     }
 
     pub async fn mocks_list(&self) -> Result<Vec<MockRule>, String> {
@@ -650,7 +723,11 @@ impl DaemonClient {
 
     pub async fn mocks_delete(&self, id: &str) -> Result<bool, String> {
         let resp: OkResponse = self
-            .request_json::<(), _>(Method::DELETE, &format!("/v1/mocks/{id}"), None)
+            .request_json::<(), _>(
+                Method::DELETE,
+                &format!("/v1/mocks/{}", urlencoding_simple(id)),
+                None,
+            )
             .await?;
         Ok(resp.ok)
     }
@@ -672,7 +749,11 @@ impl DaemonClient {
 
     pub async fn decoders_delete(&self, name: &str) -> Result<bool, String> {
         let resp: OkResponse = self
-            .request_json::<(), _>(Method::DELETE, &format!("/v1/decoders/{name}"), None)
+            .request_json::<(), _>(
+                Method::DELETE,
+                &format!("/v1/decoders/{}", urlencoding_simple(name)),
+                None,
+            )
             .await?;
         Ok(resp.ok)
     }

@@ -248,7 +248,8 @@ impl ProjectConfig {
     /// Validates that a preset TOML parses cleanly and contains ZERO plaintext secrets in
     /// `basic_auth`, `bearer_token`, or `verify_webhook` (`${ENV_VAR}` placeholders only, D20).
     pub fn parse_preset_toml(raw: &str) -> Result<Self, String> {
-        let cfg = Self::parse_toml(raw)?;
+        let cfg: Self = toml::from_str(raw).map_err(|e| format!("invalid telpora.toml: {e}"))?;
+        cfg.validate_structure()?;
         for (key, t) in &cfg.tunnels {
             if let Some(val) = t
                 .policy
@@ -299,8 +300,7 @@ impl ProjectConfig {
         Ok(cfg)
     }
 
-    /// Validates all tunnel entries in this project configuration.
-    pub fn validate(&self) -> Result<(), String> {
+    fn validate_structure(&self) -> Result<(), String> {
         if self.tunnels.is_empty() {
             return Err("telpora.toml must define at least one [tunnels.<name>] entry".to_owned());
         }
@@ -330,6 +330,14 @@ impl ProjectConfig {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Validates all tunnel entries in this project configuration.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_structure()?;
+        for t in self.tunnels.values() {
             let _ = t.policy.to_public_policy()?;
         }
         Ok(())

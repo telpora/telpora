@@ -132,10 +132,16 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn php_single_quote_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace(['\r', '\n'], "")
+}
+
 /// Exports as a POSIX shell `curl` command.
 #[must_use]
 pub fn to_curl(entry: &CapturedExchange) -> String {
-    let mut parts = vec![format!("curl -X {}", entry.method)];
+    let mut parts = vec![format!("curl -X {}", sh_quote(&entry.method))];
     for (k, v) in &entry.request_headers {
         if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
             continue;
@@ -155,7 +161,7 @@ pub fn to_curl(entry: &CapturedExchange) -> String {
 pub fn to_httpie(entry: &CapturedExchange) -> String {
     let mut parts = vec![format!(
         "http {} {}",
-        entry.method,
+        sh_quote(&entry.method),
         sh_quote(&target_url(entry))
     )];
     for (k, v) in &entry.request_headers {
@@ -216,12 +222,21 @@ pub fn to_har(entry: &CapturedExchange) -> String {
         .collect();
     let req_text = String::from_utf8_lossy(&entry.request_body).into_owned();
     let resp_text = String::from_utf8_lossy(&entry.response_body).into_owned();
+    let started_iso = time::OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(entry.timestamp_unix_ms).saturating_mul(1_000_000),
+    )
+    .ok()
+    .and_then(|dt| {
+        dt.format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    })
+    .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
     let har = json!({
         "log": {
             "version": "1.2",
             "creator": { "name": "Telpora Inspector", "version": env!("CARGO_PKG_VERSION") },
             "entries": [{
-                "startedDateTime": format!("{}Z", entry.timestamp_unix_ms),
+                "startedDateTime": started_iso,
                 "time": entry.duration_ms,
                 "request": {
                     "method": entry.method,
@@ -275,18 +290,19 @@ pub fn to_pest_test(entry: &CapturedExchange) -> String {
         ));
     }
     let body_str = String::from_utf8_lossy(&entry.request_body);
+    let escaped_method = php_single_quote_escape(&entry.method);
+    let escaped_path_label = php_single_quote_escape(&entry.path);
     let call = if matches!(method.as_str(), "post" | "put" | "patch" | "delete") {
         let payload = serde_json::to_string(&body_str).unwrap_or_else(|_| "\"\"".to_owned());
         format!(
-            "    $response = $this->withHeaders([\n{header_lines}    ])->call('{}', {path}, [], [], [], [], {payload});",
-            entry.method
+            "    $response = $this->withHeaders([\n{header_lines}    ])->call('{escaped_method}', {path}, [], [], [], [], {payload});"
         )
     } else {
         format!("    $response = $this->withHeaders([\n{header_lines}    ])->get({path});")
     };
     format!(
-        "it('handles {} {}', function () {{\n{call}\n\n    $response->assertStatus({});\n}});\n",
-        entry.method, entry.path, entry.status
+        "it('handles {escaped_method} {escaped_path_label}', function () {{\n{call}\n\n    $response->assertStatus({});\n}});\n",
+        entry.status
     )
 }
 

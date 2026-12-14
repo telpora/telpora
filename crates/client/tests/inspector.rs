@@ -38,6 +38,8 @@ fn make_exchange(path: &str, headers: Vec<(&str, &str)>, body: &str) -> Captured
         response_body: br#"{"received":true}"#.to_vec(),
         decoded_webhook: None,
         mocked: false,
+        intercepted: false,
+        breakpoint_rule: None,
         ws_frames: Vec::new(),
         sse_events: Vec::new(),
     }
@@ -278,4 +280,99 @@ async fn inspector_ring_buffer_http_api_and_localhost_replay() {
         .unwrap();
     assert_eq!(clear_resp.status(), 204);
     assert!(inspector.list().is_empty());
+}
+
+#[tokio::test]
+async fn inspector_blocks_cswsh_dns_rebinding_and_ssrf_replay() {
+    let inspector = Inspector::new(8);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = inspector.router(None);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. Cross-origin request (CSWSH / browser CSRF) -> 403 Forbidden.
+    let cross_origin = http
+        .get(format!("http://{addr}/_inspector/api/requests"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_origin.status(), 403);
+
+    // 2. DNS rebinding non-loopback Host header -> 403 Forbidden.
+    let rebind = http
+        .get(format!("http://{addr}/_inspector/api/requests"))
+        .header("host", "rebind.evil.example:4040")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebind.status(), 403);
+
+    // 3. Cross-site Sec-Fetch-Site -> 403 Forbidden.
+    let cross_site = http
+        .get(format!("http://{addr}/_inspector/api/requests"))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status(), 403);
+
+    // 4. SSRF replay_modified targeting AWS metadata / LAN IP -> rejected!
+    let ssrf = inspector
+        .replay_modified(telpora_client::inspector::ReplayModifiedPayload {
+            parent_entry_id: None,
+            target_base_url: "http://169.254.169.254".into(),
+            method: "GET".into(),
+            path: "/latest/meta-data/".into(),
+            headers: vec![],
+            body: vec![],
+        })
+        .await;
+    assert!(ssrf.is_err());
+
+    // 5. Negative response header breakpoint does NOT invert when header exists in response.
+    use telpora_client::inspector::breakpoints::{
+        BreakpointCondition, BreakpointPhase, BreakpointRule, ConditionOperator, ConditionTarget,
+        ResponseMatchCtx,
+    };
+    let rule = BreakpointRule {
+        id: "neg".into(),
+        name: "missing header".into(),
+        phase: BreakpointPhase::Response,
+        conditions: vec![BreakpointCondition {
+            target: ConditionTarget::Header,
+            name: Some("x-custom".into()),
+            operator: ConditionOperator::NotExists,
+            value: None,
+            case_sensitive: false,
+        }],
+        ..Default::default()
+    };
+    let resp_headers = vec![("x-custom".to_owned(), "present".to_owned())];
+    let ctx = ResponseMatchCtx {
+        scope_key: "app",
+        host: Some("app.test"),
+        method: "GET",
+        path_and_query: "/test",
+        request_headers: &[],
+        request_body: &[],
+        status: 200,
+        response_headers: &resp_headers,
+        response_body: &[],
+    };
+    assert!(
+        !rule.matches_response(&ctx),
+        "NotExists must NOT match when header is present in response"
+    );
+
+    // 6. HAR timestamp is valid RFC 3339 and Pest export escapes single quotes.
+    let ex = make_exchange("/users/'inject'", vec![], "{}");
+    let har = telpora_client::inspector::export::to_har(&ex);
+    assert!(har.contains("T") && !har.contains("000000Z"));
+    let pest = telpora_client::inspector::export::to_pest_test(&ex);
+    assert!(pest.contains("\\'inject\\'"));
 }

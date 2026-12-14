@@ -79,6 +79,7 @@ fn stop_detached_daemon_best_effort() {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     let lock_free = std::fs::OpenOptions::new()
                         .read(true)
+                        .write(true)
                         .open(&lock_path)
                         .ok()
                         .is_none_or(|f| f.try_lock().is_ok());

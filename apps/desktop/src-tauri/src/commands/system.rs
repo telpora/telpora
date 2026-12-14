@@ -42,12 +42,14 @@ pub async fn get_daemon_health(
 pub async fn ensure_daemon_running(
     state: State<'_, AppState>,
 ) -> Result<DaemonHealthResponse, String> {
+    state.mark_daemon_stopped(false);
     let client = state.daemon().await?;
     client.health().await
 }
 
 #[tauri::command]
 pub async fn stop_daemon(state: State<'_, AppState>) -> Result<bool, String> {
+    state.mark_daemon_stopped(true);
     if let Some(client) = state.try_daemon().await? {
         let _ = client.shutdown().await;
         state.clear_cached_daemon().await;
@@ -58,6 +60,7 @@ pub async fn stop_daemon(state: State<'_, AppState>) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn restart_daemon(state: State<'_, AppState>) -> Result<DaemonHealthResponse, String> {
+    state.mark_daemon_stopped(false);
     if let Some(client) = state.try_daemon().await? {
         let _ = client.shutdown().await;
         state.clear_cached_daemon().await;

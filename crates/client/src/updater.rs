@@ -375,7 +375,10 @@ pub fn atomic_replace_binary(target_path: &Path, new_bytes: &[u8]) -> std::io::R
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
         }
-        let file = fs::OpenOptions::new().read(true).open(&tmp_path)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_path)?;
         file.sync_all()?;
         drop(file);
 
@@ -534,7 +537,12 @@ pub async fn apply_update(
         .await
         .map_err(|e| e.to_string())?;
 
-    if let Some(pubkey) = pubkey_hex.filter(|s| !s.trim().is_empty()) {
+    let effective_pubkey = pubkey_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| option_env!("TELPORA_UPDATE_PUBKEY").filter(|s| !s.trim().is_empty()));
+
+    if let Some(pubkey) = effective_pubkey {
         let sig_url = check
             .signature_url
             .as_deref()
@@ -552,6 +560,15 @@ pub async fn apply_update(
         if !verify_ed25519_hex(sums_text.as_bytes(), &sig_hex, pubkey) {
             return Err("Ed25519 signature verification failed for SHA256SUMS".to_owned());
         }
+    } else if std::env::var("TELPORA_ALLOW_UNSIGNED_UPDATE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        // Explicitly opted into SHA-256-only update verification.
+    } else {
+        return Err(
+            "refusing unsigned self-update: no Ed25519 release public key configured (set TELPORA_UPDATE_PUBKEY or TELPORA_ALLOW_UNSIGNED_UPDATE=1)"
+                .to_owned(),
+        );
     }
 
     let expected_sha = parse_sha256sums(&sums_text, &check.asset_name).ok_or_else(|| {

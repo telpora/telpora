@@ -67,7 +67,9 @@ pub fn socket_path_in(dir: &Path) -> PathBuf {
             if sock.as_os_str().len() <= 96 {
                 return sock;
             }
-            return PathBuf::from(format!("/tmp/tlp-{short}.sock"));
+            // Always use a per-user private subdirectory under /tmp (never directly in /tmp
+            // so `ensure_private_dir` never attempts `chmod 0700 /tmp`).
+            return PathBuf::from(format!("/tmp/tlp-{short}/t.sock"));
         }
     }
     candidate
@@ -99,7 +101,15 @@ pub fn log_file_path() -> Result<PathBuf, String> {
 }
 
 /// Creates `dir` and restricts Unix permissions to `0o700`.
+/// Never modifies permissions on shared system temp roots (`/tmp`, `/var/tmp`).
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if dir == Path::new("/tmp") || dir == Path::new("/var/tmp") || dir == Path::new("/private/tmp")
+    {
+        return Err(format!(
+            "Refusing to chmod shared system temp directory {}",
+            dir.display()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
     #[cfg(unix)]
     {

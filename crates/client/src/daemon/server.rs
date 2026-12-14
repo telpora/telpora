@@ -23,11 +23,12 @@ use uuid::Uuid;
 use crate::api_client::{ControlPlaneApi, PresetCatalogFetch};
 use crate::daemon::client::DaemonClient;
 use crate::daemon::protocol::{
-    CaptureToggleRequest, CloudUrlResponse, ConfirmMcpPortRequest, ConnectionAuthState,
-    DaemonEvent, DaemonHealthResponse, DaemonMetadata, DecoderSaveRequest, DecoderTestRequest,
-    DeletePresetQuery, DetectFolderStackRequest, DiffRequest, ExportResponse, HEADER_DAEMON_TOKEN,
-    LinkStackFileRequest, ListPresetsQuery, McpPolicySnapshot, McpPortOverrideView, OkResponse,
-    PausedCapturesResponse, ProfileRecord, ProfileSnapshot, ProvisionMcpTokenRequest,
+    BreakpointsGlobalStatus, CaptureToggleRequest, CloudUrlResponse, ConfirmMcpPortRequest,
+    ConnectionAuthState, DaemonEvent, DaemonHealthResponse, DaemonMetadata, DecoderSaveRequest,
+    DecoderTestRequest, DeletePresetQuery, DetectFolderStackRequest, DiffRequest, ExportResponse,
+    HEADER_DAEMON_TOKEN, LinkStackFileRequest, ListPresetsQuery, McpPolicySnapshot,
+    McpPortOverrideView, OkResponse, PausedCapturesResponse, ProfileRecord, ProfileSnapshot,
+    ProvisionMcpTokenRequest, ResolveAllBreakpointsRequest, ResolveAllBreakpointsResponse,
     ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest, SaveStackRequest,
     StackEnvResponse, StopByQueryRequest, StopByQueryResponse, SwitchWorkspaceRequest,
     WorkspacesResponse,
@@ -47,8 +48,8 @@ use crate::inspector::diff::EntryDiffResult;
 use crate::inspector::export::export_entry;
 use crate::inspector::mocks::MockRule;
 use crate::inspector::{
-    CapturedExchange, DEFAULT_INSPECTOR_CAPACITY, EntryFilter, Inspector, ReplayModifiedPayload,
-    TrafficStats, now_unix_ms,
+    CapturedExchange, DEFAULT_INSPECTOR_CAPACITY, EntryFilter, Inspector, InspectorEvent,
+    ReplayModifiedPayload, TrafficStats, now_unix_ms,
 };
 use crate::keychain::{FileFallback, Keychain, TokenSlot};
 use crate::mcp::{
@@ -377,7 +378,12 @@ impl DaemonServerHandle {
             let tx = events_tx.clone();
             let log_p = log_path.clone();
             bridge_tasks.push(tokio::spawn(async move {
-                while let Ok(evt) = rx.recv().await {
+                loop {
+                    let evt = match rx.recv().await {
+                        Ok(evt) => evt,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     match &evt {
                         TunnelManagerEvent::Disconnected { name, reason, .. } => {
                             append_log_to(
@@ -402,9 +408,21 @@ impl DaemonServerHandle {
         {
             let mut rx = inspector.subscribe_events();
             let tx = events_tx.clone();
+            let store_ref = Arc::clone(&runtime.store);
+            let insp_ref = inspector.clone();
             bridge_tasks.push(tokio::spawn(async move {
-                while let Ok(evt) = rx.recv().await {
-                    let _ = tx.send(DaemonEvent::Inspector(evt));
+                loop {
+                    let evt = match rx.recv().await {
+                        Ok(evt) => evt,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    if matches!(evt, InspectorEvent::RulesChanged) {
+                        let _ = store_ref.persist_rules(&insp_ref);
+                        let _ = tx.send(DaemonEvent::RulesChanged);
+                    } else {
+                        let _ = tx.send(DaemonEvent::Inspector(evt));
+                    }
                 }
             }));
         }
@@ -652,8 +670,21 @@ fn build_daemon_router(runtime: Arc<DaemonRuntime>) -> Router {
             "/v1/breakpoints",
             get(api_breakpoints_list).post(api_breakpoints_upsert),
         )
+        .route(
+            "/v1/breakpoints/status",
+            get(api_breakpoints_status_get).put(api_breakpoints_status_set),
+        )
+        .route("/v1/breakpoints/preview", post(api_breakpoints_preview))
+        .route(
+            "/v1/breakpoints/{id}/reset-hits",
+            post(api_breakpoints_reset_hits),
+        )
         .route("/v1/breakpoints/{id}", delete(api_breakpoints_delete))
         .route("/v1/breakpoints/paused", get(api_breakpoints_paused))
+        .route(
+            "/v1/breakpoints/paused/resolve-all",
+            post(api_breakpoints_resolve_all),
+        )
         .route(
             "/v1/breakpoints/paused/{id}/resolve",
             post(api_breakpoints_resolve),
@@ -1455,11 +1486,72 @@ async fn api_breakpoints_list(State(rt): State<Arc<DaemonRuntime>>) -> Json<Vec<
 async fn api_breakpoints_upsert(
     State(rt): State<Arc<DaemonRuntime>>,
     Json(rule): Json<BreakpointRule>,
-) -> Json<BreakpointRule> {
-    let saved = rt.inspector.breakpoints().upsert_rule(rule);
+) -> Response {
+    match rt.inspector.breakpoints().upsert_rule_validated(rule) {
+        Ok(saved) => {
+            let _ = rt.store.persist_rules(&rt.inspector);
+            let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
+            Json(saved).into_response()
+        }
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_breakpoints_status_get(
+    State(rt): State<Arc<DaemonRuntime>>,
+) -> Json<BreakpointsGlobalStatus> {
+    Json(BreakpointsGlobalStatus {
+        enabled: rt.inspector.breakpoints().is_global_enabled(),
+    })
+}
+
+async fn api_breakpoints_status_set(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<BreakpointsGlobalStatus>,
+) -> Json<BreakpointsGlobalStatus> {
+    rt.inspector.breakpoints().set_global_enabled(req.enabled);
     let _ = rt.store.persist_rules(&rt.inspector);
     let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
-    Json(saved)
+    Json(BreakpointsGlobalStatus {
+        enabled: req.enabled,
+    })
+}
+
+async fn api_breakpoints_preview(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(rule): Json<BreakpointRule>,
+) -> Response {
+    let entries = rt.inspector.list();
+    match rt.inspector.breakpoints().preview_matches(&rule, &entries) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_breakpoints_reset_hits(
+    State(rt): State<Arc<DaemonRuntime>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Some(updated) = rt.inspector.breakpoints().reset_rule_hits(&id) {
+        let _ = rt.store.persist_rules(&rt.inspector);
+        let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
+        Json(updated).into_response()
+    } else {
+        err_json(StatusCode::NOT_FOUND, "breakpoint rule not found".into())
+    }
+}
+
+async fn api_breakpoints_resolve_all(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<ResolveAllBreakpointsRequest>,
+) -> Json<ResolveAllBreakpointsResponse> {
+    let abort = req.action.eq_ignore_ascii_case("abort");
+    let ids = rt.inspector.breakpoints().resolve_all(abort);
+    let resolved_count = ids.len();
+    for id in ids {
+        rt.inspector.emit_breakpoint_resolved(id);
+    }
+    Json(ResolveAllBreakpointsResponse { resolved_count })
 }
 
 async fn api_breakpoints_delete(

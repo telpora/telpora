@@ -124,6 +124,7 @@ pub fn build_router(state: ApiState, proxy: Proxy<Memory, Bridge, DefaultFallbac
         .route("/panel/", get(serve_spa_index))
         .route("/panel/{*path}", get(serve_spa_asset))
         .with_state(state.clone())
+        .layer(middleware::from_fn(panel_security_middleware))
         .fallback_service(proxy.clone());
 
     let dispatch_state = DispatchState {
@@ -193,6 +194,62 @@ async fn client_ip_middleware(
         req.extensions_mut().insert(ClientIp(effective));
     }
     next.run(req).await
+}
+
+/// Enforces CSRF (`Origin` / `Sec-Fetch-Site`) protection on state-changing `/panel/api/*`
+/// requests and adds clickjacking protection (`X-Frame-Options: DENY`) on `/panel*` responses.
+async fn panel_security_middleware(req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let is_panel_api = path.starts_with("/panel/api/");
+    let is_panel_ui = path == "/panel" || path.starts_with("/panel/");
+
+    if is_panel_api
+        && matches!(
+            *req.method(),
+            axum::http::Method::POST
+                | axum::http::Method::PUT
+                | axum::http::Method::PATCH
+                | axum::http::Method::DELETE
+        )
+    {
+        if let Some(fetch_site) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            && fetch_site.eq_ignore_ascii_case("cross-site")
+        {
+            return (StatusCode::FORBIDDEN, "cross-site panel request rejected").into_response();
+        }
+        if let Some(origin) = req
+            .headers()
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            let expected_host = extract_request_host(&req).unwrap_or_default();
+            let origin_host = origin
+                .trim()
+                .parse::<axum::http::Uri>()
+                .ok()
+                .and_then(|u| u.host().map(str::to_ascii_lowercase))
+                .map(|h| h.trim_matches(|c| c == '[' || c == ']').to_owned())
+                .unwrap_or_default();
+            if expected_host.is_empty() || origin_host != expected_host {
+                return (StatusCode::FORBIDDEN, "cross-origin panel request rejected")
+                    .into_response();
+            }
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    if is_panel_api || is_panel_ui {
+        resp.headers_mut()
+            .insert("x-frame-options", HeaderValue::from_static("DENY"));
+        resp.headers_mut().insert(
+            "x-content-type-options",
+            HeaderValue::from_static("nosniff"),
+        );
+    }
+    resp
 }
 
 fn extract_request_host(req: &Request<Body>) -> Option<String> {

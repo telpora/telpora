@@ -460,9 +460,11 @@ pub async fn serve_daemon_stdio(daemon: DaemonClient, read_only: bool) -> std::i
 struct HttpMcpState {
     daemon: DaemonClient,
     read_only: bool,
+    auth_token: String,
 }
 
-/// Runs the daemon-backed MCP server over loopback Streamable HTTP (`127.0.0.1:<port>` only).
+/// Runs the daemon-backed MCP server over loopback Streamable HTTP (`127.0.0.1:<port>` only),
+/// enforcing constant-time `Authorization: Bearer <token>` and loopback `Host`/`Origin` checks.
 pub async fn serve_daemon_http(
     daemon: DaemonClient,
     bind_addr: &str,
@@ -477,7 +479,23 @@ pub async fn serve_daemon_http(
         ));
     }
 
-    let state = Arc::new(HttpMcpState { daemon, read_only });
+    let auth_token = std::env::var("TELPORA_MCP_HTTP_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let mut bytes = [0u8; 32];
+            rand::RngExt::fill(&mut rand::rng(), &mut bytes);
+            let tok = hex::encode(bytes);
+            eprintln!("MCP HTTP Bearer token: {tok}");
+            tok
+        });
+
+    let state = Arc::new(HttpMcpState {
+        daemon,
+        read_only,
+        auth_token,
+    });
     let app = Router::new()
         .route("/", post(handle_http_mcp))
         .route("/mcp", post(handle_http_mcp))
@@ -491,10 +509,71 @@ pub async fn serve_daemon_http(
         .map_err(|e| format!("MCP HTTP server exited: {e}"))
 }
 
+fn is_mcp_loopback_host(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
 async fn handle_http_mcp(
     State(state): State<Arc<HttpMcpState>>,
+    headers: axum::http::HeaderMap,
     Json(msg): Json<Value>,
 ) -> Response {
+    if let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        && !is_mcp_loopback_host(host)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "non-loopback Host rejected" })),
+        )
+            .into_response();
+    }
+    if let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let origin_ok = url::Url::parse(origin.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(is_mcp_loopback_host))
+            .unwrap_or(false);
+        if !origin_ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "cross-origin MCP access rejected" })),
+            )
+                .into_response();
+        }
+    }
+
+    let provided = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| telpora_protocol::extract_bearer(h).ok());
+    let auth_ok = provided.is_some_and(|tok| {
+        bool::from(subtle::ConstantTimeEq::ct_eq(
+            tok.as_bytes(),
+            state.auth_token.as_bytes(),
+        ))
+    });
+    if !auth_ok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                axum::http::header::WWW_AUTHENTICATE,
+                "Bearer realm=\"telpora-mcp\"",
+            )],
+            Json(json!({ "error": "missing or invalid Authorization Bearer token" })),
+        )
+            .into_response();
+    }
+
     match handle_jsonrpc_message(&state.daemon, state.read_only, &msg).await {
         Some(reply) => Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),

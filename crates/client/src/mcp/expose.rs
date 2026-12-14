@@ -106,7 +106,14 @@ pub async fn start_stdio_http_bridge(command: &[String]) -> Result<StdioHttpBrid
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
         }
+        #[cfg(windows)]
+        if let Some(pid) = child.id() {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .status();
+        }
         let _ = child.start_kill();
+        let _ = child.wait().await;
     });
 
     Ok(StdioHttpBridge { addr, cancel })
@@ -142,6 +149,7 @@ fn build_stdio_command(program: &str, args: &[String]) -> Command {
     {
         let mut cmd = Command::new(program);
         cmd.args(args);
+        cmd.kill_on_drop(true);
         cmd
     }
 }

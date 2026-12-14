@@ -45,17 +45,29 @@ fn ip_matches_any(normalized: IpAddr, entries: &[String]) -> bool {
 }
 
 /// Checks whether `client_ip` is explicitly denied by `deny_list`.
+/// Fails closed if any deny-list entry is unparseable so malformed deny rules cannot be bypassed.
 pub fn check_ip_deny(client_ip: IpAddr, deny_list: &[String]) -> Result<(), PolicyDenied> {
     if deny_list.is_empty() {
         return Ok(());
     }
     let normalized = normalize_ip(client_ip);
-    if ip_matches_any(normalized, deny_list) {
-        return Err(PolicyDenied {
-            status: StatusCode::FORBIDDEN,
-            www_authenticate: None,
-            message: "client IP denied",
-        });
+    for entry in deny_list {
+        let trimmed = entry.trim();
+        let matched = if let Ok(net) = trimmed.parse::<IpNet>() {
+            net.contains(&normalized)
+        } else if let Ok(exact) = trimmed.parse::<IpAddr>() {
+            exact == normalized
+        } else {
+            // Fail closed on malformed ip_deny entries.
+            true
+        };
+        if matched {
+            return Err(PolicyDenied {
+                status: StatusCode::FORBIDDEN,
+                www_authenticate: None,
+                message: "client IP denied",
+            });
+        }
     }
     Ok(())
 }
@@ -164,7 +176,141 @@ pub fn check_basic_auth(headers: &HeaderMap, auth: &BasicAuth) -> Result<(), Pol
     }
 }
 
+const WEBHOOK_TIMESTAMP_TOLERANCE_SECS: i64 = 300;
+
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn verify_hmac_sha256_bytes(secret: &[u8], payload: &[u8], provided: &[u8]) -> bool {
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
+        return false;
+    };
+    mac.update(payload);
+    let computed = mac.finalize().into_bytes();
+    computed.as_slice().ct_eq(provided).into()
+}
+
+fn check_stripe_hmac(sig_str: &str, body: &[u8], secret: &str) -> bool {
+    let mut timestamp: Option<&str> = None;
+    let mut v1_sigs: Vec<&str> = Vec::new();
+    for part in sig_str.split(',') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "t" => timestamp = Some(v.trim()),
+            "v1" => v1_sigs.push(v.trim()),
+            _ => {}
+        }
+    }
+    let Some(ts_str) = timestamp else {
+        return false;
+    };
+    let Ok(ts) = ts_str.parse::<i64>() else {
+        return false;
+    };
+    if (current_unix_secs() - ts).abs() > WEBHOOK_TIMESTAMP_TOLERANCE_SECS {
+        return false;
+    }
+    if v1_sigs.is_empty() {
+        return false;
+    }
+
+    let mut signed_payload = Vec::with_capacity(ts_str.len() + 1 + body.len());
+    signed_payload.extend_from_slice(ts_str.as_bytes());
+    signed_payload.push(b'.');
+    signed_payload.extend_from_slice(body);
+
+    for sig_hex in v1_sigs {
+        if let Ok(decoded) = hex::decode(sig_hex)
+            && verify_hmac_sha256_bytes(secret.as_bytes(), &signed_payload, &decoded)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_slack_hmac(headers: &HeaderMap, sig_str: &str, body: &[u8], secret: &str) -> bool {
+    let Some(ts_str) = headers
+        .get("x-slack-request-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let Ok(ts) = ts_str.parse::<i64>() else {
+        return false;
+    };
+    if (current_unix_secs() - ts).abs() > WEBHOOK_TIMESTAMP_TOLERANCE_SECS {
+        return false;
+    }
+    let hex_part = sig_str.strip_prefix("v0=").unwrap_or(sig_str);
+    let Ok(decoded) = hex::decode(hex_part) else {
+        return false;
+    };
+
+    let mut signed_payload = Vec::with_capacity(3 + ts_str.len() + 1 + body.len());
+    signed_payload.extend_from_slice(b"v0:");
+    signed_payload.extend_from_slice(ts_str.as_bytes());
+    signed_payload.push(b':');
+    signed_payload.extend_from_slice(body);
+
+    verify_hmac_sha256_bytes(secret.as_bytes(), &signed_payload, &decoded)
+}
+
+fn check_standard_webhooks_hmac(
+    headers: &HeaderMap,
+    sig_str: &str,
+    body: &[u8],
+    secret: &str,
+) -> Option<bool> {
+    let id = headers
+        .get("webhook-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    let ts_str = headers
+        .get("webhook-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    let Ok(ts) = ts_str.parse::<i64>() else {
+        return Some(false);
+    };
+    if (current_unix_secs() - ts).abs() > WEBHOOK_TIMESTAMP_TOLERANCE_SECS {
+        return Some(false);
+    }
+
+    let raw_secret = secret.strip_prefix("whsec_").unwrap_or(secret);
+    let key_bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_secret)
+        .unwrap_or_else(|_| secret.as_bytes().to_vec());
+
+    let mut signed_payload = Vec::with_capacity(id.len() + 1 + ts_str.len() + 1 + body.len());
+    signed_payload.extend_from_slice(id.as_bytes());
+    signed_payload.push(b'.');
+    signed_payload.extend_from_slice(ts_str.as_bytes());
+    signed_payload.push(b'.');
+    signed_payload.extend_from_slice(body);
+
+    for token in sig_str.split_whitespace() {
+        if let Some(b64) = token.strip_prefix("v1,")
+            && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
+            && verify_hmac_sha256_bytes(&key_bytes, &signed_payload, &decoded)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Constant-time webhook HMAC verification over the raw request body.
+/// Supports Stripe (`Stripe-Signature`), Slack (`X-Slack-Signature`), Shopify
+/// (`X-Shopify-Hmac-Sha256` Base64), Standard Webhooks (`webhook-signature`),
+/// and generic hex/Base64 HMAC-SHA256 headers (e.g. GitHub `sha256=<hex>`).
 pub fn check_hmac(
     headers: &HeaderMap,
     body: &[u8],
@@ -184,6 +330,28 @@ pub fn check_hmac(
     };
     sig_str = sig_str.trim();
 
+    if policy.header.eq_ignore_ascii_case("stripe-signature") {
+        return if check_stripe_hmac(sig_str, body, &policy.secret) {
+            Ok(())
+        } else {
+            Err(denied())
+        };
+    }
+
+    if policy.header.eq_ignore_ascii_case("x-slack-signature") {
+        return if check_slack_hmac(headers, sig_str, body, &policy.secret) {
+            Ok(())
+        } else {
+            Err(denied())
+        };
+    }
+
+    if policy.header.eq_ignore_ascii_case("webhook-signature")
+        && let Some(valid) = check_standard_webhooks_hmac(headers, sig_str, body, &policy.secret)
+    {
+        return if valid { Ok(()) } else { Err(denied()) };
+    }
+
     if let Some(prefix) = &policy.prefix {
         let Some(rest) = sig_str.strip_prefix(prefix.as_str()) else {
             return Err(denied());
@@ -191,19 +359,27 @@ pub fn check_hmac(
         sig_str = rest;
     }
 
-    let Ok(provided_mac) = hex::decode(sig_str) else {
+    let provided_mac = if policy.header.eq_ignore_ascii_case("x-shopify-hmac-sha256") {
+        base64::engine::general_purpose::STANDARD
+            .decode(sig_str)
+            .map_err(|_| denied())?
+    } else if let Ok(hex_bytes) = hex::decode(sig_str) {
+        hex_bytes
+    } else if let Ok(b64_bytes) = base64::engine::general_purpose::STANDARD.decode(sig_str)
+        && b64_bytes.len() == 32
+    {
+        b64_bytes
+    } else {
         return Err(denied());
     };
 
     match policy.algorithm {
         HmacAlgorithm::Sha256 => {
-            let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(policy.secret.as_bytes()) else {
-                return Err(denied());
-            };
-            mac.update(body);
-            let computed = mac.finalize().into_bytes();
-            let valid: bool = computed.as_slice().ct_eq(provided_mac.as_slice()).into();
-            if valid { Ok(()) } else { Err(denied()) }
+            if verify_hmac_sha256_bytes(policy.secret.as_bytes(), body, &provided_mac) {
+                Ok(())
+            } else {
+                Err(denied())
+            }
         }
     }
 }
@@ -350,5 +526,89 @@ mod tests {
             HeaderValue::from_static("Basic dGVzdDp0ZXN0"),
         );
         assert!(check_bearer_token(&headers, "tok_secret_123").is_err());
+    }
+
+    #[test]
+    fn ip_deny_fails_closed_on_malformed_cidr_entry() {
+        let malformed = vec!["not-an-ip-or-cidr".into()];
+        let err = check_ip_deny("203.0.113.10".parse().unwrap(), &malformed).unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn hmac_verifies_real_stripe_slack_and_shopify_webhook_formats() {
+        let now = current_unix_secs();
+        let body = br#"{"id":"evt_123","type":"charge.succeeded"}"#;
+
+        // 1. Stripe (`Stripe-Signature: t=<ts>,v1=<hex>` over "{t}.{body}")
+        let stripe_secret = "whsec_stripe_secret";
+        let mut mac = Hmac::<Sha256>::new_from_slice(stripe_secret.as_bytes()).unwrap();
+        mac.update(format!("{now}.").as_bytes());
+        mac.update(body);
+        let stripe_v1 = hex::encode(mac.finalize().into_bytes());
+        let stripe_pol = HmacPolicy {
+            header: "stripe-signature".into(),
+            secret: stripe_secret.into(),
+            algorithm: HmacAlgorithm::Sha256,
+            prefix: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "stripe-signature",
+            HeaderValue::from_str(&format!("t={now},v1=deadbeef,v1={stripe_v1}")).unwrap(),
+        );
+        assert!(check_hmac(&headers, body, &stripe_pol).is_ok());
+        assert!(check_hmac(&headers, b"tampered", &stripe_pol).is_err());
+
+        // Expired Stripe timestamp rejected
+        headers.insert(
+            "stripe-signature",
+            HeaderValue::from_str(&format!("t={},v1={stripe_v1}", now - 600)).unwrap(),
+        );
+        assert!(check_hmac(&headers, body, &stripe_pol).is_err());
+
+        // 2. Slack (`X-Slack-Signature: v0=<hex>` + `X-Slack-Request-Timestamp`)
+        let slack_secret = "slack_signing_secret";
+        let mut mac = Hmac::<Sha256>::new_from_slice(slack_secret.as_bytes()).unwrap();
+        mac.update(format!("v0:{now}:").as_bytes());
+        mac.update(body);
+        let slack_sig = format!("v0={}", hex::encode(mac.finalize().into_bytes()));
+        let slack_pol = HmacPolicy {
+            header: "x-slack-signature".into(),
+            secret: slack_secret.into(),
+            algorithm: HmacAlgorithm::Sha256,
+            prefix: Some("v0=".into()),
+        };
+        let mut slack_headers = HeaderMap::new();
+        slack_headers.insert(
+            "x-slack-signature",
+            HeaderValue::from_str(&slack_sig).unwrap(),
+        );
+        slack_headers.insert(
+            "x-slack-request-timestamp",
+            HeaderValue::from_str(&now.to_string()).unwrap(),
+        );
+        assert!(check_hmac(&slack_headers, body, &slack_pol).is_ok());
+        assert!(check_hmac(&slack_headers, b"tampered", &slack_pol).is_err());
+
+        // 3. Shopify (`X-Shopify-Hmac-Sha256: <base64>`)
+        let shopify_secret = "shopify_secret";
+        let mut mac = Hmac::<Sha256>::new_from_slice(shopify_secret.as_bytes()).unwrap();
+        mac.update(body);
+        let shopify_b64 =
+            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+        let shopify_pol = HmacPolicy {
+            header: "x-shopify-hmac-sha256".into(),
+            secret: shopify_secret.into(),
+            algorithm: HmacAlgorithm::Sha256,
+            prefix: None,
+        };
+        let mut shopify_headers = HeaderMap::new();
+        shopify_headers.insert(
+            "x-shopify-hmac-sha256",
+            HeaderValue::from_str(&shopify_b64).unwrap(),
+        );
+        assert!(check_hmac(&shopify_headers, body, &shopify_pol).is_ok());
+        assert!(check_hmac(&shopify_headers, b"tampered", &shopify_pol).is_err());
     }
 }

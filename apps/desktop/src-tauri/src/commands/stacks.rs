@@ -26,21 +26,60 @@ pub fn format_stack_toml(config: ProjectConfig) -> Result<String, String> {
     toml::to_string_pretty(&config).map_err(|e| e.to_string())
 }
 
+fn validate_stack_toml_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Stack file path must not be empty.".to_owned());
+    }
+    let path = PathBuf::from(trimmed);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Stack file path must not contain '..' traversal segments.".to_owned());
+    }
+    let is_toml = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    if !is_toml {
+        return Err("Stack file path must have a .toml extension.".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for blocked in [
+        "/.ssh/",
+        "\\.ssh\\",
+        "/.gnupg/",
+        "\\.gnupg\\",
+        "/.aws/",
+        "\\.aws\\",
+        "credentials.toml",
+        "/etc/",
+        "/private/etc/",
+    ] {
+        if lower.contains(blocked) {
+            return Err("Refusing to access sensitive file path.".to_owned());
+        }
+    }
+    Ok(path)
+}
+
 #[tauri::command]
 pub fn load_stack_file(path: String) -> Result<String, String> {
-    fs::read_to_string(&path).map_err(|e| format!("Failed reading {path}: {e}"))
+    let safe_path = validate_stack_toml_path(&path)?;
+    fs::read_to_string(&safe_path).map_err(|e| format!("Failed reading {path}: {e}"))
 }
 
 #[tauri::command]
 pub fn save_stack_file(path: String, raw_toml: String) -> Result<(), String> {
+    let safe_path = validate_stack_toml_path(&path)?;
     let _ = ProjectConfig::parse_toml(&raw_toml).map_err(|e| e.to_string())?;
-    let p = PathBuf::from(&path);
-    if let Some(parent) = p.parent()
+    if let Some(parent) = safe_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(&p, raw_toml).map_err(|e| format!("Failed writing {path}: {e}"))
+    fs::write(&safe_path, raw_toml).map_err(|e| format!("Failed writing {path}: {e}"))
 }
 
 #[tauri::command]

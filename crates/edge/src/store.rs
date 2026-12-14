@@ -195,6 +195,9 @@ impl Store for Memory {
         let now = Instant::now();
         let window = Duration::from_secs(60);
         let mut map = self.rates.write().await;
+        if map.len() > 10_000 {
+            map.retain(|_, w| now.duration_since(w.started_at) < window);
+        }
         let entry = map.entry(session_id).or_insert(RateWindow {
             started_at: now,
             count: 0,

@@ -241,3 +241,117 @@ async fn supports_custom_fallback_and_outer_tower_layer_composition() {
     .unwrap();
     assert_eq!(body, "captured_offline");
 }
+
+#[tokio::test]
+async fn flushes_yamux_reject_frame_to_client_on_invalid_token() {
+    use futures_util::future::poll_fn;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+    let grant = sample_http_grant("reject.example.test");
+    let client = common::MockClient::new("tlp_srv_valid", grant);
+    let (edge_addr, _pool, _proxy) = common::spawn_edge(client).await;
+
+    let mut req = format!("ws://{edge_addr}{CONNECT_PATH}")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_static("Bearer tlp_srv_wrong_token"),
+    );
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let mut conn = telpora_edge::client_yamux(common::ClientWsIo::new(ws));
+
+    let stream = poll_fn(|cx| conn.poll_new_outbound(cx)).await.unwrap();
+    let mut compat = stream.compat();
+
+    let hello = telpora_protocol::ControlFrame::Hello {
+        protocol_version: telpora_protocol::VERSION,
+        client_version: "0.1.0".into(),
+        requested_region: None,
+        resume_session_id: None,
+        reconnect_token: None,
+        routes: vec![],
+    };
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let driver =
+            async { while let Some(Ok(_)) = poll_fn(|cx| conn.poll_next_inbound(cx)).await {} };
+        let exchange = async {
+            telpora_edge::write_control(&mut compat, &hello)
+                .await
+                .unwrap();
+            telpora_edge::read_control(&mut compat).await
+        };
+        tokio::select! {
+            res = exchange => res,
+            () = driver => Err(telpora_edge::Error::SessionClosed),
+        }
+    })
+    .await
+    .expect("reject handshake timed out")
+    .expect("client must receive ControlFrame::Reject instead of EOF");
+
+    match received {
+        telpora_protocol::ControlFrame::Reject(rej) => {
+            assert_eq!(rej.code, telpora_protocol::RejectCode::Unauthorized);
+        }
+        other => panic!("expected ControlFrame::Reject, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn enforces_max_payload_bytes_on_non_hmac_requests() {
+    let upstream =
+        common::spawn_router(Router::new().route("/upload", post(|| async { "ok" }))).await;
+    let mut grant = sample_http_grant("cap.example.test");
+    grant.limits.max_payload_bytes = Some(16);
+    let client = common::MockClient::new("tlp_srv_valid", grant);
+    let (edge_addr, _pool, _proxy) = common::spawn_edge(client).await;
+
+    let (_granted, cancel) = common::connect_client(
+        edge_addr,
+        "tlp_srv_valid",
+        upstream,
+        vec![RouteRequest {
+            id: "rt_http".into(),
+            kind: RouteKind::Http,
+            subdomain: Some("cap".into()),
+            domain: None,
+            port: None,
+            target: upstream.to_string(),
+            policy: None,
+            extra: None,
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 1. Oversized Content-Length -> immediate 413 Payload Too Large (even without HMAC policy).
+    let (status, _, _) = send_http(
+        edge_addr,
+        Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/upload")
+            .header("host", "cap.example.test")
+            .body(Body::from("this payload exceeds sixteen bytes"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Small payload within limit -> 200 OK.
+    let (status, _, _) = send_http(
+        edge_addr,
+        Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/upload")
+            .header("host", "cap.example.test")
+            .body(Body::from("tiny"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    cancel.cancel();
+}

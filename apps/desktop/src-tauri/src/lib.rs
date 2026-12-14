@@ -203,6 +203,11 @@ pub fn run() {
             commands::inspector::delete_breakpoint_rule,
             commands::inspector::list_paused_requests,
             commands::inspector::resolve_paused_request,
+            commands::inspector::get_breakpoints_global_status,
+            commands::inspector::set_breakpoints_global_status,
+            commands::inspector::preview_breakpoint_rule,
+            commands::inspector::reset_breakpoint_hits,
+            commands::inspector::resolve_all_paused_requests,
             commands::inspector::list_mock_rules,
             commands::inspector::upsert_mock_rule,
             commands::inspector::delete_mock_rule,
@@ -505,6 +510,11 @@ fn spawn_daemon_event_bridge(app: AppHandle) {
                 continue;
             };
 
+            if state.is_daemon_stopped() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+
             let Ok(daemon) = state.daemon().await else {
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(5));
@@ -562,11 +572,29 @@ fn spawn_daemon_event_bridge(app: AppHandle) {
                         match insp_evt {
                             InspectorEvent::BreakpointHit { paused } => {
                                 let _ = app.emit("inspector://breakpoint-hit", paused);
+                                let phase_label = match paused.phase {
+                                    telpora_client::inspector::breakpoints::BreakpointPhase::Response => {
+                                        if let Some(code) = paused.response_status {
+                                            format!("Response {code} paused")
+                                        } else {
+                                            "Response paused".to_owned()
+                                        }
+                                    }
+                                    telpora_client::inspector::breakpoints::BreakpointPhase::WebSocket => {
+                                        "WebSocket frame paused".to_owned()
+                                    }
+                                    _ => "Request paused".to_owned(),
+                                };
                                 let title =
-                                    format!("Breakpoint paused: {} {}", paused.method, paused.path);
+                                    format!("{phase_label}: {} {}", paused.method, paused.path);
+                                let target_label = paused
+                                    .tunnel_name
+                                    .as_deref()
+                                    .or(paused.host.as_deref())
+                                    .unwrap_or("active tunnel");
                                 let body = format!(
-                                    "Rule '{}' paused request on {}",
-                                    paused.rule_name, paused.scope_key
+                                    "Rule '{}' paused traffic on {}",
+                                    paused.rule_name, target_label
                                 );
                                 let _ = app.emit(
                                     "app://notification",

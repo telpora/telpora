@@ -431,6 +431,8 @@ async fn drive_session(
                     let _ = write_control(&mut control_io, &ControlFrame::Shutdown {
                         reason: "client shutdown".into(),
                     }).await;
+                    let _ = control_io.flush().await;
+                    let _ = control_io.shutdown().await;
                     end_reason = SessionEnd::Cancelled;
                     break;
                 }
@@ -475,11 +477,13 @@ async fn drive_session(
     });
 
     let mut final_end = SessionEnd::Disconnected;
+    let mut graceful_cancel = false;
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
                 session_cancel.cancel();
                 final_end = SessionEnd::Cancelled;
+                graceful_cancel = true;
                 break;
             }
             ctrl_res = &mut ctrl_end_rx => {
@@ -524,6 +528,29 @@ async fn drive_session(
     }
 
     session_cancel.cancel();
+    if graceful_cancel {
+        // Keep pumping Yamux while the control task writes and flushes ControlFrame::Shutdown,
+        // then close the Yamux connection cleanly so the edge releases route locks immediately
+        // instead of holding a 15-second grace-hold.
+        let flush_deadline = tokio::time::sleep(Duration::from_millis(800));
+        tokio::pin!(flush_deadline);
+        loop {
+            tokio::select! {
+                _ = &mut flush_deadline => break,
+                _ = &mut ctrl_end_rx => break,
+                inbound = poll_fn(|cx| conn.poll_next_inbound(cx)) => {
+                    if matches!(inbound, None | Some(Err(_))) {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            poll_fn(|cx| conn.poll_close(cx)),
+        )
+        .await;
+    }
     drop(conn);
     final_end
 }

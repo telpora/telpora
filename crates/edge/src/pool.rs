@@ -34,6 +34,7 @@ pub type TunnelStream = Compat<yamux::Stream>;
 /// Metadata & runtime handles for an active tunnel session.
 #[derive(Clone)]
 pub struct SessionHandle {
+    pub conn_id: Uuid,
     pub grant: Arc<Grant>,
     pub meter: Arc<Meter>,
     pub cancel: CancellationToken,
@@ -76,6 +77,7 @@ pub struct RouteBinding {
 /// Held session waiting for client reconnect during its grace-hold window.
 #[derive(Clone)]
 struct HeldSession {
+    hold_id: Uuid,
     grant: Arc<Grant>,
     meter: Arc<Meter>,
     expiry_cancel: CancellationToken,
@@ -138,6 +140,23 @@ impl<S: Store> Pool<S> {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.try_register(grant, conn, on_inbound)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// Same as [`Self::register`], returning the [`yamux::Connection`] on error so the caller can
+    /// flush a `ControlFrame::Reject` (e.g. `RouteTaken`) before closing the transport.
+    #[allow(clippy::result_large_err)]
+    pub async fn try_register<T>(
+        &self,
+        grant: Grant,
+        conn: yamux::Connection<Compat<T>>,
+        on_inbound: Option<mpsc::Sender<TunnelStream>>,
+    ) -> Result<SessionHandle, (Error, yamux::Connection<Compat<T>>)>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let session_id = grant.session_id;
         let grant = Arc::new(grant);
 
@@ -156,16 +175,27 @@ impl<S: Store> Pool<S> {
                             state: RouteState::Active,
                             expires_at_unix: None,
                         };
-                        if !self.store.claim_http(host, lock, ROUTE_LOCK_TTL).await? {
-                            for h in &claimed_http {
-                                let _ = self.store.release_http(h, session_id).await;
+                        match self.store.claim_http(host, lock, ROUTE_LOCK_TTL).await {
+                            Ok(true) => claimed_http.push(host.to_ascii_lowercase()),
+                            Ok(false) => {
+                                for h in &claimed_http {
+                                    let _ = self.store.release_http(h, session_id).await;
+                                }
+                                for (reg, p) in &claimed_tcp {
+                                    let _ = self.store.release_tcp(reg, *p, session_id).await;
+                                }
+                                return Err((Error::RouteTaken(host.clone()), conn));
                             }
-                            for (reg, p) in &claimed_tcp {
-                                let _ = self.store.release_tcp(reg, *p, session_id).await;
+                            Err(err) => {
+                                for h in &claimed_http {
+                                    let _ = self.store.release_http(h, session_id).await;
+                                }
+                                for (reg, p) in &claimed_tcp {
+                                    let _ = self.store.release_tcp(reg, *p, session_id).await;
+                                }
+                                return Err((err, conn));
                             }
-                            return Err(Error::RouteTaken(host.clone()));
                         }
-                        claimed_http.push(host.to_ascii_lowercase());
                     }
                 }
                 RouteKind::Tcp => {
@@ -179,20 +209,31 @@ impl<S: Store> Pool<S> {
                             state: RouteState::Active,
                             expires_at_unix: None,
                         };
-                        if !self
+                        match self
                             .store
                             .claim_tcp(region, port, lock, ROUTE_LOCK_TTL)
-                            .await?
+                            .await
                         {
-                            for h in &claimed_http {
-                                let _ = self.store.release_http(h, session_id).await;
+                            Ok(true) => claimed_tcp.push((region.to_owned(), port)),
+                            Ok(false) => {
+                                for h in &claimed_http {
+                                    let _ = self.store.release_http(h, session_id).await;
+                                }
+                                for (reg, p) in &claimed_tcp {
+                                    let _ = self.store.release_tcp(reg, *p, session_id).await;
+                                }
+                                return Err((Error::RouteTaken(format!("tcp:{port}")), conn));
                             }
-                            for (reg, p) in &claimed_tcp {
-                                let _ = self.store.release_tcp(reg, *p, session_id).await;
+                            Err(err) => {
+                                for h in &claimed_http {
+                                    let _ = self.store.release_http(h, session_id).await;
+                                }
+                                for (reg, p) in &claimed_tcp {
+                                    let _ = self.store.release_tcp(reg, *p, session_id).await;
+                                }
+                                return Err((err, conn));
                             }
-                            return Err(Error::RouteTaken(format!("tcp:{port}")));
                         }
-                        claimed_tcp.push((region.to_owned(), port));
                     }
                 }
             }
@@ -200,26 +241,28 @@ impl<S: Store> Pool<S> {
 
         let cancel = CancellationToken::new();
         let (open_tx, open_rx) = mpsc::channel(128);
+        let conn_id = Uuid::new_v4();
 
-        let meter = {
+        let handle = {
             let mut inner = self.inner.write().await;
-            if let Some(held) = inner.held.remove(&session_id) {
+            let meter = if let Some(held) = inner.held.remove(&session_id) {
                 held.expiry_cancel.cancel();
                 held.meter
+            } else if let Some(existing) = inner.sessions.remove(&session_id) {
+                existing.cancel.cancel();
+                existing.meter
             } else {
                 Arc::new(Meter::new())
-            }
-        };
+            };
 
-        let handle = SessionHandle {
-            grant: Arc::clone(&grant),
-            meter,
-            cancel: cancel.clone(),
-            open_tx,
-        };
+            let handle = SessionHandle {
+                conn_id,
+                grant: Arc::clone(&grant),
+                meter,
+                cancel: cancel.clone(),
+                open_tx,
+            };
 
-        {
-            let mut inner = self.inner.write().await;
             inner.sessions.insert(session_id, handle.clone());
             for route in &grant.routes {
                 match route.kind {
@@ -237,9 +280,35 @@ impl<S: Store> Pool<S> {
                     }
                 }
             }
-        }
+            handle
+        };
 
-        tokio::spawn(drive_yamux(conn, open_rx, cancel, on_inbound));
+        tokio::spawn(drive_yamux(conn, open_rx, cancel.clone(), on_inbound));
+
+        // Periodically refresh route locks in Store so active sessions never lose their
+        // 60-second TTL lock while connected.
+        let heartbeat_pool = self.clone();
+        let heartbeat_grant = Arc::clone(&grant);
+        let heartbeat_cancel = cancel;
+        tokio::spawn(async move {
+            let interval = (ROUTE_LOCK_TTL / 3).max(Duration::from_secs(5));
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // First tick fires immediately; skip it because routes were just claimed above.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    () = heartbeat_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if !heartbeat_pool.refresh_store_locks(&heartbeat_grant).await {
+                            warn!(%session_id, "route lock ownership lost during heartbeat; cancelling session");
+                            heartbeat_cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
 
         Ok(handle)
     }
@@ -287,8 +356,48 @@ impl<S: Store> Pool<S> {
         graceful_shutdown: bool,
         client: Arc<C>,
     ) {
-        let removed = {
+        self.disconnect_inner(session_id, None, graceful_shutdown, client)
+            .await;
+    }
+
+    /// Same as [`Self::disconnect_with_grace`], but verifies that the active session
+    /// still matches `handle.conn_id` so a stale replaced connection can never evict
+    /// a newly reconnected session.
+    pub async fn disconnect_handle_with_grace<C: Client>(
+        &self,
+        handle: &SessionHandle,
+        graceful_shutdown: bool,
+        client: Arc<C>,
+    ) {
+        self.disconnect_inner(
+            handle.grant.session_id,
+            Some(handle.conn_id),
+            graceful_shutdown,
+            client,
+        )
+        .await;
+    }
+
+    async fn disconnect_inner<C: Client>(
+        &self,
+        session_id: Uuid,
+        expected_conn_id: Option<Uuid>,
+        graceful_shutdown: bool,
+        client: Arc<C>,
+    ) {
+        let hold_id = Uuid::new_v4();
+        let expiry_cancel = CancellationToken::new();
+
+        let (removed, entered_grace) = {
             let mut inner = self.inner.write().await;
+            if let Some(cid) = expected_conn_id
+                && inner
+                    .sessions
+                    .get(&session_id)
+                    .is_none_or(|s| s.conn_id != cid)
+            {
+                return;
+            }
             let Some(handle) = inner.sessions.remove(&session_id) else {
                 return;
             };
@@ -319,11 +428,26 @@ impl<S: Store> Pool<S> {
                     }
                 }
             }
-            handle
+
+            let hold_secs = handle.grant.grace_hold_secs;
+            let enter_grace = !graceful_shutdown && hold_secs > 0;
+            if enter_grace
+                && let Some(prev) = inner.held.insert(
+                    session_id,
+                    HeldSession {
+                        hold_id,
+                        grant: Arc::clone(&handle.grant),
+                        meter: Arc::clone(&handle.meter),
+                        expiry_cancel: expiry_cancel.clone(),
+                    },
+                )
+            {
+                prev.expiry_cancel.cancel();
+            }
+            (handle, enter_grace)
         };
 
-        let hold_secs = removed.grant.grace_hold_secs;
-        if graceful_shutdown || hold_secs == 0 {
+        if !entered_grace {
             self.release_store_locks(&removed.grant).await;
             let totals = removed.meter.totals();
             let _ = client
@@ -342,26 +466,24 @@ impl<S: Store> Pool<S> {
             return;
         }
 
-        let ttl = Duration::from_secs(u64::from(hold_secs));
+        let ttl = Duration::from_secs(u64::from(removed.grant.grace_hold_secs));
         for route in &removed.grant.routes {
             if route.kind == RouteKind::Http
                 && let Some(host) = &route.host
             {
-                let _ = self.store.hold_http(host, session_id, ttl).await;
+                // Only transition store lock to GraceHold if this hold is still active
+                // (a fast reconnect may already have reclaimed the session).
+                let still_held = self
+                    .inner
+                    .read()
+                    .await
+                    .held
+                    .get(&session_id)
+                    .is_some_and(|h| h.hold_id == hold_id);
+                if still_held {
+                    let _ = self.store.hold_http(host, session_id, ttl).await;
+                }
             }
-        }
-
-        let expiry_cancel = CancellationToken::new();
-        {
-            let mut inner = self.inner.write().await;
-            inner.held.insert(
-                session_id,
-                HeldSession {
-                    grant: Arc::clone(&removed.grant),
-                    meter: Arc::clone(&removed.meter),
-                    expiry_cancel: expiry_cancel.clone(),
-                },
-            );
         }
 
         let pool = self.clone();
@@ -375,7 +497,14 @@ impl<S: Store> Pool<S> {
                 () = tokio::time::sleep(ttl) => {
                     let expired = {
                         let mut inner = pool.inner.write().await;
-                        inner.held.remove(&session_id).is_some()
+                        if inner.held.get(&session_id).is_some_and(|h| h.hold_id == hold_id)
+                            && !inner.sessions.contains_key(&session_id)
+                        {
+                            inner.held.remove(&session_id);
+                            true
+                        } else {
+                            false
+                        }
                     };
                     if expired {
                         pool.release_store_locks(&grant).await;
@@ -547,6 +676,57 @@ impl<S: Store> Pool<S> {
         out
     }
 
+    async fn refresh_store_locks(&self, grant: &Grant) -> bool {
+        for route in &grant.routes {
+            match route.kind {
+                RouteKind::Http => {
+                    if let Some(host) = &route.host {
+                        let lock = RouteLock {
+                            edge_id: self.edge_id.clone(),
+                            session_id: grant.session_id,
+                            route_id: route.id.clone(),
+                            workspace_id: grant.workspace_id,
+                            state: RouteState::Active,
+                            expires_at_unix: None,
+                        };
+                        match self.store.claim_http(host, lock, ROUTE_LOCK_TTL).await {
+                            Ok(true) => {}
+                            Ok(false) => return false,
+                            Err(err) => {
+                                warn!(error = %err, host = %host, "transient error refreshing http route lock");
+                            }
+                        }
+                    }
+                }
+                RouteKind::Tcp => {
+                    if let Some(port) = route.port {
+                        let region = route.region.as_deref().unwrap_or("default");
+                        let lock = RouteLock {
+                            edge_id: self.edge_id.clone(),
+                            session_id: grant.session_id,
+                            route_id: route.id.clone(),
+                            workspace_id: grant.workspace_id,
+                            state: RouteState::Active,
+                            expires_at_unix: None,
+                        };
+                        match self
+                            .store
+                            .claim_tcp(region, port, lock, ROUTE_LOCK_TTL)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => return false,
+                            Err(err) => {
+                                warn!(error = %err, port, "transient error refreshing tcp route lock");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     async fn release_store_locks(&self, grant: &Grant) {
         for route in &grant.routes {
             match route.kind {
@@ -631,17 +811,33 @@ async fn drive_yamux<T>(
         Poll::Pending
     });
 
-    tokio::select! {
-        () = cancel.cancelled() => {
-            let _ = poll_fn(|cx| conn.poll_close(cx)).await;
-        }
+    let cancelled = tokio::select! {
+        () = cancel.cancelled() => true,
         () = driver => {
             cancel.cancel();
+            false
         }
-    }
+    };
 
     for tx in pending_opens {
         let _ = tx.send(Err(Error::SessionClosed));
+    }
+
+    if cancelled {
+        // Keep pumping Yamux briefly so server-initiated ControlFrame::Shutdown can flush
+        // onto the underlying WebSocket before poll_close sends GoAway.
+        let flush_drain = poll_fn(|cx| {
+            loop {
+                match conn.poll_next_inbound(cx) {
+                    Poll::Ready(Some(Ok(_))) => {}
+                    Poll::Ready(Some(Err(_)) | None) => return Poll::Ready(()),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(120), flush_drain).await;
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| conn.poll_close(cx))).await;
     }
 }
 

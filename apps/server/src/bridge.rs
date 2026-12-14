@@ -145,6 +145,25 @@ impl Client for Bridge {
         }
 
         let session_id = Uuid::new_v4();
+        // RAII guard ensures any acquired ephemeral slot is released if authentication
+        // returns an error or rejection before returning the final Grant (`RUST-H13`).
+        struct SlotGuard<'a> {
+            slots: &'a EphemeralSlots,
+            session_id: Uuid,
+            armed: bool,
+        }
+        impl Drop for SlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.slots.release(self.session_id);
+                }
+            }
+        }
+        let mut slot_guard = SlotGuard {
+            slots: &self.slots,
+            session_id,
+            armed: true,
+        };
         let base_domain = self.base_domain().await;
         let mut granted_routes = Vec::with_capacity(req.routes.len());
 
@@ -290,6 +309,7 @@ impl Client for Bridge {
             },
         );
 
+        slot_guard.armed = false;
         Ok(Ok(grant))
     }
 

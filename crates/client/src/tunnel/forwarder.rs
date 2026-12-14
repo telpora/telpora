@@ -10,11 +10,14 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use flate2::read::{DeflateDecoder, GzDecoder};
+use futures_util::{SinkExt, StreamExt};
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -25,13 +28,19 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use telpora_protocol::{StreamHeader, StreamKind};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::protocol::Role as WsRole;
 use tokio_util::compat::Compat;
 use tracing::debug;
 use url::Url;
 use uuid::Uuid;
 
-use crate::inspector::breakpoints::{BreakpointResolution, DEFAULT_BREAKPOINT_TIMEOUT_SECS};
+use crate::inspector::breakpoints::{
+    BreakpointPhase, BreakpointResolution, DEFAULT_BREAKPOINT_TIMEOUT_SECS, PausedRequest,
+    RequestMatchCtx, ResponseMatchCtx, TimeoutAction, WsMatchCtx, prepare_inline_body,
+};
 use crate::inspector::{
     CapturedExchange, Inspector, SseEventRecord, TrafficKind, WsDirection, WsFrameRecord,
     now_unix_ms,
@@ -291,27 +300,62 @@ pub fn parse_route_pair(raw: &str) -> Result<(String, String), String> {
     Ok((p.to_owned(), t.to_owned()))
 }
 
-/// Shared HTTP client for local forwarding (accepts local self-signed Herd/Valet `.test` certs).
+/// Maximum buffered request/response body size in local forwarder (50 MiB).
+const MAX_LOCAL_BUFFERED_BODY_BYTES: usize = 50 * 1024 * 1024;
+/// Maximum artificial mock delay (60 seconds) to prevent Tokio timer panics.
+const MAX_MOCK_DELAY_MS: u64 = 60_000;
+
+fn allow_insecure_local_tls() -> bool {
+    std::env::var("TELPORA_INSECURE_LOCAL_TLS")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Shared HTTP client for local forwarding.
+/// Uses `connect_timeout` ONLY (no total request timeout) so long-lived SSE streams
+/// are never killed at 300s, and keeps TLS verification enabled unless opted in via
+/// `TELPORA_INSECURE_LOCAL_TLS=1`.
 pub fn build_local_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(300))
-        .build()
-        .unwrap_or_default()
+        .connect_timeout(Duration::from_secs(10));
+    if allow_insecure_local_tls() {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().unwrap_or_default()
 }
 
 fn local_ws_http_client() -> &'static reqwest::Client {
     static WS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     WS_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .http1_only()
-            .danger_accept_invalid_certs(true)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(300))
-            .build()
-            .unwrap_or_default()
+            .connect_timeout(Duration::from_secs(10));
+        if allow_insecure_local_tls() {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        builder.build().unwrap_or_default()
     })
+}
+
+/// Ensures `path_and_query` is strictly an origin-form path starting with a single `/`
+/// so a breakpoint mutation like `@evil.com/x` or `//evil.com/x` can never hijack
+/// `format!("{}{}", target.base_url(), path_and_query)` into SSRF.
+fn sanitize_origin_path(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("/".to_owned());
+    }
+    if !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/\\")
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
+        return Err("mutated request path must be a valid origin-form path starting with '/'");
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Handles one incoming multiplexed Yamux data stream (HTTP, WebSocket, or Raw TCP).
@@ -412,13 +456,26 @@ async fn forward_http_request(
             .map(|(_, v)| v.clone())
     });
 
-    let mut req_body = match incoming_body.collect().await {
-        Ok(collected) => collected.to_bytes().to_vec(),
-        Err(err) => {
-            debug!(error = %err, "failed reading visitor HTTP body");
-            return simple_response(StatusCode::BAD_REQUEST, "failed reading request body");
-        }
-    };
+    let mut req_body =
+        match http_body_util::Limited::new(incoming_body, MAX_LOCAL_BUFFERED_BODY_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes().to_vec(),
+            Err(err) => {
+                debug!(error = %err, "failed reading visitor HTTP body");
+                if err
+                    .downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some()
+                {
+                    return simple_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body exceeds limit",
+                    );
+                }
+                return simple_response(StatusCode::BAD_REQUEST, "failed reading request body");
+            }
+        };
 
     let target = table.resolve_for_path(&path_and_query);
 
@@ -439,7 +496,7 @@ async fn forward_http_request(
             .find_match(&table.scope_key, &method, &path_and_query)
     {
         if mock.delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(mock.delay_ms)).await;
+            tokio::time::sleep(Duration::from_millis(mock.delay_ms.min(MAX_MOCK_DELAY_MS))).await;
         }
         let status = StatusCode::from_u16(mock.status).unwrap_or(StatusCode::OK);
         let mut resp = Response::builder().status(status);
@@ -480,6 +537,8 @@ async fn forward_http_request(
             response_body: body_bytes.clone(),
             decoded_webhook: None,
             mocked: true,
+            intercepted: false,
+            breakpoint_rule: None,
             ws_frames: Vec::new(),
             sse_events: Vec::new(),
         });
@@ -488,31 +547,76 @@ async fn forward_http_request(
             .unwrap_or_else(|_| simple_response(StatusCode::INTERNAL_SERVER_ERROR, "mock error"));
     }
 
-    // 3. Mid-flight Breakpoint interception (pause -> mutate/respond/abort).
+    // 3. Mid-flight Request Breakpoint interception (pause -> mutate/respond/abort/step-into-response).
+    let mut force_break_on_response = false;
+    let mut step_through_rule_id = String::new();
+    let mut step_through_rule_name = String::new();
+    let mut intercepted = false;
+    let mut breakpoint_rule_name: Option<String> = None;
+
     if let Some(ref insp) = inspector
-        && let Some(bp_rule) =
-            insp.breakpoints()
-                .find_match(&table.scope_key, &method, &path_and_query)
+        && let Some(bp_rule) = insp.breakpoints().find_request_match(&RequestMatchCtx {
+            scope_key: &table.scope_key,
+            host: incoming_host.as_deref(),
+            method: &method,
+            path_and_query: &path_and_query,
+            headers: &req_headers,
+            body: &req_body,
+        })
     {
-        let (paused, rx) = insp.breakpoints().register_pause(
-            &bp_rule,
-            table.scope_key.clone(),
-            stream_header.route_id.clone(),
-            method.clone(),
-            path_and_query.clone(),
-            req_headers.clone(),
-            req_body.clone(),
-            now_unix_ms(),
-        );
+        let hit = insp.breakpoints().record_hit(&bp_rule.id);
+        if hit.hit_count > 0 {
+            insp.emit_rules_changed();
+        }
+        let now_ms = now_unix_ms();
+        let timeout = bp_rule.effective_timeout();
+        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(300_000);
+        let (inline_body, body_size_bytes, body_truncated, body_is_binary) =
+            prepare_inline_body(&req_body, &req_headers);
+        let snapshot = PausedRequest {
+            id: format!("pause_{}", Uuid::new_v4().simple()),
+            rule_id: bp_rule.id.clone(),
+            rule_name: bp_rule.name.clone(),
+            phase: BreakpointPhase::Request,
+            scope_key: table.scope_key.clone(),
+            route_id: stream_header.route_id.clone(),
+            host: incoming_host.clone(),
+            tunnel_name: incoming_host.clone(),
+            method: method.clone(),
+            path: path_and_query.clone(),
+            headers: req_headers.clone(),
+            body: inline_body,
+            body_size_bytes,
+            body_truncated,
+            body_is_binary,
+            paused_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms.saturating_add(timeout_ms),
+            response_status: None,
+            response_headers: Vec::new(),
+            response_body: Vec::new(),
+            response_body_size_bytes: 0,
+            response_body_truncated: false,
+            response_body_is_binary: false,
+            response_decoded_from: None,
+            ws_direction: None,
+            ws_opcode: None,
+            ws_seq: None,
+            ws_entry_id: None,
+        };
+        let (paused, rx) = insp.breakpoints().register_pause_item(snapshot);
         let pause_id = paused.id.clone();
         insp.emit_breakpoint_hit(paused);
 
+        let insp_cleanup = insp.clone();
         let resolution = insp
             .breakpoints()
-            .wait_for_resolution(
+            .wait_for_resolution_with_cleanup(
                 &pause_id,
+                BreakpointPhase::Request,
                 rx,
-                Duration::from_secs(DEFAULT_BREAKPOINT_TIMEOUT_SECS),
+                timeout,
+                bp_rule.timeout_action,
+                move |pid| insp_cleanup.emit_breakpoint_resolved(pid),
             )
             .await;
         insp.emit_breakpoint_resolved(pause_id);
@@ -523,29 +627,62 @@ async fn forward_http_request(
                 path: p,
                 headers: h,
                 body: b,
+                break_on_response,
+                delay_ms,
             } => {
+                if let Some(ms) = delay_ms
+                    && ms > 0
+                {
+                    tokio::time::sleep(Duration::from_millis(ms.min(60_000))).await;
+                }
+                let mut mutated = false;
                 if let Some(new_method) = m
                     && !new_method.trim().is_empty()
                 {
+                    if new_method != method {
+                        mutated = true;
+                    }
                     method = new_method;
                 }
                 if let Some(new_path) = p
                     && !new_path.trim().is_empty()
                 {
+                    if new_path != path_and_query {
+                        mutated = true;
+                    }
                     path_and_query = new_path;
                 }
                 if let Some(new_headers) = h {
+                    mutated = true;
                     req_headers = new_headers;
                 }
                 if let Some(new_body) = b {
+                    mutated = true;
                     req_body = new_body;
+                    normalize_content_length(&mut req_headers, req_body.len(), false);
+                }
+                if mutated || delay_ms.is_some_and(|ms| ms > 0) {
+                    intercepted = true;
+                    breakpoint_rule_name = Some(bp_rule.name.clone());
+                }
+                if break_on_response {
+                    force_break_on_response = true;
+                    step_through_rule_id = bp_rule.id.clone();
+                    step_through_rule_name = bp_rule.name.clone();
                 }
             }
             BreakpointResolution::Respond {
                 status,
-                headers,
+                mut headers,
                 body,
+                delay_ms,
             } => {
+                if let Some(ms) = delay_ms
+                    && ms > 0
+                {
+                    tokio::time::sleep(Duration::from_millis(ms.min(60_000))).await;
+                }
+                normalize_content_length(&mut headers, body.len(), true);
                 let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
                 let mut builder = Response::builder().status(sc);
                 for (k, v) in &headers {
@@ -576,6 +713,8 @@ async fn forward_http_request(
                     response_body: body.clone(),
                     decoded_webhook: None,
                     mocked: true,
+                    intercepted: true,
+                    breakpoint_rule: Some(bp_rule.name.clone()),
                     ws_frames: Vec::new(),
                     sse_events: Vec::new(),
                 });
@@ -583,19 +722,46 @@ async fn forward_http_request(
                     simple_response(StatusCode::BAD_GATEWAY, "bp respond err")
                 });
             }
-            BreakpointResolution::Abort { reason } => {
+            BreakpointResolution::Abort { reason, status } => {
+                let sc = status
+                    .and_then(|s| StatusCode::from_u16(s).ok())
+                    .unwrap_or(StatusCode::BAD_GATEWAY);
                 let msg = reason.unwrap_or_else(|| "aborted at breakpoint".to_owned());
-                return simple_response(StatusCode::BAD_GATEWAY, &msg);
+                return simple_response(sc, &msg);
             }
+            BreakpointResolution::ContinueResponse { .. }
+            | BreakpointResolution::ContinueWsFrame { .. }
+            | BreakpointResolution::DropWsFrame => {}
         }
     }
 
-    // 4. Re-resolve target if breakpoint mutated the path.
+    // 4. Re-resolve target if breakpoint mutated the path (guard against @evil.com / //evil.com SSRF).
+    let safe_path = match sanitize_origin_path(&path_and_query) {
+        Ok(p) => p,
+        Err(msg) => return simple_response(StatusCode::BAD_REQUEST, msg),
+    };
+    path_and_query = safe_path;
     let target = table.resolve_for_path(&path_and_query);
     let url = format!("{}{}", target.base_url(), path_and_query);
 
     let Ok(req_method) = Method::from_bytes(method.as_bytes()) else {
         return simple_response(StatusCode::BAD_REQUEST, "invalid HTTP method");
+    };
+
+    let wants_uncompressed_response = force_break_on_response
+        || inspector
+            .as_ref()
+            .is_some_and(|i| i.breakpoints().has_active_response_rules());
+    let upstream_req_headers: Vec<(String, String)> = if wants_uncompressed_response {
+        let mut h: Vec<(String, String)> = req_headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("accept-encoding"))
+            .cloned()
+            .collect();
+        h.push(("accept-encoding".to_owned(), "identity".to_owned()));
+        h
+    } else {
+        req_headers.clone()
     };
 
     let public_proto = resolve_public_proto(stream_header, &req_headers);
@@ -607,7 +773,7 @@ async fn forward_http_request(
         incoming_host.as_deref(),
         &effective_host,
         public_proto,
-        &req_headers,
+        &upstream_req_headers,
         false,
     );
     if !req_body.is_empty() {
@@ -680,6 +846,8 @@ async fn forward_http_request(
                 response_body: Vec::new(),
                 decoded_webhook: None,
                 mocked: false,
+                intercepted,
+                breakpoint_rule: breakpoint_rule_name.clone(),
                 ws_frames: Vec::new(),
                 sse_events: Vec::new(),
             });
@@ -737,8 +905,238 @@ async fn forward_http_request(
         return resp;
     }
 
-    // 5B. Standard buffered HTTP response path with full capture.
-    let resp_bytes = upstream_resp.bytes().await.unwrap_or_default().to_vec();
+    // 5B. Standard buffered HTTP response path with Response Breakpoints + full capture.
+    let mut status = status;
+    let mut resp_bytes = Vec::new();
+    let mut upstream_resp = upstream_resp;
+    loop {
+        match upstream_resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if resp_bytes.len().saturating_add(chunk.len()) > MAX_LOCAL_BUFFERED_BODY_BYTES {
+                    return simple_response(
+                        StatusCode::BAD_GATEWAY,
+                        "local upstream response exceeds maximum buffered size",
+                    );
+                }
+                resp_bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                debug!(url = %url, error = %err, "local upstream response stream failed");
+                return simple_response(
+                    StatusCode::BAD_GATEWAY,
+                    "local upstream connection reset mid-response",
+                );
+            }
+        }
+    }
+
+    if let Some(ref insp) = inspector
+        && (force_break_on_response || insp.breakpoints().has_active_response_rules())
+    {
+        let decoded_pair = try_decompress_body(&resp_headers, &resp_bytes);
+        let (working_body_slice, decoded_from) = match &decoded_pair {
+            Some((dec, enc)) => (dec.as_slice(), Some(enc.clone())),
+            None => (resp_bytes.as_slice(), None),
+        };
+
+        let matched_rule = if force_break_on_response {
+            None
+        } else {
+            insp.breakpoints().find_response_match(&ResponseMatchCtx {
+                scope_key: &table.scope_key,
+                host: incoming_host.as_deref(),
+                method: &method,
+                path_and_query: &path_and_query,
+                request_headers: &req_headers,
+                request_body: &req_body,
+                status: status.as_u16(),
+                response_headers: &resp_headers,
+                response_body: working_body_slice,
+            })
+        };
+
+        if force_break_on_response || matched_rule.is_some() {
+            let (rule_id, rule_name, timeout, timeout_action) = if let Some(ref r) = matched_rule {
+                let hit = insp.breakpoints().record_hit(&r.id);
+                if hit.hit_count > 0 {
+                    insp.emit_rules_changed();
+                }
+                (
+                    r.id.clone(),
+                    r.name.clone(),
+                    r.effective_timeout(),
+                    r.timeout_action,
+                )
+            } else {
+                (
+                    step_through_rule_id.clone(),
+                    if step_through_rule_name.is_empty() {
+                        format!("Response {} {}", method, path_and_query)
+                    } else {
+                        step_through_rule_name.clone()
+                    },
+                    Duration::from_secs(DEFAULT_BREAKPOINT_TIMEOUT_SECS),
+                    TimeoutAction::Continue,
+                )
+            };
+
+            let now_ms = now_unix_ms();
+            let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(300_000);
+            let (req_inline, req_size, req_trunc, req_bin) =
+                prepare_inline_body(&req_body, &req_headers);
+            let (resp_inline, resp_size, resp_trunc, resp_bin) =
+                prepare_inline_body(working_body_slice, &resp_headers);
+
+            let snapshot = PausedRequest {
+                id: format!("pause_{}", Uuid::new_v4().simple()),
+                rule_id,
+                rule_name: rule_name.clone(),
+                phase: BreakpointPhase::Response,
+                scope_key: table.scope_key.clone(),
+                route_id: stream_header.route_id.clone(),
+                host: incoming_host.clone(),
+                tunnel_name: incoming_host.clone(),
+                method: method.clone(),
+                path: path_and_query.clone(),
+                headers: req_headers.clone(),
+                body: req_inline,
+                body_size_bytes: req_size,
+                body_truncated: req_trunc,
+                body_is_binary: req_bin,
+                paused_at_unix_ms: now_ms,
+                expires_at_unix_ms: now_ms.saturating_add(timeout_ms),
+                response_status: Some(status.as_u16()),
+                response_headers: resp_headers.clone(),
+                response_body: resp_inline,
+                response_body_size_bytes: resp_size,
+                response_body_truncated: resp_trunc,
+                response_body_is_binary: resp_bin,
+                response_decoded_from: decoded_from,
+                ws_direction: None,
+                ws_opcode: None,
+                ws_seq: None,
+                ws_entry_id: None,
+            };
+            let (paused, rx) = insp.breakpoints().register_pause_item(snapshot);
+            let pause_id = paused.id.clone();
+            insp.emit_breakpoint_hit(paused);
+
+            let insp_cleanup = insp.clone();
+            let resolution = insp
+                .breakpoints()
+                .wait_for_resolution_with_cleanup(
+                    &pause_id,
+                    BreakpointPhase::Response,
+                    rx,
+                    timeout,
+                    timeout_action,
+                    move |pid| insp_cleanup.emit_breakpoint_resolved(pid),
+                )
+                .await;
+            insp.emit_breakpoint_resolved(pause_id);
+
+            match resolution {
+                BreakpointResolution::ContinueResponse {
+                    status: new_status,
+                    headers: new_headers,
+                    body: new_body,
+                    delay_ms,
+                } => {
+                    if let Some(ms) = delay_ms
+                        && ms > 0
+                    {
+                        tokio::time::sleep(Duration::from_millis(ms.min(60_000))).await;
+                    }
+                    let mut mutated = false;
+                    if let Some(s) = new_status
+                        && let Ok(sc) = StatusCode::from_u16(s)
+                    {
+                        if sc != status {
+                            mutated = true;
+                        }
+                        status = sc;
+                    }
+                    if let Some(h) = new_headers {
+                        mutated = true;
+                        resp_headers = h;
+                    }
+                    if let Some(b) = new_body {
+                        mutated = true;
+                        resp_bytes = b;
+                        normalize_content_length(&mut resp_headers, resp_bytes.len(), true);
+                    }
+                    if mutated || delay_ms.is_some_and(|ms| ms > 0) {
+                        intercepted = true;
+                        breakpoint_rule_name = Some(rule_name);
+                    }
+                }
+                BreakpointResolution::Respond {
+                    status: new_status,
+                    mut headers,
+                    body,
+                    delay_ms,
+                } => {
+                    if let Some(ms) = delay_ms
+                        && ms > 0
+                    {
+                        tokio::time::sleep(Duration::from_millis(ms.min(60_000))).await;
+                    }
+                    if let Ok(sc) = StatusCode::from_u16(new_status) {
+                        status = sc;
+                    }
+                    normalize_content_length(&mut headers, body.len(), true);
+                    resp_headers = headers;
+                    resp_bytes = body;
+                    intercepted = true;
+                    breakpoint_rule_name = Some(rule_name);
+                }
+                BreakpointResolution::Abort {
+                    reason,
+                    status: abort_status,
+                } => {
+                    let sc = abort_status
+                        .and_then(|s| StatusCode::from_u16(s).ok())
+                        .unwrap_or(StatusCode::BAD_GATEWAY);
+                    let msg = reason.unwrap_or_else(|| "aborted at response breakpoint".to_owned());
+                    let duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    insp.record(CapturedExchange {
+                        id: Uuid::new_v4(),
+                        trace_id: Some(stream_header.trace_id),
+                        route_id: stream_header.route_id.clone(),
+                        scope_key: table.scope_key.clone(),
+                        kind: TrafficKind::Http,
+                        client_ip: stream_header.client_ip.clone(),
+                        timestamp_unix_ms: now_unix_ms(),
+                        duration_ms,
+                        method,
+                        path: path_and_query,
+                        host: incoming_host,
+                        request_headers: req_headers.clone(),
+                        request_body: req_body,
+                        status: sc.as_u16(),
+                        response_headers: vec![(
+                            "content-type".to_owned(),
+                            "text/plain; charset=utf-8".to_owned(),
+                        )],
+                        response_body: msg.as_bytes().to_vec(),
+                        decoded_webhook: None,
+                        mocked: false,
+                        intercepted: true,
+                        breakpoint_rule: Some(rule_name),
+                        ws_frames: Vec::new(),
+                        sse_events: Vec::new(),
+                    });
+                    return simple_response(sc, &msg);
+                }
+                BreakpointResolution::Continue { .. }
+                | BreakpointResolution::ContinueWsFrame { .. }
+                | BreakpointResolution::DropWsFrame => {}
+            }
+        }
+    }
+
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     if let Some(ref insp) = inspector {
@@ -761,6 +1159,8 @@ async fn forward_http_request(
             response_body: resp_bytes.clone(),
             decoded_webhook: None,
             mocked: false,
+            intercepted,
+            breakpoint_rule: breakpoint_rule_name,
             ws_frames: Vec::new(),
             sse_events: Vec::new(),
         });
@@ -769,6 +1169,40 @@ async fn forward_http_request(
     let mut resp = build_response_headers(status, &resp_headers, target.prevent_cors, &req_headers);
     *resp.body_mut() = full_body(resp_bytes);
     resp
+}
+
+fn normalize_content_length(
+    headers: &mut Vec<(String, String)>,
+    body_len: usize,
+    strip_encoding: bool,
+) {
+    headers.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case("content-length")
+            && !k.eq_ignore_ascii_case("transfer-encoding")
+            && !(strip_encoding && k.eq_ignore_ascii_case("content-encoding"))
+    });
+    headers.push(("content-length".to_owned(), body_len.to_string()));
+}
+
+const MAX_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
+
+fn try_decompress_body(headers: &[(String, String)], raw: &[u8]) -> Option<(Vec<u8>, String)> {
+    let enc = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())?;
+    let mut out = Vec::new();
+    if enc == "gzip" || enc == "x-gzip" {
+        let mut decoder = GzDecoder::new(raw).take(MAX_DECOMPRESSED_BYTES);
+        decoder.read_to_end(&mut out).ok()?;
+        Some((out, "gzip".to_owned()))
+    } else if enc == "deflate" {
+        let mut decoder = DeflateDecoder::new(raw).take(MAX_DECOMPRESSED_BYTES);
+        decoder.read_to_end(&mut out).ok()?;
+        Some((out, "deflate".to_owned()))
+    } else {
+        None
+    }
 }
 
 fn build_response_headers(
@@ -1161,10 +1595,28 @@ async fn forward_ws_request(
         .clone()
         .or_else(|| find_header(&req_headers, "host").map(str::to_owned));
 
-    let target = table.resolve_for_path(&path_and_query);
-    let url = format!("{}{}", target.base_url(), path_and_query);
+    let safe_ws_path = match sanitize_origin_path(&path_and_query) {
+        Ok(p) => p,
+        Err(msg) => return simple_response(StatusCode::BAD_REQUEST, msg),
+    };
+    let target = table.resolve_for_path(&safe_ws_path);
+    let url = format!("{}{}", target.base_url(), safe_ws_path);
     let Ok(req_method) = Method::from_bytes(method.as_bytes()) else {
         return simple_response(StatusCode::BAD_REQUEST, "invalid HTTP method");
+    };
+
+    let intercept_ws = inspector
+        .as_ref()
+        .is_some_and(|i| i.breakpoints().has_active_ws_rules());
+
+    let upstream_ws_headers: Vec<(String, String)> = if intercept_ws {
+        req_headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("sec-websocket-extensions"))
+            .cloned()
+            .collect()
+    } else {
+        req_headers.clone()
     };
 
     let public_proto = resolve_public_proto(stream_header, &req_headers);
@@ -1176,7 +1628,7 @@ async fn forward_ws_request(
         incoming_host.as_deref(),
         &effective_host,
         public_proto,
-        &req_headers,
+        &upstream_ws_headers,
         true,
     );
 
@@ -1243,8 +1695,16 @@ async fn forward_ws_request(
         let mut down = TokioIo::new(down_io);
         let mut up = up_io;
         if let Some(insp) = inspector {
-            proxy_upgraded_ws_with_tap(down, up, stream_header_clone, scope_key, insp, ws_meta)
-                .await;
+            proxy_upgraded_ws_with_tap(
+                down,
+                up,
+                stream_header_clone,
+                scope_key,
+                insp,
+                ws_meta,
+                intercept_ws,
+            )
+            .await;
         } else {
             let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
         }
@@ -1260,7 +1720,8 @@ struct WsCaptureMeta {
     response_headers: Vec<(String, String)>,
 }
 
-/// Proxies a WebSocket (`101`) upgraded stream while recording an inspector entry and sniffing RFC 6455 frames.
+/// Proxies a WebSocket (`101`) upgraded stream while recording an inspector entry and
+/// optionally intercepting RFC 6455 messages via WebSocket breakpoints.
 async fn proxy_upgraded_ws_with_tap<D, U>(
     edge_stream: D,
     local_stream: U,
@@ -1268,9 +1729,10 @@ async fn proxy_upgraded_ws_with_tap<D, U>(
     scope_key: String,
     inspector: Inspector,
     meta: WsCaptureMeta,
+    intercept_ws: bool,
 ) where
-    D: AsyncRead + AsyncWrite + Unpin,
-    U: AsyncRead + AsyncWrite + Unpin,
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let entry_id = Uuid::new_v4();
     let started = Instant::now();
@@ -1278,65 +1740,123 @@ async fn proxy_upgraded_ws_with_tap<D, U>(
         id: entry_id,
         trace_id: Some(header.trace_id),
         route_id: header.route_id.clone(),
-        scope_key,
+        scope_key: scope_key.clone(),
         kind: TrafficKind::WebSocket,
         client_ip: header.client_ip.clone(),
         timestamp_unix_ms: now_unix_ms(),
         duration_ms: 0,
         method: "WS".to_owned(),
-        path: meta.path,
-        host: meta.host,
-        request_headers: meta.request_headers,
+        path: meta.path.clone(),
+        host: meta.host.clone(),
+        request_headers: meta.request_headers.clone(),
         request_body: Vec::new(),
         status: 101,
-        response_headers: meta.response_headers,
+        response_headers: meta.response_headers.clone(),
         response_body: Vec::new(),
         decoded_webhook: None,
         mocked: false,
+        intercepted: false,
+        breakpoint_rule: None,
         ws_frames: Vec::new(),
         sse_events: Vec::new(),
     });
+
+    if intercept_ws {
+        proxy_upgraded_ws_with_breakpoints(
+            edge_stream,
+            local_stream,
+            entry_id,
+            header,
+            scope_key,
+            inspector.clone(),
+            meta,
+        )
+        .await;
+        let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        inspector.update_entry(entry_id, |e| e.duration_ms = dur);
+        return;
+    }
 
     let (mut edge_read, mut edge_write) = tokio::io::split(edge_stream);
     let (mut local_read, mut local_write) = tokio::io::split(local_stream);
     let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
+    let ws_cancel = tokio_util::sync::CancellationToken::new();
+
     let insp_c2s = inspector.clone();
     let seq_c2s = Arc::clone(&seq);
+    let cancel_c2s = ws_cancel.clone();
     let c2s = async move {
         let mut buf = [0u8; 8192];
-        while let Ok(n) = edge_read.read(&mut buf).await {
-            if n == 0 {
-                let _ = local_write.shutdown().await;
-                break;
-            }
-            if local_write.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            if let Some(frame) =
-                decode_ws_frame_preview(&buf[..n], WsDirection::ClientToServer, &seq_c2s)
-            {
-                insp_c2s.push_ws_frame(entry_id, frame);
+        loop {
+            tokio::select! {
+                () = cancel_c2s.cancelled() => {
+                    let _ = local_write.shutdown().await;
+                    break;
+                }
+                res = edge_read.read(&mut buf) => {
+                    match res {
+                        Ok(0) => {
+                            let _ = local_write.shutdown().await;
+                            cancel_c2s.cancel();
+                            break;
+                        }
+                        Ok(n) => {
+                            if local_write.write_all(&buf[..n]).await.is_err() {
+                                cancel_c2s.cancel();
+                                break;
+                            }
+                            if let Some(frame) =
+                                decode_ws_frame_preview(&buf[..n], WsDirection::ClientToServer, &seq_c2s)
+                            {
+                                insp_c2s.push_ws_frame(entry_id, frame);
+                            }
+                        }
+                        Err(_) => {
+                            cancel_c2s.cancel();
+                            break;
+                        }
+                    }
+                }
             }
         }
     };
 
     let insp_s2c = inspector.clone();
     let seq_s2c = Arc::clone(&seq);
+    let cancel_s2c = ws_cancel.clone();
     let s2c = async move {
         let mut buf = [0u8; 8192];
-        while let Ok(n) = local_read.read(&mut buf).await {
-            if n == 0 {
-                let _ = edge_write.shutdown().await;
-                break;
-            }
-            if edge_write.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            if let Some(frame) =
-                decode_ws_frame_preview(&buf[..n], WsDirection::ServerToClient, &seq_s2c)
-            {
-                insp_s2c.push_ws_frame(entry_id, frame);
+        loop {
+            tokio::select! {
+                () = cancel_s2c.cancelled() => {
+                    let _ = edge_write.shutdown().await;
+                    break;
+                }
+                res = local_read.read(&mut buf) => {
+                    match res {
+                        Ok(0) => {
+                            let _ = edge_write.shutdown().await;
+                            cancel_s2c.cancel();
+                            break;
+                        }
+                        Ok(n) => {
+                            if edge_write.write_all(&buf[..n]).await.is_err() {
+                                cancel_s2c.cancel();
+                                break;
+                            }
+                            if let Some(frame) =
+                                decode_ws_frame_preview(&buf[..n], WsDirection::ServerToClient, &seq_s2c)
+                            {
+                                insp_s2c.push_ws_frame(entry_id, frame);
+                            }
+                        }
+                        Err(_) => {
+                            cancel_s2c.cancel();
+                            break;
+                        }
+                    }
+                }
             }
         }
     };
@@ -1344,6 +1864,375 @@ async fn proxy_upgraded_ws_with_tap<D, U>(
     let _ = tokio::join!(c2s, s2c);
     let dur = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     inspector.update_entry(entry_id, |e| e.duration_ms = dur);
+}
+
+/// RFC 6455 WebSocket proxy with bidirectional message breakpoint interception and
+/// non-blocking Ping/Pong control frame keepalive while data frames are paused.
+async fn proxy_upgraded_ws_with_breakpoints<D, U>(
+    edge_stream: D,
+    local_stream: U,
+    entry_id: Uuid,
+    header: StreamHeader,
+    scope_key: String,
+    inspector: Inspector,
+    meta: WsCaptureMeta,
+) where
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let edge_ws = WebSocketStream::from_raw_socket(edge_stream, WsRole::Server, None).await;
+    let local_ws = WebSocketStream::from_raw_socket(local_stream, WsRole::Client, None).await;
+
+    let (edge_sink, mut edge_read) = edge_ws.split();
+    let (local_sink, mut local_read) = local_ws.split();
+    let edge_sink = Arc::new(AsyncMutex::new(edge_sink));
+    let local_sink = Arc::new(AsyncMutex::new(local_sink));
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let meta = Arc::new(meta);
+    let route_id = Arc::new(header.route_id);
+    let scope_key = Arc::new(scope_key);
+
+    // Per-direction sequential queues for data frames so Ping/Pong on the reader loop
+    // never stall while a data frame is paused at a breakpoint.
+    let (c2s_tx, mut c2s_rx) = mpsc::channel::<WsMessage>(64);
+    let (s2c_tx, mut s2c_rx) = mpsc::channel::<WsMessage>(64);
+    let ws_cancel = tokio_util::sync::CancellationToken::new();
+
+    let edge_sink_pong = Arc::clone(&edge_sink);
+    let cancel_c2s_r = ws_cancel.clone();
+    let c2s_reader = async move {
+        loop {
+            let msg = tokio::select! {
+                () = cancel_c2s_r.cancelled() => break,
+                next = edge_read.next() => match next {
+                    Some(Ok(m)) => m,
+                    _ => break,
+                }
+            };
+            match msg {
+                WsMessage::Ping(payload) => {
+                    let _ = edge_sink_pong
+                        .lock()
+                        .await
+                        .send(WsMessage::Pong(payload))
+                        .await;
+                }
+                WsMessage::Pong(_) => {}
+                WsMessage::Close(frame) => {
+                    let _ = c2s_tx.send(WsMessage::Close(frame)).await;
+                    break;
+                }
+                other => {
+                    let send_res = tokio::select! {
+                        () = cancel_c2s_r.cancelled() => Err(()),
+                        res = c2s_tx.send(other) => res.map_err(|_| ()),
+                    };
+                    if send_res.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        cancel_c2s_r.cancel();
+    };
+
+    let local_sink_pong = Arc::clone(&local_sink);
+    let cancel_s2c_r = ws_cancel.clone();
+    let s2c_reader = async move {
+        loop {
+            let msg = tokio::select! {
+                () = cancel_s2c_r.cancelled() => break,
+                next = local_read.next() => match next {
+                    Some(Ok(m)) => m,
+                    _ => break,
+                }
+            };
+            match msg {
+                WsMessage::Ping(payload) => {
+                    let _ = local_sink_pong
+                        .lock()
+                        .await
+                        .send(WsMessage::Pong(payload))
+                        .await;
+                }
+                WsMessage::Pong(_) => {}
+                WsMessage::Close(frame) => {
+                    let _ = s2c_tx.send(WsMessage::Close(frame)).await;
+                    break;
+                }
+                other => {
+                    let send_res = tokio::select! {
+                        () = cancel_s2c_r.cancelled() => Err(()),
+                        res = s2c_tx.send(other) => res.map_err(|_| ()),
+                    };
+                    if send_res.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        cancel_s2c_r.cancel();
+    };
+
+    let c2s_worker = {
+        let sink = Arc::clone(&local_sink);
+        let peer_sink = Arc::clone(&edge_sink);
+        let insp = inspector.clone();
+        let seq = Arc::clone(&seq);
+        let meta = Arc::clone(&meta);
+        let route_id = Arc::clone(&route_id);
+        let scope_key = Arc::clone(&scope_key);
+        let cancel_w = ws_cancel.clone();
+        async move {
+            loop {
+                let msg = tokio::select! {
+                    () = cancel_w.cancelled() => break,
+                    m = c2s_rx.recv() => match m {
+                        Some(m) => m,
+                        None => break,
+                    }
+                };
+                if !handle_ws_breakpoint_message(
+                    msg,
+                    WsDirection::ClientToServer,
+                    entry_id,
+                    &scope_key,
+                    &route_id,
+                    &meta,
+                    &insp,
+                    &seq,
+                    &sink,
+                    &peer_sink,
+                )
+                .await
+                {
+                    cancel_w.cancel();
+                    break;
+                }
+            }
+        }
+    };
+
+    let s2c_worker = {
+        let sink = Arc::clone(&edge_sink);
+        let peer_sink = Arc::clone(&local_sink);
+        let insp = inspector.clone();
+        let seq = Arc::clone(&seq);
+        let meta = Arc::clone(&meta);
+        let route_id = Arc::clone(&route_id);
+        let scope_key = Arc::clone(&scope_key);
+        let cancel_w = ws_cancel.clone();
+        async move {
+            loop {
+                let msg = tokio::select! {
+                    () = cancel_w.cancelled() => break,
+                    m = s2c_rx.recv() => match m {
+                        Some(m) => m,
+                        None => break,
+                    }
+                };
+                if !handle_ws_breakpoint_message(
+                    msg,
+                    WsDirection::ServerToClient,
+                    entry_id,
+                    &scope_key,
+                    &route_id,
+                    &meta,
+                    &insp,
+                    &seq,
+                    &sink,
+                    &peer_sink,
+                )
+                .await
+                {
+                    cancel_w.cancel();
+                    break;
+                }
+            }
+        }
+    };
+
+    let _ = tokio::join!(c2s_reader, s2c_reader, c2s_worker, s2c_worker);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_ws_breakpoint_message<S1, S2>(
+    msg: WsMessage,
+    direction: WsDirection,
+    entry_id: Uuid,
+    scope_key: &str,
+    route_id: &str,
+    meta: &WsCaptureMeta,
+    inspector: &Inspector,
+    seq: &Arc<std::sync::atomic::AtomicU64>,
+    dest_sink: &Arc<AsyncMutex<S1>>,
+    peer_sink: &Arc<AsyncMutex<S2>>,
+) -> bool
+where
+    S1: futures_util::Sink<WsMessage> + Unpin,
+    S2: futures_util::Sink<WsMessage> + Unpin,
+{
+    if let WsMessage::Close(frame) = msg {
+        let _ = dest_sink.lock().await.send(WsMessage::Close(frame)).await;
+        return false;
+    }
+
+    let (is_binary, mut payload) = match msg {
+        WsMessage::Text(t) => (false, t.as_bytes().to_vec()),
+        WsMessage::Binary(b) => (true, b.to_vec()),
+        other => {
+            return dest_sink.lock().await.send(other).await.is_ok();
+        }
+    };
+
+    let frame_seq = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let mut final_binary = is_binary;
+
+    if let Some(bp_rule) = inspector.breakpoints().find_ws_match(&WsMatchCtx {
+        scope_key,
+        host: meta.host.as_deref(),
+        path_and_query: &meta.path,
+        request_headers: &meta.request_headers,
+        direction,
+        payload: &payload,
+    }) {
+        let hit = inspector.breakpoints().record_hit(&bp_rule.id);
+        if hit.hit_count > 0 {
+            inspector.emit_rules_changed();
+        }
+        let now_ms = now_unix_ms();
+        let timeout = bp_rule.effective_timeout();
+        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(300_000);
+        let (inline_body, body_size_bytes, body_truncated, body_is_binary) = if is_binary {
+            (Vec::new(), payload.len(), !payload.is_empty(), true)
+        } else {
+            prepare_inline_body(&payload, &[])
+        };
+        let snapshot = PausedRequest {
+            id: format!("pause_{}", Uuid::new_v4().simple()),
+            rule_id: bp_rule.id.clone(),
+            rule_name: bp_rule.name.clone(),
+            phase: BreakpointPhase::WebSocket,
+            scope_key: scope_key.to_owned(),
+            route_id: route_id.to_owned(),
+            host: meta.host.clone(),
+            tunnel_name: meta.host.clone(),
+            method: "WS".to_owned(),
+            path: meta.path.clone(),
+            headers: meta.request_headers.clone(),
+            body: inline_body,
+            body_size_bytes,
+            body_truncated,
+            body_is_binary,
+            paused_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms.saturating_add(timeout_ms),
+            response_status: None,
+            response_headers: Vec::new(),
+            response_body: Vec::new(),
+            response_body_size_bytes: 0,
+            response_body_truncated: false,
+            response_body_is_binary: false,
+            response_decoded_from: None,
+            ws_direction: Some(direction),
+            ws_opcode: Some(if is_binary { "binary" } else { "text" }.to_owned()),
+            ws_seq: Some(frame_seq),
+            ws_entry_id: Some(entry_id),
+        };
+        let (paused, rx) = inspector.breakpoints().register_pause_item(snapshot);
+        let pause_id = paused.id.clone();
+        inspector.emit_breakpoint_hit(paused);
+
+        let insp_cleanup = inspector.clone();
+        let resolution = inspector
+            .breakpoints()
+            .wait_for_resolution_with_cleanup(
+                &pause_id,
+                BreakpointPhase::WebSocket,
+                rx,
+                timeout,
+                bp_rule.timeout_action,
+                move |pid| insp_cleanup.emit_breakpoint_resolved(pid),
+            )
+            .await;
+        inspector.emit_breakpoint_resolved(pause_id);
+
+        match resolution {
+            BreakpointResolution::ContinueWsFrame {
+                payload: new_payload,
+                is_binary: new_bin,
+                delay_ms,
+            } => {
+                if let Some(ms) = delay_ms
+                    && ms > 0
+                {
+                    tokio::time::sleep(Duration::from_millis(ms.min(60_000))).await;
+                }
+                let mut mutated = false;
+                if let Some(b) = new_bin {
+                    if b != final_binary {
+                        mutated = true;
+                    }
+                    final_binary = b;
+                }
+                if let Some(p) = new_payload {
+                    mutated = true;
+                    payload = p;
+                }
+                if mutated || delay_ms.is_some_and(|ms| ms > 0) {
+                    let rule_name = bp_rule.name.clone();
+                    inspector.update_entry(entry_id, move |e| {
+                        e.intercepted = true;
+                        e.breakpoint_rule = Some(rule_name);
+                    });
+                }
+            }
+            BreakpointResolution::DropWsFrame => {
+                let rule_name = bp_rule.name.clone();
+                inspector.update_entry(entry_id, move |e| {
+                    e.intercepted = true;
+                    e.breakpoint_rule = Some(rule_name);
+                });
+                return true;
+            }
+            BreakpointResolution::Abort { .. } => {
+                let _ = dest_sink.lock().await.send(WsMessage::Close(None)).await;
+                let _ = peer_sink.lock().await.send(WsMessage::Close(None)).await;
+                return false;
+            }
+            _ => {}
+        }
+    }
+
+    let size_bytes = payload.len();
+    let (opcode, preview, out_msg) = if final_binary {
+        (
+            "binary".to_owned(),
+            format!("<binary {size_bytes} bytes>"),
+            WsMessage::Binary(payload.into()),
+        )
+    } else {
+        let text = String::from_utf8_lossy(&payload).into_owned();
+        let preview = if text.len() > 512 {
+            format!("{}…", &text[..text.floor_char_boundary(512)])
+        } else {
+            text.clone()
+        };
+        ("text".to_owned(), preview, WsMessage::Text(text.into()))
+    };
+
+    inspector.push_ws_frame(
+        entry_id,
+        WsFrameRecord {
+            seq: frame_seq,
+            direction,
+            opcode,
+            payload_preview: preview,
+            size_bytes,
+            timestamp_unix_ms: now_unix_ms(),
+        },
+    );
+
+    dest_sink.lock().await.send(out_msg).await.is_ok()
 }
 
 fn decode_ws_frame_preview(

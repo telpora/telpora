@@ -37,6 +37,8 @@ pub struct DesktopPrefs {
     pub theme: String,
     #[serde(default = "default_true")]
     pub crash_reporting: bool,
+    #[serde(default)]
+    pub auto_focus_breakpoints: bool,
 }
 
 fn default_true() -> bool {
@@ -62,6 +64,7 @@ impl Default for DesktopPrefs {
             onboarding_completed: false,
             theme: default_theme(),
             crash_reporting: true,
+            auto_focus_breakpoints: false,
         }
     }
 }
@@ -108,6 +111,7 @@ impl DesktopPrefs {
 #[derive(Clone)]
 pub struct AppState {
     client: Arc<Mutex<Option<DaemonClient>>>,
+    daemon_stopped: Arc<AtomicBool>,
     prefs: Arc<RwLock<DesktopPrefs>>,
     bundled_cli_path: Arc<RwLock<Option<PathBuf>>>,
     oauth_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -124,10 +128,20 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             client: Arc::new(Mutex::new(None)),
+            daemon_stopped: Arc::new(AtomicBool::new(false)),
             prefs: Arc::new(RwLock::new(DesktopPrefs::load())),
             bundled_cli_path: Arc::new(RwLock::new(None)),
             oauth_cancel: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn mark_daemon_stopped(&self, stopped: bool) {
+        self.daemon_stopped.store(stopped, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn is_daemon_stopped(&self) -> bool {
+        self.daemon_stopped.load(Ordering::Relaxed)
     }
 
     /// Cancels any previous in-flight browser OAuth login and registers a fresh cancellation token.
@@ -174,31 +188,33 @@ impl AppState {
     }
 
     /// Returns a healthy `DaemonClient`, attaching to or auto-spawning external `telporad`.
+    /// Never holds the state mutex across async IPC calls so concurrent Tauri commands don't serialize.
     pub async fn daemon(&self) -> Result<DaemonClient, String> {
-        let mut guard = self.client.lock().await;
-        if let Some(ref existing) = *guard
+        self.mark_daemon_stopped(false);
+        let cached = { self.client.lock().await.clone() };
+        if let Some(existing) = cached
             && existing.health().await.is_ok()
         {
-            return Ok(existing.clone());
+            return Ok(existing);
         }
 
         let dir = daemon_dir()?;
         let override_bin = self.bundled_cli_path();
         let fresh = DaemonClient::ensure_running_in(&dir, override_bin.as_deref()).await?;
-        *guard = Some(fresh.clone());
+        *self.client.lock().await = Some(fresh.clone());
         Ok(fresh)
     }
 
     /// Attempts to connect to an already-running `telporad` without spawning a new process.
     pub async fn try_daemon(&self) -> Result<Option<DaemonClient>, String> {
-        let mut guard = self.client.lock().await;
-        if let Some(ref existing) = *guard
+        let cached = { self.client.lock().await.clone() };
+        if let Some(existing) = cached
             && existing.health().await.is_ok()
         {
-            return Ok(Some(existing.clone()));
+            return Ok(Some(existing));
         }
         let found = DaemonClient::try_connect().await?;
-        *guard = found.clone();
+        *self.client.lock().await = found.clone();
         Ok(found)
     }
 

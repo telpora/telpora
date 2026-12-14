@@ -592,7 +592,19 @@ pub fn format_stack_env_exports(config: &ProjectConfig, public_urls: &[String]) 
                     .collect();
                 format!("{sanitized}_URL")
             });
-        lines.push(format!("{env_name}={url}"));
+        let clean_url = url.trim().replace(['\r', '\n', '\0'], "");
+        let formatted_val = if clean_url
+            .chars()
+            .any(|c| c.is_whitespace() || c == '#' || c == '"' || c == '\'')
+        {
+            format!(
+                "\"{}\"",
+                clean_url.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        } else {
+            clean_url
+        };
+        lines.push(format!("{env_name}={formatted_val}"));
     }
     lines.join("\n")
 }

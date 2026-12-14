@@ -625,7 +625,8 @@ async fn run_share(
 
     let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
     let maybe_dir = PathBuf::from(&resolved_target);
-    let snap = if maybe_dir.is_dir() {
+    let is_plain_port = resolved_target.chars().all(|c| c.is_ascii_digit());
+    let snap = if !is_plain_port && maybe_dir.is_dir() {
         let abs = telpora_client::clean_canonical(maybe_dir);
         daemon
             .tunnels_start_static(&StartStaticFolderRequest {
@@ -845,6 +846,23 @@ async fn stream_foreground_tunnel(daemon: &DaemonClient, snap: &ManagedTunnelSna
     println!("\nStopped tunnel {tunnel_id}.");
 }
 
+async fn resolve_fresh_interactive_token(
+    profile: &Profile,
+    config_dir: &Path,
+) -> Result<String, String> {
+    let kc = open_keychain(config_dir);
+    let coordinator = telpora_client::daemon::refresh::TokenRefreshCoordinator::new();
+    coordinator
+        .resolve_fresh_token(profile, &kc, TokenSlot::Interactive)
+        .await
+        .map_err(|e| {
+            format!(
+                "no valid interactive token for profile '{}': {e}",
+                profile.name
+            )
+        })
+}
+
 async fn run_standalone_http(
     target: &str,
     args: &ShareArgs,
@@ -854,15 +872,12 @@ async fn run_standalone_http(
 ) -> Result<(), String> {
     let store = load_store(config_dir)?;
     let profile = resolve_profile(&store, profile_override)?;
-    let kc = open_keychain(config_dir);
-    let token = kc
-        .resolve_token(profile, TokenSlot::Interactive, &profile.server_url)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no interactive token stored for profile '{}'", profile.name))?;
+    let token = resolve_fresh_interactive_token(profile, config_dir).await?;
 
     let edge_ws_url = profile.websocket_connect_url().map_err(|e| e.to_string())?;
     let maybe_dir = PathBuf::from(target);
-    let (_static_guard, effective_target) = if maybe_dir.is_dir() {
+    let is_plain_port = target.chars().all(|c| c.is_ascii_digit());
+    let (_static_guard, effective_target) = if !is_plain_port && maybe_dir.is_dir() {
         let srv = telpora_client::static_server::start_static_server(
             telpora_client::static_server::StaticServerOptions {
                 root: telpora_client::clean_canonical(maybe_dir),
@@ -893,7 +908,7 @@ async fn run_standalone_http(
         .collect::<Result<Vec<_>, _>>()?;
     let local_target = std::sync::Arc::new(LocalTarget::parse_with_options(
         &effective_target,
-        host_mode,
+        host_mode.clone(),
         req_headers,
         resp_headers,
         args.prevent_cors,
@@ -918,13 +933,31 @@ async fn run_standalone_http(
     };
 
     let route_policy = policy_cfg.to_public_policy().map_err(|e| e.to_string())?;
+    let route_extra = policy_cfg.to_cloud_extra_json(!args.no_inbox_replay);
+    let mut path_routes = Vec::new();
+    for raw_route in &args.routes {
+        let (prefix, route_target) =
+            telpora_client::tunnel::forwarder::parse_route_pair(raw_route)?;
+        let parsed = std::sync::Arc::new(LocalTarget::parse_with_options(
+            &route_target,
+            host_mode.clone(),
+            Vec::new(),
+            Vec::new(),
+            args.prevent_cors,
+        )?);
+        path_routes.push(telpora_client::tunnel::forwarder::LocalPathRoute {
+            prefix,
+            target: parsed,
+        });
+    }
     let mut routing = std::collections::HashMap::new();
     routing.insert(
         "http_0".to_owned(),
-        telpora_client::tunnel::forwarder::TunnelRouteTable::single(
-            "http_0",
-            std::sync::Arc::clone(&local_target),
-        ),
+        telpora_client::tunnel::forwarder::TunnelRouteTable {
+            scope_key: "http_0".to_owned(),
+            default_target: std::sync::Arc::clone(&local_target),
+            path_routes,
+        },
     );
     let handle = telpora_client::tunnel::connect_with_routing(
         TunnelConfig {
@@ -945,7 +978,7 @@ async fn run_standalone_http(
                 port: None,
                 target: target_addr,
                 policy: route_policy,
-                extra: None,
+                extra: route_extra,
             }],
             reconnect: ReconnectPolicy::default(),
             inspector,
@@ -1122,16 +1155,21 @@ async fn run_login(
         args.token
     };
 
+    let existing_profile = store.get(&profile_name);
     let profile = Profile::new(
         &profile_name,
         &server_url,
         edition,
-        store.get(&profile_name).and_then(|p| p.workspace_id),
-        if edition == Edition::Cloud {
-            Some("auto".to_owned())
-        } else {
-            None
-        },
+        existing_profile.and_then(|p| p.workspace_id),
+        existing_profile
+            .and_then(|p| p.default_region.clone())
+            .or_else(|| {
+                if edition == Edition::Cloud {
+                    Some("auto".to_owned())
+                } else {
+                    None
+                }
+            }),
     )
     .map_err(|e| e.to_string())?;
 
@@ -1342,6 +1380,7 @@ async fn run_logout(
 
     if all {
         let names: Vec<String> = store.list().iter().map(|p| p.name.clone()).collect();
+        let mut any_local_removed = false;
         for name in names {
             if let Some(ref d) = daemon
                 && d.profiles_logout(&name).await.is_ok()
@@ -1362,9 +1401,10 @@ async fn run_logout(
                 let _ = kc.delete_token(&p, TokenSlot::Interactive);
                 let _ = kc.delete_token(&p, TokenSlot::Mcp);
                 store.remove(&p.name);
+                any_local_removed = true;
             }
         }
-        if daemon.is_none() {
+        if any_local_removed || daemon.is_none() {
             save_store(&store)?;
         }
         if json_out {
@@ -1762,11 +1802,9 @@ async fn run_regions(
 ) -> Result<(), String> {
     let store = load_store(config_dir)?;
     let profile = resolve_profile(&store, profile_override)?;
-    let kc = open_keychain(config_dir);
-    let token = kc
-        .resolve_token(profile, TokenSlot::Interactive, &profile.server_url)
-        .ok()
-        .flatten();
+    let token = resolve_fresh_interactive_token(profile, config_dir)
+        .await
+        .ok();
 
     let client = DiscoveryClient::new().map_err(|e| e.to_string())?;
     let regions = client
@@ -1858,7 +1896,9 @@ async fn run_update(check_only: bool, json_out: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let pubkey = std::env::var("TELPORA_UPDATE_PUBKEY").ok();
+    let pubkey = std::env::var("TELPORA_UPDATE_PUBKEY")
+        .ok()
+        .or_else(|| option_env!("TELPORA_UPDATE_PUBKEY").map(str::to_owned));
     let msg = apply_update(&check, pubkey.as_deref()).await?;
     if json_out {
         println!(
