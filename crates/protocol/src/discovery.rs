@@ -81,7 +81,9 @@ pub struct Capabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Whoami {
     pub edition: Edition,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub user_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub email: String,
     #[serde(default)]
     pub workspace_id: Option<Uuid>,
@@ -94,6 +96,13 @@ pub struct Whoami {
     pub features: BTreeMap<String, bool>,
     #[serde(default)]
     pub motd: Option<String>,
+}
+
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[cfg(test)]
