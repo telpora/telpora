@@ -197,6 +197,53 @@ export async function deleteBreakpointRule(id: string): Promise<void> {
   if (!res.ok) throw new Error(`Delete breakpoint failed (${res.status})`);
 }
 
+export async function getBreakpointsGlobalStatus(signal?: AbortSignal): Promise<boolean> {
+  const res = await fetch(`${API_BASE}/breakpoints/status`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  const data = await readJson<{ enabled: boolean }>(res, "Failed to load breakpoint status");
+  return Boolean(data.enabled);
+}
+
+export async function setBreakpointsGlobalStatus(enabled: boolean): Promise<boolean> {
+  const res = await fetch(`${API_BASE}/breakpoints/status`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ enabled }),
+  });
+  const data = await readJson<{ enabled: boolean }>(res, "Failed to update breakpoint status");
+  return Boolean(data.enabled);
+}
+
+export async function resetBreakpointHits(id: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/breakpoints/${encodeURIComponent(id)}/reset-hits`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) throw new Error(`Reset breakpoint hits failed (${res.status})`);
+}
+
+export async function resolveAllPausedRequests(abort = false): Promise<number> {
+  const res = await fetch(`${API_BASE}/breakpoints/paused/resolve-all`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ action: abort ? "abort" : "continue" }),
+  });
+  const data = await readJson<{ resolved_count?: number; resolved?: number }>(
+    res,
+    "Failed to resolve paused requests",
+  );
+  return Number(data.resolved_count ?? data.resolved ?? 0);
+}
+
 export async function listPausedRequests(signal?: AbortSignal): Promise<PausedRequest[]> {
   const res = await fetch(`${API_BASE}/breakpoints/paused`, {
     method: "GET",

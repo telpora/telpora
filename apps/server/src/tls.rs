@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -31,7 +32,7 @@ pub const INTERNAL_SECRET_HEADER: &str = "x-telpora-internal-secret";
 /// never exhausts Let's Encrypt's 50 certs/week per registered domain limit.
 #[derive(Debug, Clone)]
 pub struct EphemeralSlots {
-    max_slots: u16,
+    max_slots: Arc<AtomicU16>,
     assigned: Arc<Mutex<HashMap<u16, Uuid>>>,
 }
 
@@ -39,20 +40,26 @@ impl EphemeralSlots {
     #[must_use]
     pub fn new(max_slots: u16) -> Self {
         Self {
-            max_slots: max_slots.max(1),
+            max_slots: Arc::new(AtomicU16::new(max_slots.max(1))),
             assigned: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     #[must_use]
     pub fn max_slots(&self) -> u16 {
-        self.max_slots
+        self.max_slots.load(Ordering::Relaxed)
+    }
+
+    /// Updates the live maximum slot limit (when changed via `/panel/api/settings`).
+    pub fn set_max_slots(&self, max_slots: u16) {
+        self.max_slots.store(max_slots.max(1), Ordering::Relaxed);
     }
 
     /// Allocates the lowest free slot (`t1`..`tN`) for `session_id`, returning its label (e.g. `"t1"`).
     pub fn acquire(&self, session_id: Uuid) -> Option<String> {
+        let limit = self.max_slots();
         let mut guard = self.assigned.lock().expect("ephemeral slots lock poisoned");
-        for slot in 1..=self.max_slots {
+        for slot in 1..=limit {
             if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(slot) {
                 e.insert(session_id);
                 return Some(format!("t{slot}"));
@@ -76,13 +83,14 @@ impl EphemeralSlots {
         if num_str.starts_with('0') {
             return false;
         }
-        matches!(num_str.parse::<u16>(), Ok(n) if n >= 1 && n <= self.max_slots)
+        let limit = self.max_slots();
+        matches!(num_str.parse::<u16>(), Ok(n) if n >= 1 && n <= limit)
     }
 
     /// Lists all configured ephemeral slot FQDNs for `base_domain`.
     #[must_use]
     pub fn all_domains(&self, base_domain: &str) -> Vec<String> {
-        (1..=self.max_slots)
+        (1..=self.max_slots())
             .map(|n| format!("t{n}.{base_domain}"))
             .collect()
     }

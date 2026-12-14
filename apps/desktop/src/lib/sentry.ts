@@ -55,6 +55,15 @@ export function initDesktopSentry(): void {
       }
       return event;
     },
+    beforeSendTransaction(event) {
+      if (!isSentryCrashReportingEnabled()) {
+        return null;
+      }
+      if (event.transaction) {
+        event.transaction = scrubTelporaTokens(event.transaction);
+      }
+      return event;
+    },
   });
 }
 

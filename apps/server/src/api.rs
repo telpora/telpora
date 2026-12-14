@@ -923,10 +923,12 @@ pub async fn update_settings(
         state.bridge.set_base_domain(normalized).await;
     }
     if let Some(slots) = req.ephemeral_slots {
+        let clamped = slots.max(1);
         state
             .storage
-            .set_setting("ephemeral_slots", &slots.max(1).to_string())
+            .set_setting("ephemeral_slots", &clamped.to_string())
             .await?;
+        state.bridge.slots().set_max_slots(clamped);
     }
     get_settings(State(state), headers).await
 }
