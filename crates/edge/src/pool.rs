@@ -583,19 +583,28 @@ impl<S: Store> Pool<S> {
 
     /// Force-disconnects every session belonging to `workspace_id`.
     pub async fn disconnect_workspace(&self, workspace_id: Uuid) -> usize {
+        self.disconnect_matching(|grant| grant.workspace_id == Some(workspace_id))
+            .await
+    }
+
+    /// Force-disconnects every active or grace-held session whose [`Grant`] matches `predicate`.
+    pub async fn disconnect_matching<F>(&self, predicate: F) -> usize
+    where
+        F: Fn(&Grant) -> bool,
+    {
         let targets: Vec<Uuid> = {
             let inner = self.inner.read().await;
             let mut ids: Vec<Uuid> = inner
                 .sessions
                 .iter()
-                .filter(|(_, h)| h.grant.workspace_id == Some(workspace_id))
+                .filter(|(_, h)| predicate(&h.grant))
                 .map(|(id, _)| *id)
                 .collect();
             ids.extend(
                 inner
                     .held
                     .iter()
-                    .filter(|(_, h)| h.grant.workspace_id == Some(workspace_id))
+                    .filter(|(_, h)| predicate(&h.grant))
                     .map(|(id, _)| *id),
             );
             ids
@@ -605,6 +614,45 @@ impl<S: Store> Pool<S> {
             self.force_disconnect(sid).await;
         }
         count
+    }
+
+    /// Returns cumulative `(bytes_in, bytes_out, requests)` metered for an active or held session.
+    pub async fn session_totals(&self, session_id: Uuid) -> Option<(u64, u64, u64)> {
+        let inner = self.inner.read().await;
+        if let Some(h) = inner.sessions.get(&session_id) {
+            let t = h.meter.totals();
+            return Some((t.bytes_in, t.bytes_out, t.requests));
+        }
+        if let Some(h) = inner.held.get(&session_id) {
+            let t = h.meter.totals();
+            return Some((t.bytes_in, t.bytes_out, t.requests));
+        }
+        None
+    }
+
+    /// Resolves `preferred_route_id` on `session_id` if present, otherwise falls back to
+    /// the session's first HTTP route ID (used by multi-dev fan-out across independent sessions).
+    pub async fn resolve_session_http_route_id(
+        &self,
+        session_id: Uuid,
+        preferred_route_id: &str,
+    ) -> Option<String> {
+        let inner = self.inner.read().await;
+        let handle = inner.sessions.get(&session_id)?;
+        if handle
+            .grant
+            .routes
+            .iter()
+            .any(|r| r.kind == RouteKind::Http && r.id == preferred_route_id)
+        {
+            return Some(preferred_route_id.to_owned());
+        }
+        handle
+            .grant
+            .routes
+            .iter()
+            .find(|r| r.kind == RouteKind::Http)
+            .map(|r| r.id.clone())
     }
 
     /// Resolves an active HTTP route by host.
