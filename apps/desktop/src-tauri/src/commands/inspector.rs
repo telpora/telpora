@@ -1,8 +1,10 @@
 //! Native Inspector, Replay, Export, Diff, Breakpoints, and Local Mock Tauri commands.
 
 use tauri::State;
-use telpora_client::daemon::protocol::ExportResponse;
-use telpora_client::inspector::breakpoints::{BreakpointResolution, BreakpointRule, PausedRequest};
+use telpora_client::daemon::protocol::{BreakpointsGlobalStatus, ExportResponse};
+use telpora_client::inspector::breakpoints::{
+    BreakpointResolution, BreakpointRule, PausedRequest, RuleMatchPreview,
+};
 use telpora_client::inspector::diff::EntryDiffResult;
 use telpora_client::inspector::mocks::MockRule;
 use telpora_client::inspector::{
@@ -149,6 +151,50 @@ pub async fn resolve_paused_request(
 ) -> Result<bool, String> {
     let daemon = state.daemon().await?;
     daemon.breakpoints_resolve(&pause_id, resolution).await
+}
+
+#[tauri::command]
+pub async fn get_breakpoints_global_status(
+    state: State<'_, AppState>,
+) -> Result<BreakpointsGlobalStatus, String> {
+    let daemon = state.daemon().await?;
+    daemon.breakpoints_global_status().await
+}
+
+#[tauri::command]
+pub async fn set_breakpoints_global_status(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<BreakpointsGlobalStatus, String> {
+    let daemon = state.daemon().await?;
+    daemon.breakpoints_set_global(enabled).await
+}
+
+#[tauri::command]
+pub async fn preview_breakpoint_rule(
+    state: State<'_, AppState>,
+    rule: BreakpointRule,
+) -> Result<RuleMatchPreview, String> {
+    let daemon = state.daemon().await?;
+    daemon.breakpoints_preview(&rule).await
+}
+
+#[tauri::command]
+pub async fn reset_breakpoint_hits(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<BreakpointRule, String> {
+    let daemon = state.daemon().await?;
+    daemon.breakpoints_reset_hits(&id).await
+}
+
+#[tauri::command]
+pub async fn resolve_all_paused_requests(
+    state: State<'_, AppState>,
+    abort: bool,
+) -> Result<usize, String> {
+    let daemon = state.daemon().await?;
+    daemon.breakpoints_resolve_all(abort).await
 }
 
 #[tauri::command]

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ArrowCounterClockwiseIcon,
   ArrowSquareOutIcon,
   ArrowsClockwiseIcon,
   BookmarkSimpleIcon,
@@ -15,7 +16,6 @@ import {
   PlusIcon,
   SparkleIcon,
   SquaresFourIcon,
-  StackIcon,
   StopIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
@@ -33,20 +33,23 @@ import {
   AlertBanner,
   Badge,
   Button,
-  Card,
-  CardContent,
   CodeInput,
   ConfirmDialog,
+  CopyButton,
+  Disclosure,
   EmptyState,
+  FeatureIllustration,
   Modal,
   PageHeader,
+  ResourceList,
+  ResourceRow,
+  SectionCard,
+  SegmentedControl,
   SelectInput,
   StatusBadge,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
+  StatusDot,
   TextInput,
+  UnderlineTabs,
   toast,
 } from "@telpora/ui";
 import { PresetLibrary } from "../components/stacks/preset-library";
@@ -99,8 +102,9 @@ export function StacksPage({
   onRefreshPresets,
   onInspectStack,
 }: StacksPageProps) {
-  const [activeTab, setActiveTab] = useState("stacks");
+  const [activeTab, setActiveTab] = useState<"stacks" | "presets">("stacks");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [pendingSelectId, setPendingSelectId] = useState<string | null>(null);
   const [editorMode, setEditorMode] = useState<"visual" | "toml">("visual");
 
   // Working editor buffer for the currently selected (or draft) stack
@@ -147,7 +151,11 @@ export function StacksPage({
   useEffect(() => {
     if (!selectedId && savedStacks.length > 0) {
       setSelectedId(savedStacks[0].id);
-    } else if (selectedId && savedStacks.length > 0 && !savedStacks.some((s) => s.id === selectedId)) {
+    } else if (
+      selectedId &&
+      savedStacks.length > 0 &&
+      !savedStacks.some((s) => s.id === selectedId)
+    ) {
       setSelectedId(savedStacks[0].id);
     }
   }, [savedStacks, selectedId]);
@@ -165,6 +173,20 @@ export function StacksPage({
     }
   }, []);
 
+  const hydrateDraftFromStack = useCallback(
+    (stack: SavedStack) => {
+      setDraftName(stack.name);
+      setDraftDescription(stack.description);
+      setDraftProfile(stack.profile ?? "__active__");
+      setDraftFilePath(stack.file_path ?? null);
+      setDraftPresetSlug(stack.preset_slug ?? null);
+      setDraftToml(stack.toml);
+      setDirty(false);
+      void validateToml(stack.toml);
+    },
+    [validateToml],
+  );
+
   // Load selected stack into editor buffer
   useEffect(() => {
     if (!selectedStack) {
@@ -172,14 +194,7 @@ export function StacksPage({
       setHealth([]);
       return;
     }
-    setDraftName(selectedStack.name);
-    setDraftDescription(selectedStack.description);
-    setDraftProfile(selectedStack.profile ?? "__active__");
-    setDraftFilePath(selectedStack.file_path ?? null);
-    setDraftPresetSlug(selectedStack.preset_slug ?? null);
-    setDraftToml(selectedStack.toml);
-    setDirty(false);
-    void validateToml(selectedStack.toml);
+    hydrateDraftFromStack(selectedStack);
     setCheckingHealth(true);
     void ipc
       .probeStackHealth(selectedStack.id)
@@ -187,6 +202,15 @@ export function StacksPage({
       .catch(() => setHealth([]))
       .finally(() => setCheckingHealth(false));
   }, [selectedStack?.id, selectedStack?.updated_at_ms]);
+
+  const requestSelectStack = (id: string) => {
+    if (id === selectedId) return;
+    if (dirty) {
+      setPendingSelectId(id);
+      return;
+    }
+    setSelectedId(id);
+  };
 
   const runningByStackId = useMemo(() => {
     const map = new Map<string, ManagedTunnel>();
@@ -426,7 +450,7 @@ export function StacksPage({
   );
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title="Stacks & Presets"
         description="Manage multiple project stacks simultaneously, auto-detect local repos, and share reusable presets across Desktop, CLI, and Cloud."
@@ -437,76 +461,79 @@ export function StacksPage({
               size="sm"
               onClick={() => void handleAutoDetectFolder()}
             >
-              <FolderOpenIcon className="size-3.5" />
+              <FolderOpenIcon size={14} />
               Auto-Detect Folder
             </Button>
             <Button variant="outline" size="sm" onClick={() => void handleLinkFile()}>
-              <LinkIcon className="size-3.5" />
+              <LinkIcon size={14} />
               Link File
             </Button>
             <Button size="sm" onClick={() => void handleCreateBlankStack()}>
-              <PlusIcon className="size-3.5" />
+              <PlusIcon size={14} />
               New Stack
             </Button>
           </div>
         }
       />
 
-      <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
-        <TabsList>
-          <TabsTrigger value="stacks">
-            My Stacks
-            <span className="rounded-full bg-foreground/[0.08] px-1.5 py-0.5 font-mono text-[10px] tabular-nums">
-              {savedStacks.length}
-            </span>
-            {runningCount > 0 && (
-              <span className="inline-flex size-1.5 rounded-full bg-emerald-500" />
-            )}
-          </TabsTrigger>
-          <TabsTrigger value="presets">
-            Preset Library
-            <span className="rounded-full bg-foreground/[0.08] px-1.5 py-0.5 font-mono text-[10px] tabular-nums">
-              {presets.length}
-            </span>
-          </TabsTrigger>
-        </TabsList>
+      <UnderlineTabs
+        value={activeTab}
+        onValueChange={(v) => setActiveTab(v as "stacks" | "presets")}
+        items={[
+          {
+            id: "stacks",
+            label: (
+              <span className="inline-flex items-center gap-1.5">
+                <span>My Stacks</span>
+                {runningCount > 0 ? <StatusDot status="active" /> : null}
+              </span>
+            ),
+            count: savedStacks.length,
+          },
+          {
+            id: "presets",
+            label: "Preset Library",
+            count: presets.length,
+          },
+        ]}
+      />
 
-        {/* Tab 1: Multi-Stack Master-Detail Studio */}
-        <TabsContent value="stacks">
-          {savedStacks.length === 0 ? (
-            <EmptyState
-              icon={<StackIcon className="size-6" />}
-              title="No saved stacks yet"
-              description="Create a multi-tunnel stack from scratch, auto-detect a local project folder, link an existing telpora.toml, or pick a curated template from the Preset Library."
-              action={
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  <Button size="sm" onClick={() => setActiveTab("presets")}>
-                    <BookmarkSimpleIcon className="size-4" />
-                    Browse Presets
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => void handleAutoDetectFolder()}
-                  >
-                    <FolderOpenIcon className="size-4" />
-                    Auto-Detect Folder
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => void handleCreateBlankStack()}
-                  >
-                    <PlusIcon className="size-4" />
-                    New Blank Stack
-                  </Button>
-                </div>
-              }
-            />
-          ) : (
-            <div className="grid gap-4 lg:grid-cols-[276px_minmax(0,1fr)]">
-              {/* Left Stack Rail */}
-              <div className="space-y-2">
+      {activeTab === "stacks" ? (
+        savedStacks.length === 0 ? (
+          <EmptyState
+            illustration={<FeatureIllustration name="stacks" size="lg" />}
+            title="No saved stacks yet"
+            description="Create a multi-tunnel stack from scratch, auto-detect a local project folder, link an existing telpora.toml, or pick a curated template."
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button size="sm" onClick={() => setActiveTab("presets")}>
+                  <BookmarkSimpleIcon size={14} />
+                  Browse Presets
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleAutoDetectFolder()}
+                >
+                  <FolderOpenIcon size={14} />
+                  Auto-Detect Folder
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleCreateBlankStack()}
+                >
+                  <PlusIcon size={14} />
+                  New Blank Stack
+                </Button>
+              </div>
+            }
+          />
+        ) : (
+          <div className="grid gap-5 lg:grid-cols-[288px_minmax(0,1fr)] lg:items-start">
+            {/* Left Stack Rail */}
+            <SectionCard flush title="Saved Stacks" className="lg:sticky lg:top-6">
+              <ResourceList contained={false}>
                 {savedStacks.map((stack) => {
                   const running = runningByStackId.get(stack.id);
                   const isSelected = stack.id === selectedStack?.id;
@@ -515,231 +542,217 @@ export function StacksPage({
                     (stack.toml.match(/^\s*\[tunnels\.[A-Za-z0-9_-]+\]/gm) ?? []).length;
 
                   return (
-                    <div
+                    <ResourceRow
                       key={stack.id}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => setSelectedId(stack.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setSelectedId(stack.id);
-                        }
-                      }}
-                      className={
-                        isSelected
-                          ? "group flex cursor-pointer items-center justify-between gap-2 rounded-2xl border border-brand-accent/60 bg-card px-3.5 py-3 shadow-xs transition-colors"
-                          : "group flex cursor-pointer items-center justify-between gap-2 rounded-2xl border border-border/60 bg-card/60 px-3.5 py-3 transition-colors hover:border-border hover:bg-card"
+                      active={isSelected}
+                      onClick={() => requestSelectStack(stack.id)}
+                      className="[&>div]:px-3.5 [&>div]:py-3"
+                      title={
+                        <span className="flex min-w-0 items-center gap-2 text-[13px] font-semibold">
+                          <StatusDot status={running ? "active" : "inactive"} />
+                          <span className="truncate">{stack.name}</span>
+                        </span>
                       }
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={
-                              running
-                                ? "size-2 shrink-0 rounded-full bg-emerald-500"
-                                : "size-2 shrink-0 rounded-full bg-muted-foreground/30"
-                            }
-                          />
-                          <span className="truncate text-[13px] font-semibold text-foreground">
-                            {stack.name}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                          <span className="font-mono tabular-nums">
+                      subtitle={
+                        <span className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                          <span className="tabular-nums">
                             {serviceCount} svc{serviceCount === 1 ? "" : "s"}
                           </span>
                           <span>·</span>
-                          <span className="truncate">
-                            {stack.file_path ? "linked" : "saved"}
-                          </span>
-                          {stack.profile && (
+                          <span>{stack.file_path ? "linked" : "saved"}</span>
+                          {stack.profile ? (
                             <>
                               <span>·</span>
-                              <span className="truncate font-mono">{stack.profile}</span>
+                              <span className="truncate">{stack.profile}</span>
                             </>
+                          ) : null}
+                        </span>
+                      }
+                      actions={
+                        <Button
+                          size="icon-xs"
+                          variant={running ? "destructive" : "secondary"}
+                          disabled={isBusy}
+                          title={running ? "Stop stack" : "Start stack"}
+                          onClick={() => {
+                            if (running) {
+                              void handleStopStack(stack);
+                            } else {
+                              void handleStartStack(stack);
+                            }
+                          }}
+                        >
+                          {running ? (
+                            <StopIcon size={13} weight="fill" />
+                          ) : (
+                            <PlayIcon size={13} weight="fill" />
                           )}
-                        </div>
-                      </div>
-
-                      <Button
-                        size="icon-xs"
-                        variant={running ? "destructive" : "secondary"}
-                        disabled={isBusy}
-                        title={running ? "Stop stack" : "Start stack"}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (running) {
-                            void handleStopStack(stack);
-                          } else {
-                            void handleStartStack(stack);
-                          }
-                        }}
-                      >
-                        {running ? (
-                          <StopIcon className="size-3.5" weight="fill" />
-                        ) : (
-                          <PlayIcon className="size-3.5" weight="fill" />
-                        )}
-                      </Button>
-                    </div>
+                        </Button>
+                      }
+                    />
                   );
                 })}
-              </div>
+              </ResourceList>
+            </SectionCard>
 
-              {/* Right Studio Editor */}
-              {selectedStack && (
-                <div className="min-w-0 space-y-4">
-                  {/* Stack Header & Controls */}
-                  <Card className="border-border/60 bg-card shadow-none">
-                    <CardContent className="space-y-4 p-4">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h2 className="truncate text-base font-semibold tracking-tight text-foreground">
-                              {draftName || selectedStack.name}
-                            </h2>
-                            <StatusBadge
-                              status={selectedRunning ? "active" : "inactive"}
-                              label={selectedRunning ? "Running" : "Stopped"}
-                            />
-                            {dirty && (
-                              <Badge variant="outline" className="text-[10px]">
-                                Unsaved changes
-                              </Badge>
-                            )}
-                          </div>
-                          {draftFilePath && (
-                            <p className="flex items-center gap-1.5 truncate font-mono text-[11px] text-muted-foreground">
-                              <FileCodeIcon className="size-3.5 shrink-0" />
-                              {draftFilePath}
-                            </p>
-                          )}
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {selectedRunning ? (
-                            <>
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                onClick={() => onInspectStack(selectedRunning.scope_key)}
-                              >
-                                <MagnifyingGlassIcon className="size-3.5" />
-                                Inspect Stack
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                onClick={() => void handleCopyEnv(selectedStack)}
-                              >
-                                <CopyIcon className="size-3.5" />
-                                Copy .env
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant="destructive"
-                                disabled={busyStackId === selectedStack.id}
-                                onClick={() => void handleStopStack(selectedStack)}
-                              >
-                                <StopIcon className="size-3.5" weight="fill" />
-                                Stop
-                              </Button>
-                            </>
-                          ) : (
-                            <Button
-                              size="xs"
-                              disabled={busyStackId === selectedStack.id}
-                              onClick={() => void handleStartStack(selectedStack)}
-                            >
-                              <PlayIcon className="size-3.5" weight="fill" />
-                              {busyStackId === selectedStack.id ? "Starting…" : "Start Stack"}
-                            </Button>
-                          )}
-
+            {/* Right Studio Editor */}
+            {selectedStack ? (
+              <div className="min-w-0 space-y-4">
+                <SectionCard
+                  title={draftName || selectedStack.name}
+                  description={
+                    draftFilePath ? (
+                      <span className="flex items-center gap-1.5 font-mono text-[11.5px]">
+                        <FileCodeIcon size={13} className="shrink-0" />
+                        <span className="truncate">{draftFilePath}</span>
+                      </span>
+                    ) : (
+                      draftDescription || "Saved local stack configuration"
+                    )
+                  }
+                  badge={
+                    <div className="flex items-center gap-1.5">
+                      <StatusBadge
+                        status={selectedRunning ? "active" : "inactive"}
+                        label={selectedRunning ? "Running" : "Stopped"}
+                      />
+                      {dirty ? (
+                        <Badge variant="outline" className="text-[10.5px]">
+                          Unsaved
+                        </Badge>
+                      ) : null}
+                    </div>
+                  }
+                  actions={
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {selectedRunning ? (
+                        <>
                           <Button
                             size="xs"
                             variant="outline"
-                            disabled={saving || !dirty}
-                            onClick={() => void handleSaveCurrent(Boolean(draftFilePath))}
+                            onClick={() => onInspectStack(selectedRunning.scope_key)}
                           >
-                            <FloppyDiskIcon className="size-3.5" />
-                            {saving ? "Saving…" : "Save"}
+                            <MagnifyingGlassIcon size={13} />
+                            Inspect
                           </Button>
-
                           <Button
                             size="xs"
-                            variant="ghost"
-                            title="Save as reusable preset"
-                            onClick={() => {
-                              setEditingPreset(null);
-                              setPresetSeed({
-                                name: draftName,
-                                description: draftDescription,
-                                toml: draftToml,
-                                category: "custom",
-                              });
-                              setPresetModalOpen(true);
-                            }}
+                            variant="outline"
+                            onClick={() => void handleCopyEnv(selectedStack)}
                           >
-                            <BookmarkSimpleIcon className="size-3.5" />
-                            Save as Preset
+                            <CopyIcon size={13} />
+                            Copy .env
                           </Button>
-
                           <Button
-                            size="icon-xs"
-                            variant="ghost"
-                            title="Delete stack"
-                            onClick={() => setDeleteTarget(selectedStack)}
+                            size="xs"
+                            variant="destructive"
+                            disabled={busyStackId === selectedStack.id}
+                            onClick={() => void handleStopStack(selectedStack)}
                           >
-                            <TrashIcon className="size-3.5 text-destructive" />
+                            <StopIcon size={13} weight="fill" />
+                            Stop
                           </Button>
-                        </div>
-                      </div>
-
-                      {/* Live Public URLs Strip when Running */}
-                      {selectedRunning && selectedRunning.public_urls.length > 0 && (
-                        <div className="space-y-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3">
-                          <p className="text-[11px] font-medium text-emerald-500">
-                            Live Public Endpoints ({selectedRunning.public_urls.length})
-                          </p>
-                          <div className="flex flex-wrap gap-2">
-                            {selectedRunning.public_urls.map((url) => (
-                              <div
-                                key={url}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/80 px-2.5 py-1 font-mono text-[11px]"
-                              >
-                                <span className="truncate">{url}</span>
-                                <button
-                                  type="button"
-                                  title="Copy URL"
-                                  onClick={() => {
-                                    void writeClipboardText(url)
-                                      .then(() => toast.success("Copied URL"))
-                                      .catch((err) => toast.error(String(err)));
-                                  }}
-                                  className="text-muted-foreground hover:text-foreground"
-                                >
-                                  <CopyIcon className="size-3" />
-                                </button>
-                                {url.startsWith("http") && (
-                                  <button
-                                    type="button"
-                                    title="Open in browser"
-                                    onClick={() => void openExternalUrl(url)}
-                                    className="text-muted-foreground hover:text-foreground"
-                                  >
-                                    <ArrowSquareOutIcon className="size-3" />
-                                  </button>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
+                        </>
+                      ) : (
+                        <Button
+                          size="xs"
+                          disabled={busyStackId === selectedStack.id}
+                          onClick={() => void handleStartStack(selectedStack)}
+                        >
+                          <PlayIcon size={13} weight="fill" />
+                          {busyStackId === selectedStack.id ? "Starting…" : "Start Stack"}
+                        </Button>
                       )}
 
-                      {/* Stack Metadata Row */}
-                      <div className="grid gap-3 sm:grid-cols-3">
+                      {dirty ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => hydrateDraftFromStack(selectedStack)}
+                        >
+                          <ArrowCounterClockwiseIcon size={13} />
+                          Discard
+                        </Button>
+                      ) : null}
+
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={saving || !dirty}
+                        onClick={() => void handleSaveCurrent(Boolean(draftFilePath))}
+                      >
+                        <FloppyDiskIcon size={13} />
+                        {saving ? "Saving…" : "Save"}
+                      </Button>
+
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        title="Save as reusable preset"
+                        onClick={() => {
+                          setEditingPreset(null);
+                          setPresetSeed({
+                            name: draftName,
+                            description: draftDescription,
+                            toml: draftToml,
+                            category: "custom",
+                          });
+                          setPresetModalOpen(true);
+                        }}
+                      >
+                        <BookmarkSimpleIcon size={13} />
+                        Preset
+                      </Button>
+
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        title="Delete stack"
+                        className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
+                        onClick={() => setDeleteTarget(selectedStack)}
+                      >
+                        <TrashIcon size={14} />
+                      </Button>
+                    </div>
+                  }
+                >
+                  <div className="space-y-4">
+                    {/* Live Public URLs Strip when Running */}
+                    {selectedRunning && selectedRunning.public_urls.length > 0 ? (
+                      <div className="space-y-2 rounded-xl bg-success-soft p-3.5">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-success">
+                          <StatusDot status="active" pulse />
+                          <span>
+                            Live Public Endpoints ({selectedRunning.public_urls.length})
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {selectedRunning.public_urls.map((url) => (
+                            <div
+                              key={url}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-card px-2.5 py-1 font-mono text-[11px] text-text-heading"
+                            >
+                              <span className="truncate">{url}</span>
+                              <CopyButton value={url} size="icon-xs" />
+                              {url.startsWith("http") ? (
+                                <button
+                                  type="button"
+                                  title="Open in browser"
+                                  onClick={() => void openExternalUrl(url)}
+                                  className="text-text-muted transition-colors hover:text-foreground"
+                                >
+                                  <ArrowSquareOutIcon size={13} />
+                                </button>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {/* Collapsible Stack Metadata & Profile */}
+                    <Disclosure summary="Stack metadata & pinned profile">
+                      <div className="grid gap-3 pt-1 sm:grid-cols-3">
                         <TextInput
                           label="Stack Name"
                           value={draftName}
@@ -769,70 +782,56 @@ export function StacksPage({
                           options={profileOptions}
                         />
                       </div>
-                    </CardContent>
-                  </Card>
-
-                  {/* Editor Mode Bar + Health Check + AI Copilot */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="inline-flex items-center rounded-full border border-border/60 bg-muted/70 p-0.5">
-                      <button
-                        type="button"
-                        onClick={() => setEditorMode("visual")}
-                        className={
-                          editorMode === "visual"
-                            ? "inline-flex items-center gap-1.5 rounded-full bg-card px-3 py-1 text-xs font-medium text-foreground shadow-xs"
-                            : "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-                        }
-                      >
-                        <SquaresFourIcon className="size-3.5" />
-                        Visual Services
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditorMode("toml")}
-                        className={
-                          editorMode === "toml"
-                            ? "inline-flex items-center gap-1.5 rounded-full bg-card px-3 py-1 text-xs font-medium text-foreground shadow-xs"
-                            : "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-                        }
-                      >
-                        <CodeIcon className="size-3.5" />
-                        TOML Code
-                      </button>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={checkingHealth}
-                        onClick={() => void handleProbeHealth(selectedStack.id)}
-                      >
-                        <HeartbeatIcon
-                          className={checkingHealth ? "size-3.5 animate-pulse" : "size-3.5"}
-                        />
-                        Check Local Ports
-                      </Button>
-                      {aiConfig?.enabled && (
-                        <Button size="xs" variant="outline" onClick={() => setAiOpen(true)}>
-                          <SparkleIcon className="size-3.5" />
-                          Generate with AI
-                        </Button>
-                      )}
-                    </div>
+                    </Disclosure>
                   </div>
+                </SectionCard>
 
-                  {parseError && <AlertBanner variant="destructive" title={parseError} />}
+                {/* Editor Mode Bar + Health Check + AI Copilot */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <SegmentedControl<"visual" | "toml">
+                    size="sm"
+                    ariaLabel="Stack editor mode"
+                    value={editorMode}
+                    onValueChange={setEditorMode}
+                    options={[
+                      { value: "visual", label: "Visual Services", icon: <SquaresFourIcon /> },
+                      { value: "toml", label: "TOML Code", icon: <CodeIcon /> },
+                    ]}
+                  />
 
-                  {editorMode === "visual" && parsed ? (
-                    <StackVisualEditor
-                      config={parsed}
-                      health={health}
-                      onChange={(next) => void handleVisualChange(next)}
-                    />
-                  ) : (
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={checkingHealth}
+                      onClick={() => void handleProbeHealth(selectedStack.id)}
+                    >
+                      <HeartbeatIcon
+                        size={14}
+                        className={checkingHealth ? "animate-pulse" : undefined}
+                      />
+                      Check Local Ports
+                    </Button>
+                    {aiConfig?.enabled ? (
+                      <Button size="xs" variant="outline" onClick={() => setAiOpen(true)}>
+                        <SparkleIcon size={14} weight="duotone" />
+                        Generate with AI
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {parseError ? <AlertBanner variant="destructive" title={parseError} /> : null}
+
+                {editorMode === "visual" && parsed ? (
+                  <StackVisualEditor
+                    config={parsed}
+                    health={health}
+                    onChange={(next) => void handleVisualChange(next)}
+                  />
+                ) : (
+                  <SectionCard title="telpora.toml">
                     <CodeInput
-                      label="telpora.toml"
                       language="toml"
                       value={draftToml}
                       onChange={handleTomlChange}
@@ -840,50 +839,47 @@ export function StacksPage({
                       minHeight="300px"
                       maxHeight="520px"
                     />
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </TabsContent>
-
-        {/* Tab 2: 3-Tier Preset Library */}
-        <TabsContent value="presets">
-          <PresetLibrary
-            presets={presets}
-            refreshing={refreshingPresets}
-            onRefresh={() => {
-              setRefreshingPresets(true);
-              onRefreshPresets(true);
-              setTimeout(() => setRefreshingPresets(false), 500);
-            }}
-            onUsePreset={(preset) => void handleUsePreset(preset)}
-            onCreatePreset={() => {
-              setEditingPreset(null);
-              setPresetSeed(null);
-              setPresetModalOpen(true);
-            }}
-            onDuplicatePreset={(preset) => {
-              setEditingPreset(null);
-              setPresetSeed({
-                slug: `${preset.slug}-custom`,
-                name: `${preset.name} (Copy)`,
-                description: preset.description,
-                category: preset.category,
-                tags: preset.tags,
-                toml: preset.toml,
-              });
-              setPresetModalOpen(true);
-            }}
-            onEditPreset={(preset) => {
-              setEditingPreset(preset);
-              setPresetSeed(null);
-              setPresetModalOpen(true);
-            }}
-            onDeletePreset={(preset) => void handleDeletePreset(preset)}
-          />
-        </TabsContent>
-      </Tabs>
+                  </SectionCard>
+                )}
+              </div>
+            ) : null}
+          </div>
+        )
+      ) : (
+        <PresetLibrary
+          presets={presets}
+          refreshing={refreshingPresets}
+          onRefresh={() => {
+            setRefreshingPresets(true);
+            onRefreshPresets(true);
+            setTimeout(() => setRefreshingPresets(false), 500);
+          }}
+          onUsePreset={(preset) => void handleUsePreset(preset)}
+          onCreatePreset={() => {
+            setEditingPreset(null);
+            setPresetSeed(null);
+            setPresetModalOpen(true);
+          }}
+          onDuplicatePreset={(preset) => {
+            setEditingPreset(null);
+            setPresetSeed({
+              slug: `${preset.slug}-custom`,
+              name: `${preset.name} (Copy)`,
+              description: preset.description,
+              category: preset.category,
+              tags: preset.tags,
+              toml: preset.toml,
+            });
+            setPresetModalOpen(true);
+          }}
+          onEditPreset={(preset) => {
+            setEditingPreset(preset);
+            setPresetSeed(null);
+            setPresetModalOpen(true);
+          }}
+          onDeletePreset={(preset) => void handleDeletePreset(preset)}
+        />
+      )}
 
       <SavePresetModal
         open={presetModalOpen}
@@ -893,6 +889,24 @@ export function StacksPage({
         editing={editingPreset}
         initialDraft={presetSeed}
         onSaved={() => onRefreshPresets(true)}
+      />
+
+      {/* Unsaved draft switch guard */}
+      <ConfirmDialog
+        open={pendingSelectId !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingSelectId(null);
+        }}
+        title="Discard unsaved stack changes?"
+        description="You have unsaved edits in the current stack. Switching stacks will discard those edits."
+        confirmLabel="Discard & Switch"
+        variant="destructive"
+        onConfirm={() => {
+          const next = pendingSelectId;
+          setPendingSelectId(null);
+          setDirty(false);
+          if (next) setSelectedId(next);
+        }}
       />
 
       <ConfirmDialog
@@ -926,27 +940,25 @@ export function StacksPage({
         open={aiOpen}
         onOpenChange={setAiOpen}
         title="Generate telpora.toml with AI"
-        description="Uses your configured BYOK AI provider to draft a multi-tunnel stack."
-      >
-        <div className="space-y-4">
-          <TextInput
-            label="What should this stack expose?"
-            value={aiPrompt}
-            onChange={setAiPrompt}
-            placeholder="Next.js on 3000 with CORS + Laravel API on 8000"
-          />
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setAiOpen(false)}>
+        description="Uses your configured AI provider to draft a multi-tunnel stack."
+        footer={
+          <div className="flex w-full justify-end gap-2">
+            <Button variant="ghost" size="sm" onClick={() => setAiOpen(false)}>
               Cancel
             </Button>
-            <Button disabled={aiBusy} onClick={() => void handleAiGenerate()}>
-              <ArrowsClockwiseIcon
-                className={aiBusy ? "size-4 animate-spin" : "hidden"}
-              />
+            <Button size="sm" disabled={aiBusy} onClick={() => void handleAiGenerate()}>
+              {aiBusy ? <ArrowsClockwiseIcon size={14} className="animate-spin" /> : null}
               {aiBusy ? "Generating…" : "Generate TOML"}
             </Button>
           </div>
-        </div>
+        }
+      >
+        <TextInput
+          label="What should this stack expose?"
+          value={aiPrompt}
+          onChange={setAiPrompt}
+          placeholder="Next.js on 3000 with CORS + Laravel API on 8000"
+        />
       </Modal>
     </div>
   );

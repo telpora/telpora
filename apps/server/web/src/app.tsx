@@ -15,6 +15,8 @@ import {
 import {
   AlertBanner,
   AppShell,
+  AuthCardShell,
+  Badge,
   Button,
   type NavSection,
   TelporaMark,
@@ -65,6 +67,11 @@ function routeFromPath(pathname: string): RouteId {
   return "tunnels";
 }
 
+function ownerInitials(email: string): string {
+  const local = email.split("@")[0] ?? "O";
+  return local.slice(0, 2).toUpperCase();
+}
+
 export function App() {
   const [theme, setTheme] = React.useState<"light" | "dark">(() => {
     const saved = window.localStorage.getItem("telpora-theme");
@@ -78,6 +85,8 @@ export function App() {
   const [booting, setBooting] = React.useState(true);
   const [retrying, setRetrying] = React.useState(false);
   const [statusError, setStatusError] = React.useState<string | null>(null);
+
+  const toggleTheme = () => setTheme((t) => (t === "dark" ? "light" : "dark"));
 
   React.useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -150,8 +159,11 @@ export function App() {
 
   if (booting) {
     return (
-      <div className="flex h-screen items-center justify-center bg-background text-sm text-muted-foreground">
-        Loading Telpora Server...
+      <div className="flex h-screen flex-col items-center justify-center gap-4 bg-background text-foreground">
+        <TelporaMark variant="full" className="size-10 animate-pulse" />
+        <p className="text-xs font-medium text-text-secondary">
+          Connecting to Telpora Server…
+        </p>
       </div>
     );
   }
@@ -159,22 +171,19 @@ export function App() {
   if (!status) {
     return (
       <TooltipProvider>
-        <div className="flex min-h-screen items-center justify-center bg-background p-6">
-          <div className="w-full max-w-md space-y-6 rounded-3xl border border-border bg-card p-8">
-            <div className="flex flex-col items-center gap-3 text-center">
-              <TelporaMark variant="full" className="size-12" />
-              <div className="space-y-1">
-                <h1 className="text-xl font-semibold tracking-tight">
-                  Cannot reach Telpora server
-                </h1>
-                <p className="text-sm text-muted-foreground">
-                  Start <code className="font-mono text-xs text-foreground">telpora-server</code>{" "}
-                  on <code className="font-mono text-xs text-foreground">127.0.0.1:8080</code>{" "}
-                  and retry to load the control panel.
-                </p>
-              </div>
-            </div>
-
+        <AuthCardShell
+          title="Cannot reach Telpora server"
+          description={
+            <>
+              Start <code className="font-mono text-text-heading">telpora-server</code> on{" "}
+              <code className="font-mono text-text-heading">127.0.0.1:8080</code> and retry to load the personal control panel.
+            </>
+          }
+          badge="Offline"
+          theme={theme}
+          onToggleTheme={toggleTheme}
+        >
+          <div className="space-y-4">
             {statusError ? (
               <AlertBanner variant="destructive" title={statusError} />
             ) : null}
@@ -188,10 +197,10 @@ export function App() {
                 size={16}
                 className={retrying ? "animate-spin" : undefined}
               />
-              {retrying ? "Reconnecting..." : "Retry connection"}
+              {retrying ? "Reconnecting…" : "Retry connection"}
             </Button>
           </div>
-        </div>
+        </AuthCardShell>
         <Toaster theme={theme} richColors position="bottom-right" />
       </TooltipProvider>
     );
@@ -202,6 +211,8 @@ export function App() {
       <TooltipProvider>
         <SetupPage
           baseDomain={baseDomain}
+          theme={theme}
+          onToggleTheme={toggleTheme}
           onComplete={(createdOwner) => {
             setStatus({ ...status, initialized: true });
             setOwner(createdOwner);
@@ -215,7 +226,12 @@ export function App() {
   if (!owner) {
     return (
       <TooltipProvider>
-        <LoginPage baseDomain={baseDomain} onLogin={setOwner} />
+        <LoginPage
+          baseDomain={baseDomain}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onLogin={setOwner}
+        />
         <Toaster theme={theme} richColors position="bottom-right" />
       </TooltipProvider>
     );
@@ -227,6 +243,8 @@ export function App() {
         <OAuthAuthorizePage
           baseDomain={baseDomain}
           ownerEmail={owner.email}
+          theme={theme}
+          onToggleTheme={toggleTheme}
           onCancel={() => navigate("tunnels")}
         />
         <Toaster theme={theme} richColors position="bottom-right" />
@@ -316,7 +334,7 @@ export function App() {
   const page = (() => {
     switch (route) {
       case "tunnels":
-        return <TunnelsPage />;
+        return <TunnelsPage baseDomain={baseDomain} />;
       case "subdomains":
         return <SubdomainsPage baseDomain={baseDomain} />;
       case "domains":
@@ -343,31 +361,57 @@ export function App() {
   return (
     <TooltipProvider>
       <AppShell
-        navigation={navigation}
-        theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-        sidebarFooter={
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="truncate text-xs font-medium text-foreground">
-                {owner.email}
-              </div>
-              <div className="truncate font-mono text-[11px] text-muted-foreground">
-                {baseDomain}
-              </div>
+        brandSlot={
+          <div className="flex items-center gap-2 overflow-hidden">
+            <TelporaMark />
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-[15px] font-semibold tracking-tight lowercase">
+                telpora
+              </span>
+              <Badge variant="secondary" className="shrink-0 text-[10px] font-medium">
+                Server
+              </Badge>
             </div>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label="Sign out"
-              onClick={() => void handleLogout()}
-            >
-              <SignOutIcon size={16} />
-            </Button>
           </div>
         }
+        navigation={navigation}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        sidebarFooter={(collapsed) => (
+          <div
+            className={`flex items-center ${
+              collapsed ? "justify-center" : "justify-between gap-2.5"
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-brand-accent-soft text-xs font-semibold text-foreground dark:text-brand-accent">
+                {ownerInitials(owner.email)}
+              </span>
+              {!collapsed ? (
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-medium text-text-heading">
+                    {owner.email}
+                  </div>
+                  <div className="truncate font-mono text-[11px] text-text-muted">
+                    {baseDomain}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+            {!collapsed ? (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Sign out"
+                onClick={() => void handleLogout()}
+              >
+                <SignOutIcon size={16} />
+              </Button>
+            ) : null}
+          </div>
+        )}
       >
-        <div className="mx-auto max-w-5xl pt-2">{page}</div>
+        <div className="mx-auto max-w-[1280px] space-y-6 py-1">{page}</div>
       </AppShell>
       <Toaster theme={theme} richColors position="bottom-right" />
     </TooltipProvider>

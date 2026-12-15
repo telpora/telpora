@@ -12,8 +12,8 @@ import { cn } from "../lib/cn";
 const SIZE_CLASS = {
   sm: "sm:max-w-sm",
   md: "sm:max-w-md",
-  lg: "sm:max-w-lg",
-  xl: "sm:max-w-xl",
+  lg: "sm:max-w-xl",
+  xl: "sm:max-w-2xl",
 } as const;
 
 export interface SheetProps {
@@ -26,6 +26,7 @@ export interface SheetProps {
   size?: keyof typeof SIZE_CLASS;
   showCloseButton?: boolean;
   className?: string;
+  bodyClassName?: string;
   children: React.ReactNode;
 }
 
@@ -39,6 +40,7 @@ export function Sheet({
   size = "md",
   showCloseButton = true,
   className,
+  bodyClassName,
   children,
 }: SheetProps) {
   const isHorizontal = side === "left" || side === "right";
@@ -58,7 +60,9 @@ export function Sheet({
             ) : null}
           </SheetHeader>
         ) : null}
-        <div className="flex-1 overflow-y-auto px-6">{children}</div>
+        <div className={cn("flex-1 overflow-y-auto px-6 py-5", bodyClassName)}>
+          {children}
+        </div>
         {footer ? <SheetFooter>{footer}</SheetFooter> : null}
       </SheetContent>
     </SheetRoot>

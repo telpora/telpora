@@ -7,13 +7,17 @@ import {
 } from "@phosphor-icons/react";
 import type { ProjectConfig, ProjectTunnelConfig, TargetHealth } from "@telpora/shared";
 import {
-  Badge,
   Button,
-  Card,
-  CardContent,
-  NumberInput,
+  Input,
+  InputGroup,
+  InputGroupActions,
+  PortInput,
+  ProtocolBadge,
+  SectionCard,
   SelectInput,
-  SwitchInput,
+  SettingRow,
+  StatusBadge,
+  Switch,
   TextInput,
 } from "@telpora/ui";
 import { pickFolderDialog } from "../../lib/ipc";
@@ -115,67 +119,53 @@ export function StackVisualEditor({ config, health, onChange }: StackVisualEdito
   };
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       {entries.map(([key, svc]) => {
         const mode: "http" | "static" | "tcp" =
           svc.kind === "tcp" ? "tcp" : isStaticLike(svc) ? "static" : "http";
         const probe = health.find((h) => h.key === key);
 
         return (
-          <Card key={key} className="border-border/60 bg-card/80 shadow-none">
-            <CardContent className="space-y-3 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <div className="flex size-8 items-center justify-center rounded-lg bg-foreground/[0.06] text-foreground">
-                    {mode === "tcp" ? (
-                      <HardDrivesIcon size={16} weight="duotone" />
-                    ) : mode === "static" ? (
-                      <FolderOpenIcon size={16} weight="duotone" />
-                    ) : (
-                      <GlobeIcon size={16} weight="duotone" />
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs font-semibold text-foreground">
-                      tunnels.{key}
-                    </span>
-                    <Badge variant="outline" className="text-[10px] uppercase">
-                      {mode}
-                    </Badge>
-                    {probe && (
-                      <span
-                        title={probe.detail}
-                        className={
-                          probe.reachable
-                            ? "inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-500"
-                            : "inline-flex items-center gap-1.5 rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-500"
-                        }
-                      >
-                        <span
-                          className={
-                            probe.reachable
-                              ? "size-1.5 rounded-full bg-emerald-500"
-                              : "size-1.5 rounded-full bg-amber-500"
-                          }
-                        />
-                        {probe.reachable ? "Listening" : "Offline"}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {entries.length > 1 && (
-                  <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    title={`Remove ${key}`}
-                    onClick={() => removeService(key)}
-                  >
-                    <TrashIcon className="size-3.5 text-destructive" />
-                  </Button>
-                )}
+          <SectionCard
+            key={key}
+            icon={
+              mode === "tcp" ? (
+                <HardDrivesIcon weight="duotone" />
+              ) : mode === "static" ? (
+                <FolderOpenIcon weight="duotone" />
+              ) : (
+                <GlobeIcon weight="duotone" />
+              )
+            }
+            title={<span className="font-mono text-[13.5px]">{key}</span>}
+            badge={
+              <div className="flex items-center gap-1.5">
+                <ProtocolBadge protocol={mode} />
+                {probe ? (
+                  <span title={probe.detail}>
+                    <StatusBadge
+                      status={probe.reachable ? "active" : "warning"}
+                      label={probe.reachable ? "Listening" : "Offline"}
+                    />
+                  </span>
+                ) : null}
               </div>
-
+            }
+            actions={
+              entries.length > 1 ? (
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  title={`Remove ${key}`}
+                  className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
+                  onClick={() => removeService(key)}
+                >
+                  <TrashIcon size={14} />
+                </Button>
+              ) : undefined
+            }
+          >
+            <div className="space-y-4">
               <div className="grid gap-3 sm:grid-cols-3">
                 <TextInput
                   label="Service Key"
@@ -219,42 +209,47 @@ export function StackVisualEditor({ config, health, onChange }: StackVisualEdito
                   ]}
                 />
 
-                <div className="flex items-end gap-1.5">
-                  <div className="min-w-0 flex-1">
-                    <TextInput
-                      label={mode === "static" ? "Folder Path" : "Local Target"}
-                      value={svc.target}
-                      onChange={(v) => updateService(key, { target: v })}
-                      placeholder={
-                        mode === "tcp"
-                          ? "127.0.0.1:5432"
-                          : mode === "static"
-                            ? "./dist"
-                            : "3000"
-                      }
-                    />
+                {mode === "static" ? (
+                  <div className="space-y-1.5">
+                    <label className="text-[13px] font-medium text-text-title">Folder Path</label>
+                    <InputGroup>
+                      <Input
+                        type="text"
+                        value={svc.target}
+                        onChange={(e) => updateService(key, { target: e.target.value })}
+                        placeholder="./dist"
+                        className="font-mono text-[13px]"
+                      />
+                      <InputGroupActions>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="icon-xs"
+                          title="Browse folder"
+                          onClick={() =>
+                            void pickFolderDialog("Choose static folder").then((dir) => {
+                              if (dir) updateService(key, { target: dir });
+                            })
+                          }
+                        >
+                          <FolderOpenIcon className="size-3.5" />
+                        </Button>
+                      </InputGroupActions>
+                    </InputGroup>
                   </div>
-                  {mode === "static" && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="icon"
-                      title="Browse folder"
-                      onClick={() =>
-                        void pickFolderDialog("Choose static folder").then((dir) => {
-                          if (dir) updateService(key, { target: dir });
-                        })
-                      }
-                    >
-                      <FolderOpenIcon className="size-4" />
-                    </Button>
-                  )}
-                </div>
+                ) : (
+                  <TextInput
+                    label="Local Target"
+                    value={svc.target}
+                    onChange={(v) => updateService(key, { target: v })}
+                    placeholder={mode === "tcp" ? "127.0.0.1:5432" : "3000"}
+                  />
+                )}
               </div>
 
               <div className="grid gap-3 sm:grid-cols-2">
                 {mode === "tcp" ? (
-                  <NumberInput
+                  <PortInput
                     label="Requested Remote Port"
                     optional
                     value={svc.port ?? ""}
@@ -285,38 +280,50 @@ export function StackVisualEditor({ config, health, onChange }: StackVisualEdito
                 />
               </div>
 
-              {mode !== "tcp" && (
-                <div className="flex flex-wrap items-center gap-5 pt-0.5">
-                  <SwitchInput
-                    label="Enable CORS preflight"
-                    checked={svc.prevent_cors}
-                    onChange={(v) => updateService(key, { prevent_cors: v })}
+              {mode !== "tcp" ? (
+                <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
+                  <SettingRow
+                    title="Permissive CORS preflight"
+                    description="Inject Access-Control-Allow-Origin headers for local frontend testing."
+                    control={
+                      <Switch
+                        size="sm"
+                        checked={svc.prevent_cors}
+                        onCheckedChange={(v) => updateService(key, { prevent_cors: v })}
+                      />
+                    }
                   />
-                  {mode === "static" && (
-                    <SwitchInput
-                      label="SPA index.html fallback"
-                      checked={svc.spa}
-                      onChange={(v) => updateService(key, { spa: v })}
+                  {mode === "static" ? (
+                    <SettingRow
+                      title="SPA index.html fallback"
+                      description="Route unknown paths back to index.html for client-side routers."
+                      control={
+                        <Switch
+                          size="sm"
+                          checked={svc.spa}
+                          onCheckedChange={(v) => updateService(key, { spa: v })}
+                        />
+                      }
                     />
-                  )}
+                  ) : null}
                 </div>
-              )}
-            </CardContent>
-          </Card>
+              ) : null}
+            </div>
+          </SectionCard>
         );
       })}
 
       <div className="flex flex-wrap items-center gap-2 pt-1">
         <Button size="xs" variant="outline" onClick={() => addService("http")}>
-          <PlusIcon className="size-3.5" />
+          <PlusIcon size={13} />
           Add HTTP Service
         </Button>
         <Button size="xs" variant="outline" onClick={() => addService("static")}>
-          <FolderOpenIcon className="size-3.5" />
+          <FolderOpenIcon size={13} />
           Add Static Folder
         </Button>
         <Button size="xs" variant="outline" onClick={() => addService("tcp")}>
-          <HardDrivesIcon className="size-3.5" />
+          <HardDrivesIcon size={13} />
           Add TCP Service
         </Button>
       </div>

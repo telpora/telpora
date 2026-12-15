@@ -234,13 +234,13 @@ export function CodeInput({
     <div
       style={{ minHeight: computedMinHeight }}
       className={cn(
-        "relative flex flex-col overflow-hidden rounded-xl border border-border/80 bg-background/70 shadow-xs transition-[border-color,box-shadow] focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30 dark:border-white/12 dark:bg-background/50 [&>div]:flex [&>div]:flex-1 [&>div]:flex-col [&_.cm-editor]:flex-1 [&_.cm-editor]:w-full [&_.cm-scroller]:items-stretch! [&_.cm-gutters]:self-stretch! [&_.cm-gutters]:h-auto!",
+        "relative flex flex-col overflow-hidden rounded-xl border border-transparent bg-input transition-[border-color,box-shadow] focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30 [&>div]:flex [&>div]:flex-1 [&>div]:flex-col [&_.cm-editor]:flex-1 [&_.cm-editor]:w-full [&_.cm-scroller]:items-stretch! [&_.cm-gutters]:self-stretch! [&_.cm-gutters]:h-auto!",
         resolvedError && "border-destructive",
         className,
       )}
     >
       {language ? (
-        <span className="pointer-events-none absolute top-2 right-2.5 z-10 rounded-md border border-border/60 bg-card/90 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-muted-foreground backdrop-blur-xs">
+        <span className="pointer-events-none absolute top-2 right-2.5 z-10 rounded-md bg-card/90 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-muted-foreground backdrop-blur-xs">
           {language}
         </span>
       ) : null}

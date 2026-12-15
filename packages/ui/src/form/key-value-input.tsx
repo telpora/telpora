@@ -76,6 +76,7 @@ export function KeyValueInput({
         {value.map((row, idx) => (
           <div key={idx} className="flex items-center gap-2">
             <Input
+              variant="filled"
               value={row.key}
               disabled={isDisabled}
               placeholder={keyPlaceholder}
@@ -83,6 +84,7 @@ export function KeyValueInput({
               onChange={(e) => updateRow(idx, { key: e.target.value })}
             />
             <Input
+              variant="filled"
               value={row.value}
               disabled={isDisabled}
               placeholder={valuePlaceholder}

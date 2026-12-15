@@ -1,18 +1,28 @@
 import * as React from "react";
 import type { CustomDomain } from "@telpora/shared";
-import { CheckCircleIcon, GlobeIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
 import {
-  AlertBanner,
+  CheckCircleIcon,
+  GlobeIcon,
+  PlusIcon,
+  TrashIcon,
+} from "@phosphor-icons/react";
+import {
   Button,
   ConfirmDialog,
   CopyButton,
-  DataTable,
-  type DataTableColumn,
+  DiagnosablePill,
   EmptyState,
   Form,
+  MetricRow,
   Modal,
+  OverviewCard,
   PageHeader,
-  StatusBadge,
+  ResourceList,
+  ResourceListSkeleton,
+  ResourceRow,
+  SearchInput,
+  SectionCard,
+  SplitLayout,
   SubmitButton,
   TextInput,
   toast,
@@ -26,6 +36,8 @@ export interface DomainsPageProps {
 export function DomainsPage({ baseDomain }: DomainsPageProps) {
   const [domains, setDomains] = React.useState<CustomDomain[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [search, setSearch] = React.useState("");
+  const [expandedIds, setExpandedIds] = React.useState<Record<string, boolean>>({});
   const [createOpen, setCreateOpen] = React.useState(false);
   const [host, setHost] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
@@ -92,71 +104,20 @@ export function DomainsPage({ baseDomain }: DomainsPageProps) {
     }
   };
 
-  const columns: DataTableColumn<CustomDomain, unknown>[] = [
-    {
-      accessorKey: "host",
-      header: "Domain",
-      cell: ({ row }) => (
-        <div className="flex items-center gap-1.5 font-mono text-xs">
-          <span className="font-medium">{row.original.host}</span>
-          <CopyButton value={`https://${row.original.host}`} />
-        </div>
-      ),
-    },
-    {
-      id: "status",
-      header: "TLS Status",
-      cell: ({ row }) =>
-        row.original.verified_at ? (
-          <StatusBadge status="active" label="Verified" />
-        ) : (
-          <StatusBadge status="pending" label="Pending DNS" />
-        ),
-    },
-    {
-      accessorKey: "created_at",
-      header: "Added",
-      cell: ({ row }) => (
-        <span className="text-xs text-muted-foreground">
-          {formatTimestamp(row.original.created_at)}
-        </span>
-      ),
-    },
-    {
-      id: "actions",
-      header: "",
-      enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex items-center justify-end gap-1">
-          {!row.original.verified_at ? (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={verifyingId === row.original.id}
-              onClick={() => void handleVerify(row.original)}
-            >
-              <CheckCircleIcon size={15} />
-              Verify
-            </Button>
-          ) : null}
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={`Delete ${row.original.host}`}
-            onClick={() => setDeleteTarget(row.original)}
-          >
-            <TrashIcon size={15} />
-          </Button>
-        </div>
-      ),
-    },
-  ];
+  const verifiedCount = domains.filter((d) => Boolean(d.verified_at)).length;
+  const pendingCount = domains.length - verifiedCount;
+  const filtered = domains.filter((d) =>
+    search.trim() ? d.host.toLowerCase().includes(search.toLowerCase()) : true,
+  );
+
+  const toggleExpand = (id: string) =>
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Custom Domains"
-        description="Connect your own domain with automatic HTTPS."
+        description="Connect your own domains with automatic HTTPS."
         actions={
           <Button size="sm" onClick={() => setCreateOpen(true)}>
             <PlusIcon size={15} />
@@ -165,33 +126,160 @@ export function DomainsPage({ baseDomain }: DomainsPageProps) {
         }
       />
 
-      <AlertBanner
-        variant="info"
-        title="DNS setup"
-        description={`Point a CNAME record for your custom domain to ${baseDomain}, then click Verify to allow TLS issuance.`}
-      />
+      <SplitLayout
+        asideWidth="md"
+        aside={
+          <>
+            <OverviewCard
+              icon={<GlobeIcon weight="duotone" />}
+              title="Domain Status"
+            >
+              <MetricRow
+                icon={<CheckCircleIcon />}
+                iconTone="success"
+                label="Verified"
+                value={verifiedCount}
+              />
+              <MetricRow
+                icon={<GlobeIcon />}
+                iconTone={pendingCount > 0 ? "warning" : "neutral"}
+                label="Pending DNS"
+                value={pendingCount}
+              />
+              <MetricRow label="CNAME Target" value={baseDomain} mono />
+            </OverviewCard>
 
-      <DataTable
-        data={domains}
-        columns={columns}
-        loading={loading}
-        searchable
-        searchPlaceholder="Filter domains..."
-        getRowId={(r) => r.id}
-        emptyState={
-          <EmptyState
-            icon={<GlobeIcon size={22} weight="duotone" />}
-            title="No custom domains"
-            description="Attach a custom domain like `app.example.com` to route traffic through this server."
-            action={
-              <Button size="sm" onClick={() => setCreateOpen(true)}>
-                <PlusIcon size={15} />
-                Add Domain
-              </Button>
-            }
-          />
+            <SectionCard
+              title="DNS Instructions"
+              description="Create a CNAME record pointing your custom hostname to your server base domain, then click Verify."
+            >
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-card-nested px-3 py-2.5 font-mono text-xs">
+                <span className="truncate text-text-heading">{baseDomain}</span>
+                <CopyButton value={baseDomain} />
+              </div>
+            </SectionCard>
+          </>
         }
-      />
+      >
+        {domains.length > 0 ? (
+          <SearchInput
+            value={search}
+            onChange={setSearch}
+            placeholder="Filter custom domains…"
+            wrapperClassName="w-full sm:w-72"
+          />
+        ) : null}
+
+        <SectionCard flush>
+          {loading ? (
+            <div className="p-4">
+              <ResourceListSkeleton rows={3} />
+            </div>
+          ) : (
+            <ResourceList
+              contained={false}
+              emptyState={
+                search.trim() ? (
+                  <EmptyState
+                    filtered
+                    title="No matching domains"
+                    description="Try clearing your search filter."
+                    action={
+                      <Button size="sm" variant="outline" onClick={() => setSearch("")}>
+                        Clear filter
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <EmptyState
+                    illustrationName="domains"
+                    title="No custom domains"
+                    description={
+                      <>
+                        Attach a custom domain like{" "}
+                        <code className="font-mono text-text-heading">app.example.com</code> to
+                        route HTTPS traffic through this server.
+                      </>
+                    }
+                    action={
+                      <Button size="sm" onClick={() => setCreateOpen(true)}>
+                        <PlusIcon size={15} />
+                        Add Domain
+                      </Button>
+                    }
+                  />
+                )
+              }
+            >
+              {filtered.map((domain) => {
+                const verified = Boolean(domain.verified_at);
+                const expanded = !verified || Boolean(expandedIds[domain.id]);
+
+                return (
+                  <ResourceRow
+                    key={domain.id}
+                    leading={<GlobeIcon />}
+                    title={<span className="font-mono text-[13.5px]">{domain.host}</span>}
+                    subtitle={`Added ${formatTimestamp(domain.created_at)}`}
+                    status={
+                      <DiagnosablePill
+                        status={verified ? "active" : "pending"}
+                        label={verified ? "Verified" : "Pending DNS"}
+                        diagnostic={verified ? undefined : true}
+                        expanded={expanded}
+                        onToggle={verified ? undefined : () => toggleExpand(domain.id)}
+                      />
+                    }
+                    actions={
+                      <div className="flex items-center gap-1">
+                        {!verified ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={verifyingId === domain.id}
+                            onClick={() => void handleVerify(domain)}
+                          >
+                            <CheckCircleIcon size={14} />
+                            {verifyingId === domain.id ? "Checking…" : "Verify"}
+                          </Button>
+                        ) : (
+                          <CopyButton value={`https://${domain.host}`} />
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Delete ${domain.host}`}
+                          onClick={() => setDeleteTarget(domain)}
+                        >
+                          <TrashIcon size={15} />
+                        </Button>
+                      </div>
+                    }
+                    expandedContent={
+                      !verified && expanded ? (
+                        <div className="space-y-2">
+                          <p className="text-xs text-text-secondary">
+                            Add this CNAME record at your DNS provider, then click Verify to allow automatic TLS issuance:
+                          </p>
+                          <div className="grid items-center gap-2 rounded-xl bg-card-nested px-3 py-2 text-xs sm:grid-cols-[64px_1fr_auto]">
+                            <span className="font-mono font-semibold text-text-muted">CNAME</span>
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono text-text-heading">
+                              <span>{domain.host}</span>
+                              <span className="text-text-muted">→</span>
+                              <span>{baseDomain}</span>
+                            </div>
+                            <CopyButton value={baseDomain} />
+                          </div>
+                        </div>
+                      ) : undefined
+                    }
+                  />
+                );
+              })}
+            </ResourceList>
+          )}
+        </SectionCard>
+      </SplitLayout>
 
       <Modal
         open={createOpen}
@@ -208,7 +296,7 @@ export function DomainsPage({ baseDomain }: DomainsPageProps) {
             onChange={setHost}
             required
           />
-          <div className="flex justify-end gap-2">
+          <div className="flex justify-end gap-2 pt-2">
             <Button
               type="button"
               variant="outline"
@@ -216,7 +304,7 @@ export function DomainsPage({ baseDomain }: DomainsPageProps) {
             >
               Cancel
             </Button>
-            <SubmitButton loadingLabel="Adding...">Add Domain</SubmitButton>
+            <SubmitButton loadingLabel="Adding…">Add Domain</SubmitButton>
           </div>
         </Form>
       </Modal>

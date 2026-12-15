@@ -67,9 +67,9 @@ export function CommandPalette({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent showCloseButton={false} className="overflow-hidden p-0 sm:max-w-lg">
-        <div className="flex items-center gap-2.5 border-b border-border px-3.5 py-3">
-          <MagnifyingGlassIcon className="size-4 shrink-0 text-muted-foreground" />
+      <DialogContent showCloseButton={false} className="gap-0 overflow-hidden p-0 sm:max-w-lg">
+        <div className="flex items-center gap-2.5 border-b border-border-subtle px-3.5 py-2.5">
+          <MagnifyingGlassIcon className="size-4 shrink-0 text-text-hint" />
           <input
             autoFocus
             type="text"
@@ -77,14 +77,14 @@ export function CommandPalette({
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
-            className="w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
+            className="w-full bg-transparent text-[13px] text-foreground outline-none placeholder:text-text-hint"
           />
-          <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+          <kbd className="rounded-md bg-surface-recessed px-1.5 py-0.5 font-mono text-[10px] text-text-hint">
             ESC
           </kbd>
         </div>
 
-        <div className="max-h-80 overflow-y-auto p-1.5">
+        <div className="max-h-80 overflow-y-auto p-1">
           {filtered.length === 0 ? (
             <p className="px-3 py-8 text-center text-xs text-muted-foreground">{emptyText}</p>
           ) : (
@@ -99,8 +99,8 @@ export function CommandPalette({
                   setQuery("");
                 }}
                 className={cn(
-                  "flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors",
-                  idx === activeIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
+                  "flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left transition-colors",
+                  idx === activeIndex ? "bg-surface-hover text-foreground" : "hover:bg-surface-hover/60",
                 )}
               >
                 <span className="flex min-w-0 items-center gap-2.5">
@@ -108,7 +108,7 @@ export function CommandPalette({
                     <span className="shrink-0 text-muted-foreground">{item.icon}</span>
                   ) : null}
                   <span className="min-w-0">
-                    <span className="block truncate text-sm font-medium">{item.label}</span>
+                    <span className="block truncate text-[13px] font-medium">{item.label}</span>
                     {item.description ? (
                       <span className="block truncate text-xs text-muted-foreground">
                         {item.description}
@@ -118,10 +118,10 @@ export function CommandPalette({
                 </span>
                 <span className="flex shrink-0 items-center gap-2">
                   {item.group ? (
-                    <span className="text-[11px] text-muted-foreground">{item.group}</span>
+                    <span className="text-[11px] text-text-hint">{item.group}</span>
                   ) : null}
                   {item.shortcut ? (
-                    <kbd className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                    <kbd className="rounded-md bg-surface-recessed px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                       {item.shortcut}
                     </kbd>
                   ) : null}

@@ -74,7 +74,7 @@ export function TagInput({
     >
       <div
         className={cn(
-          "flex min-h-9 flex-wrap items-center gap-1.5 rounded-2xl border border-transparent bg-input/50 px-2.5 py-1.5 text-sm transition-[color,box-shadow,background-color] focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30",
+          "flex min-h-10 flex-wrap items-center gap-1.5 rounded-xl border border-input-border bg-input px-3 py-1.5 text-sm transition-[color,box-shadow,background-color,border-color] hover:border-input-border-hover hover:bg-input-hover focus-within:border-ring focus-within:bg-input-focus focus-within:ring-3 focus-within:ring-ring/25",
           resolvedError && "border-destructive ring-3 ring-destructive/20",
           isDisabled && "opacity-50",
         )}
@@ -83,8 +83,8 @@ export function TagInput({
           <span
             key={tag}
             className={cn(
-              "inline-flex items-center gap-1 rounded-full bg-secondary px-2.5 py-0.5 text-xs font-medium text-secondary-foreground",
-              mono && "font-mono",
+              "inline-flex items-center gap-1 rounded-lg bg-foreground/[0.07] px-2 py-0.5 text-xs font-medium text-foreground",
+              mono && "font-mono text-[12px]",
             )}
           >
             <span>{tag}</span>
@@ -93,7 +93,7 @@ export function TagInput({
                 type="button"
                 onClick={() => onChange(value.filter((t) => t !== tag))}
                 aria-label={`Remove ${tag}`}
-                className="text-muted-foreground hover:text-foreground"
+                className="text-text-hint transition-colors hover:text-foreground"
               >
                 <XIcon size={12} />
               </button>
@@ -123,8 +123,8 @@ export function TagInput({
             if (draft.trim()) commit(draft);
           }}
           className={cn(
-            "min-w-28 flex-1 bg-transparent py-0.5 text-sm outline-none placeholder:text-muted-foreground",
-            mono && "font-mono",
+            "min-w-28 flex-1 bg-transparent py-0.5 text-sm outline-none placeholder:text-text-hint",
+            mono && "font-mono text-xs",
           )}
         />
       </div>

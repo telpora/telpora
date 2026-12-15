@@ -4,6 +4,7 @@ import type {
   AiProvider,
   BreakpointResolution,
   BreakpointRule,
+  BreakpointsGlobalStatus,
   CapturedExchange,
   CliInstallStatus,
   DaemonHealth,
@@ -22,6 +23,7 @@ import type {
   ProfileSnapshot,
   ProjectConfig,
   RegionInfo,
+  RuleMatchPreview,
   SavedStack,
   ServiceStatus,
   StackEnvResponse,
@@ -45,6 +47,7 @@ export interface DesktopPrefs {
   onboarding_completed: boolean;
   theme: string;
   crash_reporting: boolean;
+  auto_focus_breakpoints?: boolean;
 }
 
 export interface PlatformInfo {
@@ -122,6 +125,7 @@ export interface StartStaticFolderInput {
   spa?: boolean;
   dir_listing?: boolean;
   prevent_cors?: boolean;
+  policy?: StartHttpTunnelInput["policy"];
 }
 
 export interface InspectorEventPayload {
@@ -148,12 +152,80 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+function extractJsonMessage(raw: string): string | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+
+    if (parsed.errors && typeof parsed.errors === "object" && !Array.isArray(parsed.errors)) {
+      for (const value of Object.values(parsed.errors as Record<string, unknown>)) {
+        if (Array.isArray(value) && typeof value[0] === "string" && value[0].trim()) {
+          return value[0].trim();
+        }
+        if (typeof value === "string" && value.trim()) {
+          return value.trim();
+        }
+      }
+    }
+
+    for (const key of ["message", "error_description", "detail", "error"]) {
+      const candidate = parsed[key];
+      if (typeof candidate === "string" && candidate.trim()) {
+        return candidate.trim();
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function formatIpcError(err: unknown): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : err && typeof err === "object" && "message" in err && typeof err.message === "string"
+          ? err.message
+          : String(err);
+
+  const trimmed = raw.trim();
+  if (!trimmed) return "Something went wrong. Please try again.";
+
+  // Direct JSON payload
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    const extracted = extractJsonMessage(trimmed);
+    if (extracted) return extracted;
+  }
+
+  // Prefixed errors like `HTTP 403: {"message":"..."}` or `daemon IPC error (HTTP 400): {...}`
+  const jsonStart = trimmed.indexOf("{");
+  const jsonEnd = trimmed.lastIndexOf("}");
+  if (jsonStart !== -1 && jsonEnd > jsonStart) {
+    const extracted = extractJsonMessage(trimmed.slice(jsonStart, jsonEnd + 1));
+    if (extracted) return extracted;
+  }
+
+  // Strip noisy `HTTP 4xx: ` prefix when followed by a clean human-readable message
+  const httpPrefix = trimmed.match(/^(?:daemon IPC error \()?HTTP\s+\d{3}\)?:\s*(.+)$/i);
+  if (httpPrefix && httpPrefix[1]?.trim()) {
+    return httpPrefix[1].trim();
+  }
+
+  return trimmed;
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauriRuntime()) {
     throw new Error(`Tauri runtime unavailable for command '${cmd}'`);
   }
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<T>(cmd, args);
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (err) {
+    throw new Error(formatIpcError(err));
+  }
 }
 
 export async function listenEvent<T>(
@@ -166,6 +238,16 @@ export async function listenEvent<T>(
   return () => {
     unlisten();
   };
+}
+
+export async function emitEvent<T>(eventName: string, payload: T): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { emit } = await import("@tauri-apps/api/event");
+    await emit(eventName, payload);
+  } catch {
+    // Gracefully ignore when event emission is unavailable.
+  }
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -258,6 +340,16 @@ export const ipc = {
   listPausedRequests: () => call<PausedRequest[]>("list_paused_requests"),
   resolvePausedRequest: (pauseId: string, resolution: BreakpointResolution) =>
     call<boolean>("resolve_paused_request", { pauseId, resolution }),
+  getBreakpointsGlobalStatus: () =>
+    call<BreakpointsGlobalStatus>("get_breakpoints_global_status"),
+  setBreakpointsGlobalStatus: (enabled: boolean) =>
+    call<BreakpointsGlobalStatus>("set_breakpoints_global_status", { enabled }),
+  previewBreakpointRule: (rule: BreakpointRule) =>
+    call<RuleMatchPreview>("preview_breakpoint_rule", { rule }),
+  resetBreakpointHits: (id: string) =>
+    call<BreakpointRule>("reset_breakpoint_hits", { id }),
+  resolveAllPausedRequests: (abort: boolean) =>
+    call<number>("resolve_all_paused_requests", { abort }),
   listMockRules: () => call<MockRule[]>("list_mock_rules"),
   upsertMockRule: (rule: MockRule) => call<MockRule>("upsert_mock_rule", { rule }),
   deleteMockRule: (id: string) => call<boolean>("delete_mock_rule", { id }),

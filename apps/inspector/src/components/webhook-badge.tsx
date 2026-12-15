@@ -19,10 +19,10 @@ export function WebhookBadge({
 
   return (
     <span
-      class={`inline-flex items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+      class={`inline-flex items-center gap-1 truncate rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
         ai
-          ? "border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300"
-          : "border-[var(--brand-accent)]/35 bg-[var(--brand-accent-soft)] text-foreground dark:text-[var(--brand-accent)]"
+          ? "bg-info-soft text-info"
+          : "bg-brand-accent-soft text-foreground dark:text-brand-accent"
       } ${compact ? "max-w-[190px]" : ""}`}
     >
       {ai ? <SparklesIcon class="size-2.5 shrink-0" /> : <BoltIcon class="size-2.5 shrink-0" />}

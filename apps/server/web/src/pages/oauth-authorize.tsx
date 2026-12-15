@@ -1,17 +1,32 @@
 import * as React from "react";
-import { DesktopIcon, ShieldCheckIcon, TerminalWindowIcon } from "@phosphor-icons/react";
-import { AlertBanner, Button, KeyValueList, TelporaMark, toast } from "@telpora/ui";
+import {
+  CheckCircleIcon,
+  DesktopIcon,
+  ShieldCheckIcon,
+  TerminalWindowIcon,
+} from "@phosphor-icons/react";
+import {
+  AlertBanner,
+  AuthCardShell,
+  Button,
+  KeyValueList,
+  toast,
+} from "@telpora/ui";
 import { api, PanelApiError } from "../api";
 
 interface OAuthAuthorizePageProps {
   baseDomain: string;
   ownerEmail: string;
+  theme: "light" | "dark";
+  onToggleTheme: () => void;
   onCancel: () => void;
 }
 
 export function OAuthAuthorizePage({
   baseDomain,
   ownerEmail,
+  theme,
+  onToggleTheme,
   onCancel,
 }: OAuthAuthorizePageProps) {
   const params = React.useMemo(() => new URLSearchParams(window.location.search), []);
@@ -54,51 +69,56 @@ export function OAuthAuthorizePage({
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background p-6 text-foreground">
-      <div className="w-full max-w-md space-y-5 rounded-3xl border border-border bg-card p-7">
-        <div className="flex flex-col items-center gap-3 text-center">
-          <TelporaMark className="h-7 w-12" />
-          <div className="space-y-1">
-            <h1 className="text-lg font-semibold tracking-tight">
-              Sign in to {clientLabel}
-            </h1>
-            <p className="text-xs text-muted-foreground">
-              {baseDomain} · {ownerEmail}
-            </p>
-          </div>
-        </div>
-
+    <AuthCardShell
+      title={`Sign in to ${clientLabel}`}
+      description={`${baseDomain} · ${ownerEmail}`}
+      maxWidth="lg"
+      theme={theme}
+      onToggleTheme={onToggleTheme}
+    >
+      <div className="space-y-5">
         {!valid ? (
           <AlertBanner
             variant="destructive"
             title="Invalid authorization request"
-            description="Missing or malformed OAuth PKCE parameters. Start sign-in again from Telpora Desktop or CLI."
+            description="This sign-in link is incomplete or expired. Start sign-in again from Telpora Desktop or CLI."
           />
         ) : (
           <>
             {error ? <AlertBanner variant="destructive" title={error} /> : null}
 
-            <div className="flex items-center gap-3 rounded-xl border border-border/70 bg-background/60 px-3.5 py-3">
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand-accent/20 text-foreground dark:text-brand-accent">
-                <Icon size={18} weight="duotone" />
+            <div className="flex items-center gap-3 rounded-2xl bg-card-nested px-4 py-3.5">
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-brand-accent-soft text-foreground dark:text-brand-accent">
+                <Icon size={20} weight="duotone" />
               </span>
               <div className="min-w-0">
-                <p className="truncate text-xs font-medium">{deviceName || clientLabel}</p>
-                <p className="truncate text-[11px] text-muted-foreground">
-                  Personal server access (HTTP &amp; TCP tunnels)
+                <p className="truncate text-sm font-medium text-text-heading">
+                  {deviceName || clientLabel}
+                </p>
+                <p className="truncate text-xs text-text-secondary">
+                  Personal server access (HTTP, WS, SSE &amp; TCP tunnels)
                 </p>
               </div>
             </div>
 
-            <div className="rounded-xl border border-border/70 bg-background/40 p-3.5">
-              <KeyValueList
-                items={[
-                  { label: "Application", value: clientLabel },
-                  ...(deviceName ? [{ label: "Device", value: deviceName }] : []),
-                  { label: "Server", value: baseDomain },
-                ]}
-              />
+            <div className="space-y-2 rounded-2xl bg-card-nested p-4">
+              <p className="text-xs font-semibold text-text-heading">
+                Requested Access
+              </p>
+              <div className="flex items-start gap-2 text-xs text-text-secondary">
+                <CheckCircleIcon size={15} weight="fill" className="mt-0.5 shrink-0 text-success" />
+                <span>Open HTTP and TCP tunnels and manage reserved hostnames on {baseDomain}.</span>
+              </div>
             </div>
+
+            <KeyValueList
+              variant="nested"
+              items={[
+                { label: "Application", value: clientLabel },
+                ...(deviceName ? [{ label: "Device", value: deviceName }] : []),
+                { label: "Server", value: baseDomain, mono: true },
+              ]}
+            />
 
             <div className="flex items-center gap-2.5 pt-1">
               <Button variant="outline" className="flex-1" disabled={busy} onClick={onCancel}>
@@ -106,12 +126,12 @@ export function OAuthAuthorizePage({
               </Button>
               <Button className="flex-1" disabled={busy} onClick={() => void handleApprove()}>
                 <ShieldCheckIcon size={16} />
-                {busy ? "Authorizing..." : `Authorize ${clientLabel}`}
+                {busy ? "Authorizing…" : `Authorize ${clientLabel}`}
               </Button>
             </div>
           </>
         )}
       </div>
-    </div>
+    </AuthCardShell>
   );
 }

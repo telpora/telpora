@@ -4,44 +4,78 @@
  */
 
 :root {
-  /* Single-token brand accent (#c4e58a) */
+  /* Single-token brand accent (#c4e58a) — preserved unchanged */
   --brand-accent: hsl(82 64% 72%);
   --brand-accent-foreground: #101010;
-  --brand-accent-soft: hsl(82 64% 72% / 0.16);
+  --brand-accent-soft: hsl(82 64% 72% / 0.18);
 
-  /* Light layered surfaces (Openship / base-luma calm) */
+  /* Light pure-neutral layered surfaces (Openship borderless contrast) */
   --background: #f9f9f9;
   --foreground: #141414;
   --card: #ffffff;
   --card-foreground: #141414;
+  --card-nested: #f4f4f4;
+  --surface-recessed: #efefef;
+  --surface-hover: rgba(0, 0, 0, 0.036);
+  --surface-active: rgba(0, 0, 0, 0.065);
   --popover: #ffffff;
   --popover-foreground: #141414;
+  --popover-shadow: 0 18px 44px -10px rgba(0, 0, 0, 0.11), 0 4px 12px -2px rgba(0, 0, 0, 0.05);
+
+  /* 9-step calibrated ink opacity ramp */
+  --text-heading: #0a0a0a;
+  --text-title: rgba(10, 10, 10, 0.92);
+  --text-strong: rgba(10, 10, 10, 0.82);
+  --text-body: rgba(10, 10, 10, 0.68);
+  --text-secondary: rgba(10, 10, 10, 0.58);
+  --text-muted: rgba(10, 10, 10, 0.52);
+  --text-hint: rgba(10, 10, 10, 0.44);
+  --text-ghost: rgba(10, 10, 10, 0.22);
 
   --primary: #141414;
   --primary-foreground: #f9f9f9;
-  --secondary: #f2f2f2;
+  --secondary: #f1f1f1;
   --secondary-foreground: #141414;
   --muted: #f2f2f2;
   --muted-foreground: #666666;
-  --accent: #eeeeee;
+  --accent: #ececec;
   --accent-foreground: #141414;
 
+  /* Calibrated semantic status tokens */
   --destructive: #dc2626;
   --destructive-foreground: #ffffff;
+  --destructive-soft: rgba(220, 38, 38, 0.1);
   --success: #16a34a;
   --success-foreground: #ffffff;
+  --success-soft: rgba(22, 163, 74, 0.11);
   --warning: #d97706;
   --warning-foreground: #ffffff;
+  --warning-soft: rgba(217, 119, 6, 0.11);
+  --info: #2563eb;
+  --info-foreground: #ffffff;
+  --info-soft: rgba(37, 99, 235, 0.1);
 
-  --border: rgba(0, 0, 0, 0.08);
-  --input: #f2f2f2;
-  --ring: rgba(20, 20, 20, 0.22);
+  --border: rgba(0, 0, 0, 0.09);
+  --border-subtle: rgba(0, 0, 0, 0.055);
+  --input: #f3f3f3;
+  --input-hover: #eaeaea;
+  --input-focus: #ffffff;
+  --input-border: rgba(0, 0, 0, 0.08);
+  --input-border-hover: rgba(0, 0, 0, 0.18);
+  --ring: rgba(20, 20, 20, 0.2);
 
   --sidebar: #ffffff;
   --sidebar-foreground: #141414;
-  --sidebar-accent: #f2f2f2;
+  --sidebar-accent: #f3f3f3;
   --sidebar-accent-foreground: #141414;
-  --sidebar-border: rgba(0, 0, 0, 0.08);
+  --sidebar-border: rgba(0, 0, 0, 0.06);
+
+  /* Geometric illustration palette (Light) */
+  --illustration-ink: rgba(10, 10, 10, 0.84);
+  --illustration-soft: rgba(10, 10, 10, 0.42);
+  --illustration-surface: rgba(10, 10, 10, 0.07);
+  --illustration-accent: var(--brand-accent);
+  --illustration-cutout: var(--card);
 
   --radius: 0.75rem;
 
@@ -59,44 +93,78 @@
 }
 
 .dark {
-  /* Single-token brand accent (#c4e58a) */
+  /* Single-token brand accent (#c4e58a) — preserved unchanged */
   --brand-accent: hsl(82 64% 72%);
   --brand-accent-foreground: #101010;
   --brand-accent-soft: hsl(82 64% 72% / 0.14);
 
-  /* Dark layered surfaces */
+  /* Dark pure-neutral layered surfaces (clear upward step for nested cards, downward well for inputs) */
   --background: #101010;
-  --foreground: #f4f4f2;
-  --card: #181818;
-  --card-foreground: #f4f4f2;
-  --popover: #222222;
-  --popover-foreground: #f4f4f2;
+  --foreground: #f4f4f4;
+  --card: #171717;
+  --card-foreground: #f4f4f4;
+  --card-nested: #1f1f1f;
+  --surface-recessed: #121212;
+  --surface-hover: rgba(255, 255, 255, 0.048);
+  --surface-active: rgba(255, 255, 255, 0.085);
+  --popover: #1c1c1c;
+  --popover-foreground: #f4f4f4;
+  --popover-shadow: 0 24px 54px -10px rgba(0, 0, 0, 0.62), 0 6px 16px -4px rgba(0, 0, 0, 0.38);
+
+  /* 9-step calibrated ink opacity ramp (Dark) */
+  --text-heading: #ffffff;
+  --text-title: rgba(255, 255, 255, 0.92);
+  --text-strong: rgba(255, 255, 255, 0.84);
+  --text-body: rgba(255, 255, 255, 0.68);
+  --text-secondary: rgba(255, 255, 255, 0.58);
+  --text-muted: rgba(255, 255, 255, 0.52);
+  --text-hint: rgba(255, 255, 255, 0.42);
+  --text-ghost: rgba(255, 255, 255, 0.22);
 
   --primary: var(--brand-accent);
   --primary-foreground: var(--brand-accent-foreground);
   --secondary: #222222;
-  --secondary-foreground: #f4f4f2;
+  --secondary-foreground: #f4f4f4;
   --muted: #1e1e1e;
-  --muted-foreground: #9a9a98;
-  --accent: #242424;
-  --accent-foreground: #f4f4f2;
+  --muted-foreground: #9b9b9b;
+  --accent: #252525;
+  --accent-foreground: #f4f4f4;
 
-  --destructive: #ef4444;
+  /* Desaturated dark-mode semantic tokens (zero neon glare on #101010) */
+  --destructive: hsl(4 74% 60%);
   --destructive-foreground: #ffffff;
-  --success: #22c55e;
+  --destructive-soft: hsl(4 74% 60% / 0.14);
+  --success: hsl(142 56% 54%);
   --success-foreground: #052e16;
-  --warning: #f59e0b;
+  --success-soft: hsl(142 56% 54% / 0.14);
+  --warning: hsl(38 82% 58%);
   --warning-foreground: #101010;
+  --warning-soft: hsl(38 82% 58% / 0.14);
+  --info: hsl(212 80% 66%);
+  --info-foreground: #0b192c;
+  --info-soft: hsl(212 80% 66% / 0.14);
 
-  --border: rgba(255, 255, 255, 0.075);
-  --input: #101010;
-  --ring: hsl(82 64% 72% / 0.35);
+  --border: rgba(255, 255, 255, 0.09);
+  --border-subtle: rgba(255, 255, 255, 0.055);
+  --input: #111111;
+  --input-hover: #0b0b0b;
+  --input-focus: #141414;
+  --input-border: rgba(255, 255, 255, 0.09);
+  --input-border-hover: rgba(255, 255, 255, 0.22);
+  --ring: hsl(82 64% 72% / 0.36);
 
-  --sidebar: #181818;
-  --sidebar-foreground: #f4f4f2;
+  --sidebar: #171717;
+  --sidebar-foreground: #f4f4f4;
   --sidebar-accent: #222222;
-  --sidebar-accent-foreground: #f4f4f2;
-  --sidebar-border: rgba(255, 255, 255, 0.075);
+  --sidebar-accent-foreground: #f4f4f4;
+  --sidebar-border: rgba(255, 255, 255, 0.06);
+
+  /* Geometric illustration palette (Dark) */
+  --illustration-ink: rgba(255, 255, 255, 0.9);
+  --illustration-soft: rgba(255, 255, 255, 0.56);
+  --illustration-surface: rgba(255, 255, 255, 0.08);
+  --illustration-accent: var(--brand-accent);
+  --illustration-cutout: var(--card);
 
   /* CodeMirror syntax tokens (Dark — Telpora lime + calm neutrals) */
   --cm-key: #93c5fd;

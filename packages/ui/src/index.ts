@@ -5,6 +5,8 @@ export { registerClipboardWriter, writeClipboardText } from "./lib/clipboard";
 // Layer 1 simple leaf primitives (multi-part primitives stay encapsulated in Layer 2)
 export { Button, buttonVariants } from "./primitives/button";
 export { Badge, badgeVariants } from "./primitives/badge";
+export { Input, inputVariants, type InputProps } from "./primitives/input";
+export { Switch } from "./primitives/switch";
 export {
   Card,
   CardAction,

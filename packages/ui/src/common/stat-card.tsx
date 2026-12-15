@@ -18,21 +18,24 @@ export function StatCard({
 }: StatCardProps) {
   return (
     <div
+      data-surface="card"
       className={cn(
-        "flex flex-col gap-2 rounded-2xl border border-border bg-card p-5",
+        "flex flex-col gap-2.5 rounded-2xl bg-card p-5",
         className,
       )}
     >
-      <div className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
-        <span>{label}</span>
+      <div className="flex items-center justify-between gap-2 text-xs font-medium text-text-muted">
+        <span className="truncate">{label}</span>
         {icon ? (
-          <span className="text-foreground dark:text-brand-accent">{icon}</span>
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-surface-recessed text-foreground dark:text-brand-accent [&_svg]:size-4">
+            {icon}
+          </span>
         ) : null}
       </div>
-      <div className="text-2xl font-semibold tracking-tight text-card-foreground">
+      <div className="text-[24px] leading-tight font-semibold tracking-tight text-text-heading tabular-nums">
         {value}
       </div>
-      {hint ? <div className="text-xs text-muted-foreground">{hint}</div> : null}
+      {hint ? <div className="text-xs text-text-secondary">{hint}</div> : null}
     </div>
   );
 }

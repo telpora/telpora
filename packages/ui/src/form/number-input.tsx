@@ -25,6 +25,7 @@ export function NumberInput({
   disabled,
   value,
   onChange,
+  variant = "filled",
   wrapperClassName,
   ...props
 }: NumberInputProps) {
@@ -47,6 +48,7 @@ export function NumberInput({
         id={fieldId}
         name={name}
         type="number"
+        variant={variant}
         required={required}
         disabled={disabled || processing}
         aria-invalid={Boolean(resolvedError) || undefined}

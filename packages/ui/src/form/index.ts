@@ -21,4 +21,12 @@ export {
   type CodeLanguage,
 } from "./code-input";
 export { ComboboxInput, type ComboboxInputProps, type ComboboxOption } from "./combobox-input";
+export { SearchInput, type SearchInputProps } from "./search-input";
+export {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupActions,
+  type InputGroupProps,
+} from "./input-group";
+export { ChoiceCard, type ChoiceCardProps } from "./choice-card";
 export { SubmitButton, type SubmitButtonProps } from "./submit-button";

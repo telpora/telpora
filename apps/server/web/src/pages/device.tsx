@@ -1,14 +1,22 @@
 import * as React from "react";
 import type { DeviceCodeRecord } from "@telpora/shared";
-import { CheckIcon, DevicesIcon, XIcon } from "@phosphor-icons/react";
+import {
+  CheckIcon,
+  DevicesIcon,
+  TerminalWindowIcon,
+  XIcon,
+} from "@phosphor-icons/react";
 import {
   Badge,
   Button,
-  DataTable,
-  type DataTableColumn,
   EmptyState,
   Form,
   PageHeader,
+  ResourceList,
+  ResourceListSkeleton,
+  ResourceRow,
+  SectionCard,
+  SplitLayout,
   SubmitButton,
   TextInput,
   toast,
@@ -67,113 +75,124 @@ export function DevicePage() {
     }
   };
 
-  const columns: DataTableColumn<DeviceCodeRecord, unknown>[] = [
-    {
-      accessorKey: "user_code",
-      header: "User Code",
-      cell: ({ row }) => (
-        <span className="font-mono text-sm font-semibold tracking-wider">
-          {row.original.user_code}
-        </span>
-      ),
-    },
-    {
-      accessorKey: "client_name",
-      header: "Client",
-      cell: ({ row }) => <span className="text-sm">{row.original.client_name}</span>,
-    },
-    {
-      id: "scopes",
-      header: "Requested Scopes",
-      enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex flex-wrap gap-1">
-          {row.original.scopes.map((s) => (
-            <Badge key={s} variant="secondary" className="font-mono text-[11px]">
-              {s}
-            </Badge>
-          ))}
-        </div>
-      ),
-    },
-    {
-      accessorKey: "expires_at",
-      header: "Expires",
-      cell: ({ row }) => (
-        <span className="text-xs text-muted-foreground">
-          {formatTimestamp(row.original.expires_at)}
-        </span>
-      ),
-    },
-    {
-      id: "actions",
-      header: "",
-      enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex items-center justify-end gap-1.5">
-          <Button
-            size="sm"
-            disabled={busy}
-            onClick={() => void handleApprove(row.original.user_code)}
-          >
-            <CheckIcon size={15} />
-            Approve
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={busy}
-            onClick={() => void handleDeny(row.original.user_code)}
-          >
-            <XIcon size={15} />
-            Deny
-          </Button>
-        </div>
-      ),
-    },
-  ];
-
   return (
     <div className="space-y-6">
       <PageHeader
         title="Device Login Approval"
-        description="Approve pending CLI and Desktop sign-in requests."
+        description="Approve pending CLI and Desktop sign-in codes initiated against this personal server."
       />
 
-      <div className="rounded-2xl border border-border bg-card p-6">
-        <Form
-          onSubmit={() => void handleApprove(manualCode)}
-          processing={busy}
-          className="max-w-sm"
-        >
-          <TextInput
-            name="user_code"
-            label="Enter device code"
-            placeholder="ABCD-EFGH"
-            value={manualCode}
-            onChange={(v) => setManualCode(v.toUpperCase())}
-            className="font-mono tracking-wider uppercase"
-            required
-          />
-          <div>
-            <SubmitButton loadingLabel="Approving...">Approve Device</SubmitButton>
-          </div>
-        </Form>
-      </div>
-
-      <DataTable
-        data={codes}
-        columns={columns}
-        loading={loading}
-        getRowId={(r) => r.user_code}
-        emptyState={
-          <EmptyState
-            icon={<DevicesIcon size={22} weight="duotone" />}
-            title="No pending device requests"
-            description="Run `telpora login` on a machine to initiate a device authorization request."
-          />
+      <SplitLayout
+        asideWidth="md"
+        aside={
+          <SectionCard
+            icon={<TerminalWindowIcon weight="duotone" />}
+            iconTone="accent"
+            title="Approve by Code"
+            description="Paste the 8-character code shown in your terminal after running telpora login."
+          >
+            <Form
+              onSubmit={() => void handleApprove(manualCode)}
+              processing={busy}
+            >
+              <TextInput
+                name="user_code"
+                label="Device verification code"
+                placeholder="ABCD-EFGH"
+                value={manualCode}
+                onChange={(v) => setManualCode(v.toUpperCase())}
+                className="font-mono tracking-wider uppercase"
+                required
+              />
+              <SubmitButton className="w-full" loadingLabel="Approving…">
+                Approve Device
+              </SubmitButton>
+            </Form>
+          </SectionCard>
         }
-      />
+      >
+        <SectionCard
+          flush
+          title="Pending Authorization Requests"
+          badge={
+            codes.length > 0 ? (
+              <Badge variant="secondary" className="font-mono text-[11px]">
+                {codes.length}
+              </Badge>
+            ) : undefined
+          }
+        >
+          {loading ? (
+            <div className="p-4">
+              <ResourceListSkeleton rows={3} />
+            </div>
+          ) : (
+            <ResourceList
+              contained={false}
+              emptyState={
+                <EmptyState
+                  illustrationName="devices"
+                  title="No pending device requests"
+                  description={
+                    <>
+                      Run <code className="font-mono text-text-heading">telpora login</code> on a
+                      machine to initiate a device authorization request.
+                    </>
+                  }
+                />
+              }
+            >
+              {codes.map((item) => (
+                <ResourceRow
+                  key={item.user_code}
+                  leading={<DevicesIcon />}
+                  title={
+                    <>
+                      <span className="font-mono text-sm font-semibold tracking-wider">
+                        {item.user_code}
+                      </span>
+                      <span className="text-xs font-normal text-text-secondary">
+                        {item.client_name}
+                      </span>
+                    </>
+                  }
+                  subtitle={
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {item.scopes.map((s) => (
+                        <Badge key={s} variant="secondary" className="font-mono text-[10.5px]">
+                          {s}
+                        </Badge>
+                      ))}
+                      <span>· Expires {formatTimestamp(item.expires_at)}</span>
+                    </div>
+                  }
+                  actions={
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void handleApprove(item.user_code)}
+                      >
+                        <CheckIcon size={14} />
+                        Approve
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void handleDeny(item.user_code)}
+                      >
+                        <XIcon size={14} />
+                        Deny
+                      </Button>
+                    </div>
+                  }
+                />
+              ))}
+            </ResourceList>
+          )}
+        </SectionCard>
+      </SplitLayout>
     </div>
   );
 }

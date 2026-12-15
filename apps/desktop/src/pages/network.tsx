@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ArrowClockwiseIcon,
+  ArrowCounterClockwiseIcon,
   GlobeHemisphereWestIcon,
   GlobeIcon,
   PlugsConnectedIcon,
@@ -9,15 +10,43 @@ import {
   TrayIcon,
 } from "@phosphor-icons/react";
 import type { Edition, RegionInfo } from "@telpora/shared";
-import { Button, CopyButton, EmptyState, Modal, TextInput, cn, toast } from "@telpora/ui";
+import {
+  Badge,
+  Button,
+  CodeInput,
+  ConfirmDialog,
+  CopyButton,
+  Disclosure,
+  EmptyState,
+  FeatureIllustration,
+  KeyValueList,
+  MethodBadge,
+  MetricRow,
+  Modal,
+  OverviewCard,
+  PageHeader,
+  PortInput,
+  ResourceList,
+  ResourceListSkeleton,
+  ResourceRow,
+  SectionCard,
+  Sheet,
+  SplitLayout,
+  StatusBadge,
+  StatusDot,
+  TextInput,
+  toast,
+} from "@telpora/ui";
+import { tryPrettyJson } from "../lib/format";
 import { ipc } from "../lib/ipc";
 
+export type NetworkSection = "domains" | "ports" | "regions" | "webhooks";
+
 export interface NetworkPageProps {
+  section: NetworkSection;
   edition: Edition;
   activeProfileName?: string | null;
 }
-
-type NetworkTab = "domains" | "ports" | "regions" | "inbox";
 
 interface DomainItem {
   id: string;
@@ -25,6 +54,9 @@ interface DomainItem {
   name?: string;
   fqdn?: string;
   status?: string;
+  cname_target?: string | null;
+  verification_target?: string | null;
+  tls_status?: string | null;
 }
 
 interface TcpPortItem {
@@ -38,6 +70,10 @@ interface InboxItem {
   method?: string;
   path?: string;
   host?: string;
+  status?: string;
+  headers?: Record<string, string> | Array<[string, string]>;
+  body?: string | null;
+  payload?: string | null;
   created_at?: string;
 }
 
@@ -54,10 +90,18 @@ function extractArray<T>(raw: unknown, key: string): T[] {
   return [];
 }
 
-export function NetworkPage({ edition, activeProfileName }: NetworkPageProps) {
+function domainStatusTone(status?: string) {
+  const s = (status ?? "").toLowerCase();
+  if (s === "verified" || s === "active") return "active" as const;
+  if (s === "failed" || s === "error") return "error" as const;
+  return "pending" as const;
+}
+
+export function NetworkPage({ section, edition, activeProfileName }: NetworkPageProps) {
   const isCloud = edition === "cloud";
-  const [tab, setTab] = useState<NetworkTab>("domains");
-  const [loading, setLoading] = useState(false);
+  const tab: NetworkSection =
+    !isCloud && (section === "regions" || section === "webhooks") ? "domains" : section;
+  const [loading, setLoading] = useState(true);
 
   const [subdomains, setSubdomains] = useState<DomainItem[]>([]);
   const [domains, setDomains] = useState<DomainItem[]>([]);
@@ -65,18 +109,24 @@ export function NetworkPage({ edition, activeProfileName }: NetworkPageProps) {
   const [regions, setRegions] = useState<RegionInfo[]>([]);
   const [inbox, setInbox] = useState<InboxItem[]>([]);
 
+  // Modals
   const [addSubModal, setAddSubModal] = useState(false);
   const [subName, setSubName] = useState("");
   const [addDomainModal, setAddDomainModal] = useState(false);
   const [domainHost, setDomainHost] = useState("");
   const [addPortModal, setAddPortModal] = useState(false);
-  const [portInput, setPortInput] = useState("");
+  const [portInput, setPortInput] = useState<number | "">("");
 
-  useEffect(() => {
-    if (!isCloud && (tab === "regions" || tab === "inbox")) {
-      setTab("domains");
-    }
-  }, [isCloud, tab]);
+  // Confirm delete
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    kind: "subdomain" | "domain" | "port";
+    id: string;
+    label: string;
+  } | null>(null);
+
+  // Webhook Inbox Drawer
+  const [inspectItem, setInspectItem] = useState<InboxItem | null>(null);
+  const [replayingId, setReplayingId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -94,7 +144,7 @@ export function NetworkPage({ edition, activeProfileName }: NetworkPageProps) {
       } else if (tab === "regions" && isCloud) {
         const res = await ipc.listRegions(activeProfileName).catch(() => []);
         setRegions(res);
-      } else if (tab === "inbox" && isCloud) {
+      } else if (tab === "webhooks" && isCloud) {
         const res = await ipc.listInbox(50, activeProfileName).catch(() => []);
         setInbox(extractArray<InboxItem>(res, "deliveries"));
       }
@@ -107,273 +157,515 @@ export function NetworkPage({ edition, activeProfileName }: NetworkPageProps) {
     void load();
   }, [load]);
 
-  const tabs: Array<{ id: NetworkTab; label: string; icon: typeof GlobeIcon }> = [
-    { id: "domains", label: "Domains", icon: GlobeIcon },
-    { id: "ports", label: "TCP Ports", icon: PlugsConnectedIcon },
-    ...(isCloud
-      ? [
-          { id: "regions" as const, label: "Regions", icon: GlobeHemisphereWestIcon },
-          { id: "inbox" as const, label: "Webhook Inbox", icon: TrayIcon },
-        ]
-      : []),
-  ];
+  const handleConfirmDelete = async () => {
+    if (!deleteConfirm) return;
+    const target = deleteConfirm;
+    setDeleteConfirm(null);
+    try {
+      if (target.kind === "subdomain") {
+        await ipc.deleteSubdomain(target.id, activeProfileName);
+        toast.success("Subdomain released");
+      } else if (target.kind === "domain") {
+        await ipc.deleteDomain(target.id, activeProfileName);
+        toast.success("Custom domain removed");
+      } else {
+        await ipc.deleteTcpPort(target.id, activeProfileName);
+        toast.success("TCP port released");
+      }
+      void load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleReplayInbox = async (item: InboxItem) => {
+    setReplayingId(item.id);
+    try {
+      await ipc.replayInbox(item.id, activeProfileName);
+      toast.success("Webhook replayed");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReplayingId(null);
+    }
+  };
+
+  const normalizedHeaders = (raw?: InboxItem["headers"]): Array<[string, string]> => {
+    if (!raw) return [];
+    if (Array.isArray(raw)) return raw;
+    return Object.entries(raw);
+  };
+
+  const inspectRawBody = inspectItem?.body ?? inspectItem?.payload ?? "";
+  const inspectPretty = tryPrettyJson(inspectRawBody);
+
+  const headerMeta: Record<NetworkSection, { title: string; description: string }> = {
+    domains: {
+      title: "Domains",
+      description:
+        "Manage reserved subdomains and custom domains with automatic HTTPS.",
+    },
+    ports: {
+      title: "TCP Ports",
+      description:
+        "Reserve stable remote TCP ports for PostgreSQL, Redis, SSH, or raw binary services.",
+    },
+    regions: {
+      title: "Regions",
+      description: "Available Telpora Cloud regions and live status.",
+    },
+    webhooks: {
+      title: "Webhooks",
+      description:
+        "Webhooks saved automatically while your local tunnel is offline.",
+    },
+  };
 
   return (
-    <div className="telpora-view-enter flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Header Tab Bar */}
-      <div className="flex shrink-0 items-center justify-between border-b border-border/50 px-5 py-2">
-        <div className="flex items-center gap-1">
-          {tabs.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                tab === id
-                  ? "bg-foreground/[0.08] text-foreground"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
+    <div className="space-y-6">
+      <PageHeader
+        title={headerMeta[tab].title}
+        description={headerMeta[tab].description}
+        actions={
+          <div className="flex items-center gap-2">
+            {tab === "domains" ? (
+              <>
+                <Button size="sm" variant="outline" onClick={() => setAddSubModal(true)}>
+                  <PlusIcon size={14} />
+                  Subdomain
+                </Button>
+                <Button size="sm" onClick={() => setAddDomainModal(true)}>
+                  <PlusIcon size={14} />
+                  Custom Domain
+                </Button>
+              </>
+            ) : tab === "ports" ? (
+              <Button size="sm" onClick={() => setAddPortModal(true)}>
+                <PlusIcon size={14} />
+                Reserve Port
+              </Button>
+            ) : null}
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              title="Refresh"
+              onClick={() => void load()}
+              disabled={loading}
             >
-              <Icon size={13} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          {tab === "domains" ? (
-            <>
-              <Button size="sm" variant="outline" onClick={() => setAddSubModal(true)}>
-                <PlusIcon size={13} className="mr-1" />
-                Subdomain
-              </Button>
-              <Button size="sm" variant="outline" onClick={() => setAddDomainModal(true)}>
-                <PlusIcon size={13} className="mr-1" />
-                Custom Domain
-              </Button>
-            </>
-          ) : tab === "ports" ? (
-            <Button size="sm" variant="outline" onClick={() => setAddPortModal(true)}>
-              <PlusIcon size={13} className="mr-1" />
-              Reserve Port
+              <ArrowClockwiseIcon size={15} className={loading ? "animate-spin" : undefined} />
             </Button>
-          ) : null}
-          <Button size="sm" variant="ghost" onClick={() => void load()} disabled={loading}>
-            <ArrowClockwiseIcon size={14} className={loading ? "animate-spin" : undefined} />
-          </Button>
-        </div>
-      </div>
+          </div>
+        }
+      />
 
-      {/* Body */}
-      <div className="min-h-0 flex-1 overflow-y-auto p-6">
-        <div className="mx-auto max-w-[860px] space-y-6">
-          {tab === "domains" ? (
-            <>
-              <section className="space-y-2.5">
-                <h2 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">
-                  Reserved Subdomains
-                </h2>
-                {subdomains.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-border/60 px-4 py-6 text-center text-xs text-muted-foreground">
-                    No reserved subdomains yet.
-                  </div>
-                ) : (
-                  <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card">
-                    {subdomains.map((sub) => {
-                      const label = sub.fqdn ?? sub.name ?? sub.host ?? sub.id;
-                      return (
-                        <div
-                          key={sub.id}
-                          className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
-                        >
-                          <div className="flex items-center gap-2 font-mono text-foreground">
-                            <span>{label}</span>
+      <SplitLayout
+        asideWidth="sm"
+        aside={
+          tab === "domains" ? (
+            <OverviewCard icon={<GlobeIcon weight="duotone" />} title="Domain Summary">
+              <MetricRow label="Reserved Subdomains" value={subdomains.length} />
+              <MetricRow label="Custom Domains" value={domains.length} />
+              <MetricRow
+                label="Verified Custom"
+                value={domains.filter((d) => d.status === "verified" || d.status === "active").length}
+              />
+            </OverviewCard>
+          ) : tab === "ports" ? (
+            <OverviewCard icon={<PlugsConnectedIcon weight="duotone" />} title="TCP Forwarding">
+              <MetricRow label="Reserved Ports" value={ports.length} />
+              <p className="px-1.5 pt-2 text-xs leading-relaxed text-text-secondary">
+                Reserved remote TCP ports stay stable across restarts for PostgreSQL, Redis, SSH, or
+                custom binary protocols.
+              </p>
+            </OverviewCard>
+          ) : tab === "regions" ? (
+            <OverviewCard icon={<GlobeHemisphereWestIcon weight="duotone" />} title="Edge Fleet">
+              <MetricRow label="Total Regions" value={regions.length} />
+              <MetricRow
+                label="Healthy"
+                value={regions.filter((r) => r.healthy).length}
+              />
+            </OverviewCard>
+          ) : (
+            <OverviewCard icon={<TrayIcon weight="duotone" />} title="Offline Buffer">
+              <MetricRow label="Buffered Deliveries" value={inbox.length} />
+              <p className="px-1.5 pt-2 text-xs leading-relaxed text-text-secondary">
+                Click any delivery to inspect headers and payload, or replay directly once your
+                local tunnel is back online.
+              </p>
+            </OverviewCard>
+          )
+        }
+      >
+        {loading ? (
+          <ResourceListSkeleton rows={4} />
+        ) : tab === "domains" ? (
+          <>
+            <SectionCard
+              flush
+              title="Reserved Subdomains"
+              description="Permanent subdomains reserved for your workspace."
+              actions={
+                <Button size="xs" variant="outline" onClick={() => setAddSubModal(true)}>
+                  <PlusIcon size={13} />
+                  Reserve
+                </Button>
+              }
+            >
+              {subdomains.length === 0 ? (
+                <div className="p-6">
+                  <EmptyState
+                    illustration={<FeatureIllustration name="domains" size="md" />}
+                    title="No reserved subdomains"
+                    description="Reserve a subdomain so your public URL stays identical every time you restart a tunnel."
+                    action={
+                      <Button size="sm" variant="outline" onClick={() => setAddSubModal(true)}>
+                        Reserve Subdomain
+                      </Button>
+                    }
+                  />
+                </div>
+              ) : (
+                <ResourceList contained={false}>
+                  {subdomains.map((sub) => {
+                    const label = sub.fqdn ?? sub.name ?? sub.host ?? sub.id;
+                    return (
+                      <ResourceRow
+                        key={sub.id}
+                        title={<span className="font-mono text-xs">{label}</span>}
+                        actions={
+                          <div className="flex items-center gap-1">
                             <CopyButton value={label} size="icon-xs" />
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title="Release subdomain"
+                              className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
+                              onClick={() =>
+                                setDeleteConfirm({
+                                  kind: "subdomain",
+                                  id: sub.id,
+                                  label,
+                                })
+                              }
+                            >
+                              <TrashIcon size={14} />
+                            </Button>
                           </div>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await ipc.deleteSubdomain(sub.id, activeProfileName);
-                              toast.success("Subdomain removed");
-                              void load();
-                            }}
-                            className="text-muted-foreground hover:text-destructive"
-                          >
-                            <TrashIcon size={14} />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
+                        }
+                      />
+                    );
+                  })}
+                </ResourceList>
+              )}
+            </SectionCard>
 
-              <section className="space-y-2.5">
-                <h2 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">
-                  Custom Domains
-                </h2>
-                {domains.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-border/60 px-4 py-6 text-center text-xs text-muted-foreground">
-                    No custom domains configured.
-                  </div>
-                ) : (
-                  <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card">
-                    {domains.map((dom) => {
-                      const label = dom.host ?? dom.name ?? dom.id;
-                      return (
-                        <div
-                          key={dom.id}
-                          className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <span className="font-mono text-foreground">{label}</span>
-                            {dom.status ? (
-                              <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground uppercase">
-                                {dom.status}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div className="flex items-center gap-2">
-                            {dom.status !== "verified" ? (
+            <SectionCard
+              flush
+              title="Custom Domains"
+              description="Bring your own hostname with automatic HTTPS."
+              actions={
+                <Button size="xs" variant="outline" onClick={() => setAddDomainModal(true)}>
+                  <PlusIcon size={13} />
+                  Add Domain
+                </Button>
+              }
+            >
+              {domains.length === 0 ? (
+                <div className="px-5 py-8 text-center text-xs text-text-secondary">
+                  No custom domains configured yet.
+                </div>
+              ) : (
+                <ResourceList contained={false}>
+                  {domains.map((dom) => {
+                    const label = dom.host ?? dom.name ?? dom.id;
+                    const verified = dom.status === "verified" || dom.status === "active";
+                    const cnameTarget = dom.cname_target ?? dom.verification_target;
+                    return (
+                      <ResourceRow
+                        key={dom.id}
+                        leading={<StatusDot status={domainStatusTone(dom.status)} />}
+                        title={<span className="font-mono text-xs">{label}</span>}
+                        status={
+                          dom.status ? (
+                            <StatusBadge
+                              status={domainStatusTone(dom.status)}
+                              label={dom.status}
+                            />
+                          ) : undefined
+                        }
+                        actions={
+                          <div className="flex items-center gap-1.5">
+                            <CopyButton value={label} size="icon-xs" />
+                            {!verified ? (
                               <Button
-                                size="sm"
+                                size="xs"
                                 variant="outline"
                                 onClick={async () => {
-                                  await ipc.verifyDomain(dom.id, activeProfileName);
-                                  toast.success("Verification check triggered");
-                                  void load();
+                                  try {
+                                    await ipc.verifyDomain(dom.id, activeProfileName);
+                                    toast.success("Verification check triggered");
+                                    void load();
+                                  } catch (err) {
+                                    toast.error(err instanceof Error ? err.message : String(err));
+                                  }
                                 }}
                               >
                                 Verify
                               </Button>
                             ) : null}
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await ipc.deleteDomain(dom.id, activeProfileName);
-                                toast.success("Domain removed");
-                                void load();
-                              }}
-                              className="text-muted-foreground hover:text-destructive"
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title="Remove domain"
+                              className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
+                              onClick={() =>
+                                setDeleteConfirm({
+                                  kind: "domain",
+                                  id: dom.id,
+                                  label,
+                                })
+                              }
                             >
                               <TrashIcon size={14} />
-                            </button>
+                            </Button>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-            </>
-          ) : tab === "ports" ? (
-            ports.length === 0 ? (
+                        }
+                        expandedContent={
+                          !verified ? (
+                            <Disclosure summary="DNS CNAME setup instructions" defaultOpen>
+                              <KeyValueList
+                                variant="nested"
+                                items={[
+                                  { label: "Record Type", value: "CNAME", mono: true },
+                                  { label: "Host / Name", value: label, mono: true, copyValue: label },
+                                  {
+                                    label: "Target",
+                                    value: cnameTarget ?? "Point CNAME to your Telpora edge host",
+                                    mono: Boolean(cnameTarget),
+                                    copyValue: cnameTarget ?? undefined,
+                                  },
+                                ]}
+                              />
+                            </Disclosure>
+                          ) : undefined
+                        }
+                      />
+                    );
+                  })}
+                </ResourceList>
+              )}
+            </SectionCard>
+          </>
+        ) : tab === "ports" ? (
+          ports.length === 0 ? (
+            <SectionCard>
               <EmptyState
-                icon={<PlugsConnectedIcon size={24} weight="duotone" />}
+                illustration={<FeatureIllustration name="tcp" size="lg" />}
                 title="No reserved TCP ports"
                 description="Reserve a stable remote TCP port for databases, SSH, or game servers."
                 action={
                   <Button size="sm" onClick={() => setAddPortModal(true)}>
+                    <PlusIcon size={14} />
                     Reserve Port
                   </Button>
                 }
               />
-            ) : (
-              <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card">
+            </SectionCard>
+          ) : (
+            <SectionCard flush title="Reserved TCP Ports">
+              <ResourceList contained={false}>
                 {ports.map((p) => (
-                  <div
+                  <ResourceRow
                     key={p.id}
-                    className="flex items-center justify-between px-4 py-2.5 text-xs"
-                  >
-                    <div className="flex items-center gap-2.5 font-mono">
-                      <span className="font-medium text-foreground">:{p.port}</span>
-                      {p.region ? (
-                        <span className="text-muted-foreground">{p.region}</span>
-                      ) : null}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await ipc.deleteTcpPort(p.id, activeProfileName);
-                        toast.success("Port released");
-                        void load();
-                      }}
-                      className="text-muted-foreground hover:text-destructive"
-                    >
-                      <TrashIcon size={14} />
-                    </button>
-                  </div>
+                    title={<span className="font-mono text-xs font-semibold">:{p.port}</span>}
+                    subtitle={p.region ? `Region: ${p.region}` : "Default region"}
+                    actions={
+                      <div className="flex items-center gap-1">
+                        <CopyButton value={String(p.port)} size="icon-xs" />
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          title="Release port"
+                          className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
+                          onClick={() =>
+                            setDeleteConfirm({
+                              kind: "port",
+                              id: p.id,
+                              label: `:${p.port}`,
+                            })
+                          }
+                        >
+                          <TrashIcon size={14} />
+                        </Button>
+                      </div>
+                    }
+                  />
                 ))}
-              </div>
-            )
-          ) : tab === "regions" ? (
-            regions.length === 0 ? (
+              </ResourceList>
+            </SectionCard>
+          )
+        ) : tab === "regions" ? (
+          regions.length === 0 ? (
+            <SectionCard>
               <EmptyState
-                icon={<GlobeHemisphereWestIcon size={24} weight="duotone" />}
+                illustration={<FeatureIllustration name="fleet" size="lg" />}
                 title="No edge regions available"
                 description="Edge regions are discovered dynamically from Telpora Cloud."
               />
-            ) : (
-              <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card">
-                {regions.map((reg) => (
-                  <div
-                    key={reg.slug}
-                    className="flex items-center justify-between px-4 py-3 text-xs"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <span
-                        className={cn(
-                          "size-2 rounded-full",
-                          reg.healthy ? "bg-success" : "bg-destructive",
-                        )}
-                      />
-                      <span className="font-medium text-foreground">{reg.name}</span>
-                      <span className="font-mono text-muted-foreground">{reg.slug}</span>
-                    </div>
-                    <span className="font-mono text-[11px] text-muted-foreground">
-                      {reg.healthy ? "Healthy" : "Degraded"}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )
-          ) : inbox.length === 0 ? (
-            <EmptyState
-              icon={<TrayIcon size={24} weight="duotone" />}
-              title="Webhook Inbox is empty"
-              description="Webhooks received while your tunnel is offline are buffered here for one-click replay."
-            />
+            </SectionCard>
           ) : (
-            <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card">
+            <SectionCard flush title="Discovered Edge Regions">
+              <ResourceList contained={false}>
+                {regions.map((reg) => (
+                  <ResourceRow
+                    key={reg.slug}
+                    leading={<StatusDot status={reg.healthy ? "active" : "error"} />}
+                    title={
+                      <>
+                        <span>{reg.name}</span>
+                        <Badge variant="outline" className="font-mono text-[10.5px]">
+                          {reg.slug}
+                        </Badge>
+                      </>
+                    }
+                    subtitle={undefined}
+                    status={
+                      <StatusBadge
+                        status={reg.healthy ? "active" : "error"}
+                        label={reg.healthy ? "Healthy" : "Degraded"}
+                      />
+                    }
+                  />
+                ))}
+              </ResourceList>
+            </SectionCard>
+          )
+        ) : inbox.length === 0 ? (
+          <SectionCard>
+            <EmptyState
+              illustration={<FeatureIllustration name="inbox" size="lg" />}
+              title="No buffered webhooks"
+              description="Webhooks received while your tunnel is offline are buffered here for inspection and one-click replay."
+            />
+          </SectionCard>
+        ) : (
+          <SectionCard flush title="Buffered Webhooks">
+            <ResourceList contained={false}>
               {inbox.map((item) => (
-                <div
+                <ResourceRow
                   key={item.id}
-                  className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5 font-mono">
-                    <span className="font-semibold text-foreground">{item.method ?? "POST"}</span>
-                    <span className="truncate text-muted-foreground">
-                      {item.host ?? ""}
-                      {item.path ?? "/"}
+                  showChevron
+                  onClick={() => setInspectItem(item)}
+                  title={
+                    <span className="flex min-w-0 items-center gap-2 font-mono text-xs">
+                      <MethodBadge method={item.method ?? "POST"} />
+                      <span className="truncate">
+                        {item.host ?? ""}
+                        {item.path ?? "/"}
+                      </span>
                     </span>
-                  </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={async () => {
-                      await ipc.replayInbox(item.id, activeProfileName);
-                      toast.success("Webhook replayed");
-                    }}
-                  >
-                    Replay
-                  </Button>
-                </div>
+                  }
+                  subtitle={item.created_at ? `Received ${item.created_at}` : item.id}
+                  actions={
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={replayingId === item.id}
+                      onClick={() => void handleReplayInbox(item)}
+                    >
+                      <ArrowCounterClockwiseIcon size={13} />
+                      {replayingId === item.id ? "Replaying…" : "Replay"}
+                    </Button>
+                  }
+                />
               ))}
+            </ResourceList>
+          </SectionCard>
+        )}
+      </SplitLayout>
+
+      {/* Webhook Payload Inspector Sheet */}
+      <Sheet
+        open={inspectItem !== null}
+        onOpenChange={(open) => {
+          if (!open) setInspectItem(null);
+        }}
+        size="lg"
+        title={
+          inspectItem ? `${inspectItem.method ?? "POST"} ${inspectItem.path ?? "/"}` : "Webhook"
+        }
+        description={inspectItem?.host ?? inspectItem?.id}
+        footer={
+          inspectItem ? (
+            <div className="flex w-full items-center justify-end gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setInspectItem(null)}>
+                Close
+              </Button>
+              <Button
+                size="sm"
+                disabled={replayingId === inspectItem.id}
+                onClick={() => void handleReplayInbox(inspectItem)}
+              >
+                <ArrowCounterClockwiseIcon size={14} />
+                Replay to Tunnel
+              </Button>
             </div>
-          )}
-        </div>
-      </div>
+          ) : null
+        }
+      >
+        {inspectItem ? (
+          <div className="space-y-4">
+            <KeyValueList
+              variant="nested"
+              items={[
+                { label: "Method", value: inspectItem.method ?? "POST", mono: true },
+                {
+                  label: "Endpoint",
+                  value: `${inspectItem.host ?? ""}${inspectItem.path ?? "/"}`,
+                  mono: true,
+                  copyValue: `${inspectItem.host ?? ""}${inspectItem.path ?? "/"}`,
+                },
+                ...(inspectItem.created_at
+                  ? [{ label: "Received", value: inspectItem.created_at, mono: true }]
+                  : []),
+              ]}
+            />
+
+            {normalizedHeaders(inspectItem.headers).length > 0 ? (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-semibold tracking-wider text-text-hint uppercase">
+                  Headers
+                </p>
+                <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested font-mono text-xs">
+                  {normalizedHeaders(inspectItem.headers).map(([k, v], idx) => (
+                    <div key={`${k}-${idx}`} className="grid grid-cols-[160px_1fr] gap-2 px-3.5 py-2">
+                      <span className="truncate text-text-secondary">{k}</span>
+                      <span className="selectable break-all text-text-heading">{v}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <p className="text-[11px] font-semibold tracking-wider text-text-hint uppercase">
+                  Payload
+                </p>
+                {inspectRawBody ? <CopyButton value={inspectPretty.formatted} size="xs" /> : null}
+              </div>
+              <CodeInput
+                readOnly
+                language={inspectPretty.isJson ? "json" : "text"}
+                value={inspectPretty.formatted || "(empty body)"}
+                minHeight="140px"
+                maxHeight="340px"
+              />
+            </div>
+          </div>
+        ) : null}
+      </Sheet>
 
       {/* Reserve Subdomain Modal */}
       <Modal
@@ -468,7 +760,7 @@ export function NetworkPage({ edition, activeProfileName }: NetworkPageProps) {
               onClick={async () => {
                 try {
                   await ipc.reserveTcpPort(
-                    portInput.trim() ? Number(portInput.trim()) : null,
+                    typeof portInput === "number" ? portInput : null,
                     activeProfileName,
                   );
                   setPortInput("");
@@ -485,14 +777,34 @@ export function NetworkPage({ edition, activeProfileName }: NetworkPageProps) {
           </div>
         }
       >
-        <TextInput
+        <PortInput
           label="Preferred Port"
+          optional
           placeholder="Leave blank for auto-assigned"
           value={portInput}
           onChange={setPortInput}
           autoFocus
         />
       </Modal>
+
+      {/* Delete Confirmation */}
+      <ConfirmDialog
+        open={deleteConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteConfirm(null);
+        }}
+        variant="destructive"
+        title={
+          deleteConfirm?.kind === "subdomain"
+            ? `Release subdomain ${deleteConfirm.label}?`
+            : deleteConfirm?.kind === "domain"
+              ? `Remove custom domain ${deleteConfirm.label}?`
+              : `Release TCP port ${deleteConfirm?.label ?? ""}?`
+        }
+        description="Active tunnels currently bound to this resource will need to be restarted."
+        confirmLabel="Remove"
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 }

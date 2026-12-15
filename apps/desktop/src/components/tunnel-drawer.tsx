@@ -3,22 +3,35 @@ import {
   FolderOpenIcon,
   GlobeIcon,
   PlugsConnectedIcon,
-  PlusIcon,
   ShieldIcon,
-  TrashIcon,
 } from "@phosphor-icons/react";
-import type { Edition, ManagedTunnel } from "@telpora/shared";
+import type { Edition, ManagedTunnel, RegionInfo } from "@telpora/shared";
 import {
   Button,
   CidrInput,
+  ComboboxInput,
+  Form,
+  Input,
+  InputGroup,
+  InputGroupActions,
+  KeyValueInput,
+  NumberInput,
+  PasswordInput,
+  PortInput,
+  SegmentedControl,
+  SettingRow,
   Sheet,
-  SwitchInput,
+  Switch,
+  TagInput,
   TextInput,
-  cn,
+  UnderlineTabs,
   toast,
+  type KeyValuePair,
 } from "@telpora/ui";
+import { extractArray } from "../lib/format";
 import { ipc, pickFolderDialog } from "../lib/ipc";
 import { isWindows } from "../lib/platform";
+import { recordRecentFolder } from "../lib/recent-folders";
 
 export interface TunnelDrawerProps {
   open: boolean;
@@ -31,6 +44,13 @@ export interface TunnelDrawerProps {
 }
 
 type DrawerTab = "basics" | "routing" | "policies";
+
+interface DomainOption {
+  id?: string;
+  name?: string;
+  host?: string;
+  fqdn?: string;
+}
 
 export function TunnelDrawer({
   open,
@@ -47,36 +67,80 @@ export function TunnelDrawer({
   const [name, setName] = useState("");
   const [subdomain, setSubdomain] = useState("");
   const [domain, setDomain] = useState("");
-  const [remotePort, setRemotePort] = useState("");
+  const [region, setRegion] = useState("");
+  const [remotePort, setRemotePort] = useState<number | "">("");
   const [spa, setSpa] = useState(true);
   const [dirListing, setDirListing] = useState(false);
 
+  // Reserved resources for quick selection
+  const [reservedSubdomains, setReservedSubdomains] = useState<string[]>([]);
+  const [reservedDomains, setReservedDomains] = useState<string[]>([]);
+  const [regions, setRegions] = useState<RegionInfo[]>([]);
+
   // Routing & Headers
   const [hostHeader, setHostHeader] = useState("");
-  const [routes, setRoutes] = useState<string[]>([]);
-  const [requestHeaders, setRequestHeaders] = useState<string[]>([]);
-  const [responseHeaders, setResponseHeaders] = useState<string[]>([]);
+  const [routes, setRoutes] = useState<KeyValuePair[]>([]);
+  const [requestHeaders, setRequestHeaders] = useState<KeyValuePair[]>([]);
+  const [responseHeaders, setResponseHeaders] = useState<KeyValuePair[]>([]);
   const [preventCors, setPreventCors] = useState(false);
   const [noVite, setNoVite] = useState(false);
 
   // Policies
   const [allowCidrs, setAllowCidrs] = useState<string[]>([]);
   const [denyCidrs, setDenyCidrs] = useState<string[]>([]);
-  const [basicAuth, setBasicAuth] = useState("");
+  const [basicAuthUser, setBasicAuthUser] = useState("");
+  const [basicAuthPass, setBasicAuthPass] = useState("");
   const [bearerToken, setBearerToken] = useState("");
-  const [rateLimitRpm, setRateLimitRpm] = useState("");
-  const [emailAuth, setEmailAuth] = useState("");
+  const [rateLimitRpm, setRateLimitRpm] = useState<number | "">("");
+  const [emailAuth, setEmailAuth] = useState<string[]>([]);
   const [verifyWebhook, setVerifyWebhook] = useState("");
 
   const [starting, setStarting] = useState(false);
 
   useEffect(() => {
-    if (open) {
-      setMode(initialMode);
-      setTarget(initialTarget);
-      setTab("basics");
-    }
-  }, [open, initialMode, initialTarget]);
+    if (!open) return;
+    setMode(initialMode);
+    setTarget(initialTarget);
+    setTab("basics");
+    // Reset previous form & sensitive policy credentials whenever the drawer reopens (`FE-H1`).
+    setName("");
+    setSubdomain("");
+    setDomain("");
+    setRegion("");
+    setRemotePort("");
+    setSpa(true);
+    setDirListing(false);
+    setHostHeader("");
+    setRoutes([]);
+    setRequestHeaders([]);
+    setResponseHeaders([]);
+    setPreventCors(false);
+    setNoVite(false);
+    setAllowCidrs([]);
+    setDenyCidrs([]);
+    setBasicAuthUser("");
+    setBasicAuthPass("");
+    setBearerToken("");
+    setRateLimitRpm("");
+    setEmailAuth([]);
+    setVerifyWebhook("");
+
+    void Promise.all([
+      ipc.listSubdomains(activeProfileName).catch(() => []),
+      ipc.listDomains(activeProfileName).catch(() => []),
+      edition === "cloud" ? ipc.listRegions(activeProfileName).catch(() => []) : Promise.resolve([]),
+    ]).then(([subsRaw, domsRaw, regs]) => {
+      const subs = extractArray<DomainOption>(subsRaw)
+        .map((s) => s.name ?? s.fqdn?.split(".")[0] ?? "")
+        .filter(Boolean);
+      const doms = extractArray<DomainOption>(domsRaw)
+        .map((d) => d.host ?? d.name ?? "")
+        .filter(Boolean);
+      setReservedSubdomains(subs);
+      setReservedDomains(doms);
+      setRegions(regs);
+    });
+  }, [open, initialMode, initialTarget, activeProfileName, edition]);
 
   const handleBrowseFolder = async () => {
     const picked = await pickFolderDialog("Select static folder to share");
@@ -89,26 +153,37 @@ export function TunnelDrawer({
   const handleSubmit = async () => {
     const cleanTarget = target.trim();
     if (!cleanTarget) {
-      toast.error(mode === "static" ? "Choose a folder path." : "Enter a local port or host:port.");
+      toast.error(
+        mode === "static" ? "Choose a folder path." : "Enter a local port or host:port.",
+      );
       return;
     }
     setStarting(true);
     try {
+      const combinedBasicAuth =
+        basicAuthUser.trim() && basicAuthPass
+          ? `${basicAuthUser.trim()}:${basicAuthPass}`
+          : basicAuthUser.trim() || null;
+
       const policy = {
         allow_cidrs: allowCidrs,
         deny_cidrs: denyCidrs,
-        basic_auth: basicAuth.trim() || null,
+        basic_auth: combinedBasicAuth,
         bearer_token: bearerToken.trim() || null,
-        rate_limit_rpm: rateLimitRpm.trim() ? Number(rateLimitRpm.trim()) : null,
-        email_auth:
-          edition === "cloud" && emailAuth.trim()
-            ? emailAuth
-                .split(",")
-                .map((s) => s.trim())
-                .filter(Boolean)
-            : [],
+        rate_limit_rpm: typeof rateLimitRpm === "number" ? rateLimitRpm : null,
+        email_auth: edition === "cloud" ? emailAuth : [],
         verify_webhook: edition === "cloud" ? verifyWebhook.trim() || null : null,
       };
+
+      const formattedRoutes = routes
+        .filter((r) => r.key.trim() && r.value.trim())
+        .map((r) => `${r.key.trim()}=${r.value.trim()}`);
+      const formattedReqHeaders = requestHeaders
+        .filter((h) => h.key.trim())
+        .map((h) => `${h.key.trim()}: ${h.value.trim()}`);
+      const formattedResHeaders = responseHeaders
+        .filter((h) => h.key.trim())
+        .map((h) => `${h.key.trim()}: ${h.value.trim()}`);
 
       let tunnel: ManagedTunnel;
       if (mode === "tcp") {
@@ -116,7 +191,8 @@ export function TunnelDrawer({
           profile: activeProfileName ?? null,
           name: name.trim() || null,
           target: cleanTarget,
-          remote_port: remotePort.trim() ? Number(remotePort.trim()) : null,
+          remote_port: typeof remotePort === "number" ? remotePort : null,
+          region: region || null,
           allow_cidrs: allowCidrs,
           deny_cidrs: denyCidrs,
         });
@@ -127,10 +203,13 @@ export function TunnelDrawer({
           folder_path: cleanTarget,
           subdomain: subdomain.trim() || null,
           domain: domain.trim() || null,
+          region: region || null,
           spa,
           dir_listing: dirListing,
           prevent_cors: preventCors,
+          policy,
         });
+        recordRecentFolder(cleanTarget, { spa, dirListing, name: name.trim() || null });
       } else {
         tunnel = await ipc.startHttpTunnel({
           profile: activeProfileName ?? null,
@@ -138,10 +217,11 @@ export function TunnelDrawer({
           target: cleanTarget,
           subdomain: subdomain.trim() || null,
           domain: domain.trim() || null,
+          region: region || null,
           host_header: hostHeader.trim() || null,
-          routes: routes.map((r) => r.trim()).filter(Boolean),
-          request_headers: requestHeaders.map((h) => h.trim()).filter(Boolean),
-          response_headers: responseHeaders.map((h) => h.trim()).filter(Boolean),
+          routes: formattedRoutes,
+          request_headers: formattedReqHeaders,
+          response_headers: formattedResHeaders,
           prevent_cors: preventCors,
           no_vite: noVite,
           policy,
@@ -176,80 +256,84 @@ export function TunnelDrawer({
         </div>
       }
     >
-      <div className="space-y-5 pb-6">
+      <Form
+        processing={starting}
+        onSubmit={() => void handleSubmit()}
+        className="space-y-5 pb-4"
+      >
         {/* Mode Switcher */}
-        <div className="grid grid-cols-3 gap-1 rounded-xl border border-border/60 bg-muted/40 p-1">
-          {(
-            [
-              { id: "http", label: "HTTP", icon: GlobeIcon },
-              { id: "static", label: "Static Folder", icon: FolderOpenIcon },
-              { id: "tcp", label: "TCP", icon: PlugsConnectedIcon },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => {
-                setMode(id);
-                if (id === "tcp" && tab === "routing") setTab("basics");
-              }}
-              className={cn(
-                "flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors",
-                mode === id
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <Icon size={14} weight={mode === id ? "duotone" : "regular"} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
+        <SegmentedControl<"http" | "static" | "tcp">
+          fullWidth
+          ariaLabel="Tunnel protocol"
+          value={mode}
+          onValueChange={(next) => {
+            setMode(next);
+            if (next === "tcp" && tab === "routing") setTab("basics");
+          }}
+          options={[
+            {
+              value: "http",
+              label: "HTTP",
+              icon: <GlobeIcon weight={mode === "http" ? "duotone" : "regular"} />,
+            },
+            {
+              value: "static",
+              label: "Static Folder",
+              icon: <FolderOpenIcon weight={mode === "static" ? "duotone" : "regular"} />,
+            },
+            {
+              value: "tcp",
+              label: "TCP",
+              icon: <PlugsConnectedIcon weight={mode === "tcp" ? "duotone" : "regular"} />,
+            },
+          ]}
+        />
 
         {/* Section Tabs */}
-        <div className="flex items-center gap-1 border-b border-border/50 pb-2">
-          {(
-            [
-              { id: "basics", label: "Basics" },
-              ...(mode !== "tcp" ? [{ id: "routing" as const, label: "Routing & Headers" }] : []),
-              { id: "policies", label: "Access Policies" },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setTab(item.id)}
-              className={cn(
-                "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                tab === item.id
-                  ? "bg-foreground/[0.08] text-foreground"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
+        <UnderlineTabs
+          value={tab}
+          onValueChange={(v) => setTab(v as DrawerTab)}
+          items={[
+            { id: "basics", label: "Basics" },
+            ...(mode !== "tcp" ? [{ id: "routing", label: "Routing & Headers" }] : []),
+            { id: "policies", label: "Access Policies" },
+          ]}
+        />
 
         {tab === "basics" ? (
           <div className="space-y-4">
             {mode === "static" ? (
-              <div className="space-y-2">
-                <TextInput
-                  label="Folder Path"
-                  placeholder={isWindows ? "C:\\path\\to\\dist" : "/path/to/dist"}
-                  value={target}
-                  onChange={setTarget}
-                />
-                <Button variant="outline" size="sm" onClick={() => void handleBrowseFolder()}>
-                  <FolderOpenIcon size={14} className="mr-1.5" />
-                  Choose Folder…
-                </Button>
+              <div className="space-y-1.5">
+                <label className="text-[13px] font-medium text-text-title">Folder Path</label>
+                <InputGroup>
+                  <Input
+                    type="text"
+                    placeholder={isWindows ? "C:\\path\\to\\dist" : "/path/to/dist"}
+                    value={target}
+                    onChange={(e) => setTarget(e.target.value)}
+                    className="font-mono text-[13px]"
+                  />
+                  <InputGroupActions>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => void handleBrowseFolder()}
+                    >
+                      <FolderOpenIcon size={14} />
+                      Browse…
+                    </Button>
+                  </InputGroupActions>
+                </InputGroup>
               </div>
             ) : (
               <TextInput
                 label={mode === "tcp" ? "Local TCP Target" : "Local Target"}
-                placeholder={mode === "tcp" ? "5432 or 127.0.0.1:5432" : "3000 or http://localhost:8000"}
+                placeholder={
+                  mode === "tcp"
+                    ? "5432 or localhost:5432"
+                    : "3000 or http://localhost:8000"
+                }
                 value={target}
                 onChange={setTarget}
                 autoFocus
@@ -258,48 +342,100 @@ export function TunnelDrawer({
 
             <TextInput
               label="Label"
-              placeholder="Optional display name (e.g. api-dev)"
+              optional
+              placeholder="e.g. api-dev"
               value={name}
               onChange={setName}
             />
 
             {mode === "tcp" ? (
-              <TextInput
+              <PortInput
                 label="Remote Port"
+                optional
                 placeholder="Auto-assigned if blank"
                 value={remotePort}
                 onChange={setRemotePort}
               />
             ) : (
-              <div className="grid grid-cols-2 gap-3">
-                <TextInput
-                  label="Subdomain"
-                  placeholder="Optional (e.g. demo)"
-                  value={subdomain}
-                  onChange={setSubdomain}
-                />
-                <TextInput
-                  label="Custom Domain"
-                  placeholder="Optional (e.g. app.acme.dev)"
-                  value={domain}
-                  onChange={setDomain}
-                />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <TextInput
+                    label="Subdomain"
+                    optional
+                    placeholder="e.g. demo"
+                    value={subdomain}
+                    onChange={setSubdomain}
+                  />
+                  {reservedSubdomains.length > 0 ? (
+                    <div className="flex flex-wrap gap-1">
+                      {reservedSubdomains.slice(0, 5).map((sub) => (
+                        <button
+                          key={sub}
+                          type="button"
+                          onClick={() => setSubdomain(sub)}
+                          className="rounded-md bg-surface-recessed px-2 py-0.5 font-mono text-[10.5px] text-text-secondary transition-colors hover:bg-surface-active hover:text-foreground"
+                        >
+                          {sub}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="space-y-1.5">
+                  <TextInput
+                    label="Custom Domain"
+                    optional
+                    placeholder="e.g. app.acme.dev"
+                    value={domain}
+                    onChange={setDomain}
+                  />
+                  {reservedDomains.length > 0 ? (
+                    <div className="flex flex-wrap gap-1">
+                      {reservedDomains.slice(0, 4).map((dom) => (
+                        <button
+                          key={dom}
+                          type="button"
+                          onClick={() => setDomain(dom)}
+                          className="rounded-md bg-surface-recessed px-2 py-0.5 font-mono text-[10.5px] text-text-secondary transition-colors hover:bg-surface-active hover:text-foreground"
+                        >
+                          {dom}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
               </div>
             )}
 
+            {edition === "cloud" && regions.length > 0 ? (
+              <ComboboxInput
+                label="Edge Region"
+                optional
+                placeholder="Automatic (lowest latency)"
+                value={region}
+                onChange={setRegion}
+                options={[
+                  { value: "", label: "Automatic (lowest latency)" },
+                  ...regions.map((r) => ({
+                    value: r.slug,
+                    label: `${r.name} (${r.slug})`,
+                    description: r.healthy ? "Healthy" : "Degraded",
+                  })),
+                ]}
+              />
+            ) : null}
+
             {mode === "static" ? (
-              <div className="space-y-2 pt-1">
-                <SwitchInput
-                  label="Single-Page App Fallback"
-                  hint="Serve index.html for unknown routes"
-                  checked={spa}
-                  onChange={setSpa}
+              <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
+                <SettingRow
+                  title="Single-Page App Fallback"
+                  description="Serve index.html for unknown routes."
+                  control={<Switch checked={spa} onCheckedChange={setSpa} />}
                 />
-                <SwitchInput
-                  label="Directory Listing"
-                  hint="Allow browsing files when no index.html is present"
-                  checked={dirListing}
-                  onChange={setDirListing}
+                <SettingRow
+                  title="Directory Listing"
+                  description="Allow browsing files when no index.html is present."
+                  control={<Switch checked={dirListing} onCheckedChange={setDirListing} />}
                 />
               </div>
             ) : null}
@@ -310,95 +446,125 @@ export function TunnelDrawer({
               <>
                 <TextInput
                   label="Host Header Override"
+                  optional
                   placeholder="rewrite or custom.local"
                   value={hostHeader}
                   onChange={setHostHeader}
                 />
-                <StringListField
+                <KeyValueInput
                   label="Path Prefix Routes"
-                  placeholder="/api=127.0.0.1:8080"
-                  items={routes}
+                  optional
+                  value={routes}
                   onChange={setRoutes}
+                  keyPlaceholder="/api"
+                  valuePlaceholder="localhost:8080"
+                  addLabel="Add route"
                 />
-                <StringListField
+                <KeyValueInput
                   label="Request Headers"
-                  placeholder="X-Forwarded-Env: staging"
-                  items={requestHeaders}
+                  optional
+                  value={requestHeaders}
                   onChange={setRequestHeaders}
+                  keyPlaceholder="X-Forwarded-Env"
+                  valuePlaceholder="staging"
+                  addLabel="Add header"
                 />
-                <StringListField
+                <KeyValueInput
                   label="Response Headers"
-                  placeholder="X-Robots-Tag: noindex"
-                  items={responseHeaders}
+                  optional
+                  value={responseHeaders}
                   onChange={setResponseHeaders}
-                />
-                <SwitchInput
-                  label="Disable Vite HMR Guard"
-                  hint="Skip automatic public/hot rewriting for Laravel/Vite"
-                  checked={noVite}
-                  onChange={setNoVite}
+                  keyPlaceholder="X-Robots-Tag"
+                  valuePlaceholder="noindex"
+                  addLabel="Add header"
                 />
               </>
             ) : null}
-            <SwitchInput
-              label="Permissive CORS Headers"
-              hint="Inject Access-Control-Allow-Origin for cross-origin browser testing"
-              checked={preventCors}
-              onChange={setPreventCors}
-            />
+
+            <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
+              <SettingRow
+                title="Allow Cross-Origin Requests (CORS)"
+                description="Add Access-Control-Allow-Origin headers for browser testing."
+                control={<Switch checked={preventCors} onCheckedChange={setPreventCors} />}
+              />
+              {mode === "http" ? (
+                <SettingRow
+                  title="Disable Vite Hot Reload Fix"
+                  description="Skip automatic public/hot rewriting for Laravel and Vite."
+                  control={<Switch checked={noVite} onCheckedChange={setNoVite} />}
+                />
+              ) : null}
+            </div>
           </div>
         ) : (
           <div className="space-y-4">
             <CidrInput
               label="Allow IP CIDRs"
+              optional
               value={allowCidrs}
               onChange={setAllowCidrs}
             />
             <CidrInput
               label="Deny IP CIDRs"
+              optional
               value={denyCidrs}
               onChange={setDenyCidrs}
             />
+
             {mode !== "tcp" ? (
               <>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <TextInput
-                    label="Basic Auth"
-                    placeholder="user:password"
-                    type="password"
-                    value={basicAuth}
-                    onChange={setBasicAuth}
+                    label="Basic Auth Username"
+                    optional
+                    placeholder="demo"
+                    value={basicAuthUser}
+                    onChange={setBasicAuthUser}
                   />
-                  <TextInput
+                  <PasswordInput
+                    label="Basic Auth Password"
+                    optional
+                    placeholder="••••••••"
+                    value={basicAuthPass}
+                    onChange={setBasicAuthPass}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <PasswordInput
                     label="Bearer Token"
-                    placeholder="Optional shared secret"
-                    type="password"
+                    optional
+                    placeholder="Shared secret"
                     value={bearerToken}
                     onChange={setBearerToken}
                   />
+                  <NumberInput
+                    label="Rate Limit (req / min)"
+                    optional
+                    min={1}
+                    placeholder="e.g. 120"
+                    value={rateLimitRpm}
+                    onChange={setRateLimitRpm}
+                  />
                 </div>
-                <TextInput
-                  label="Rate Limit (req / min)"
-                  placeholder="Optional (e.g. 120)"
-                  value={rateLimitRpm}
-                  onChange={setRateLimitRpm}
-                />
+
                 {edition === "cloud" ? (
-                  <div className="space-y-3 rounded-xl border border-border/50 bg-muted/25 p-3.5">
-                    <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                      <ShieldIcon size={14} weight="duotone" />
-                      <span>Cloud Edge Policies</span>
+                  <div className="space-y-3.5 rounded-xl bg-card-nested p-4">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-text-heading">
+                      <ShieldIcon size={15} weight="duotone" className="text-text-muted" />
+                      <span>Cloud Access Policies</span>
                     </div>
-                    <TextInput
+                    <TagInput
                       label="Allowed Emails / Domains"
-                      placeholder="alice@acme.com, @acme.com"
+                      optional
+                      placeholder="alice@acme.com or @acme.com"
                       value={emailAuth}
                       onChange={setEmailAuth}
                     />
-                    <TextInput
+                    <PasswordInput
                       label="Webhook Signature Verification"
+                      optional
                       placeholder="stripe:whsec_…"
-                      type="password"
                       value={verifyWebhook}
                       onChange={setVerifyWebhook}
                     />
@@ -408,69 +574,7 @@ export function TunnelDrawer({
             ) : null}
           </div>
         )}
-      </div>
+      </Form>
     </Sheet>
-  );
-}
-
-function StringListField({
-  label,
-  placeholder,
-  items,
-  onChange,
-}: {
-  label: string;
-  placeholder: string;
-  items: string[];
-  onChange: (next: string[]) => void;
-}) {
-  const [draft, setDraft] = useState("");
-  const add = () => {
-    const trimmed = draft.trim();
-    if (!trimmed) return;
-    onChange([...items, trimmed]);
-    setDraft("");
-  };
-  return (
-    <div className="space-y-1.5">
-      <label className="text-xs font-medium text-foreground">{label}</label>
-      <div className="flex items-center gap-1.5">
-        <input
-          type="text"
-          value={draft}
-          placeholder={placeholder}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              add();
-            }
-          }}
-          className="h-9 flex-1 rounded-lg border border-input bg-background px-3 font-mono text-xs text-foreground placeholder:text-muted-foreground/60 focus:ring-2 focus:ring-ring/40 focus:outline-none"
-        />
-        <Button type="button" variant="outline" size="sm" onClick={add}>
-          <PlusIcon size={13} />
-        </Button>
-      </div>
-      {items.length > 0 ? (
-        <div className="space-y-1 pt-1">
-          {items.map((item, idx) => (
-            <div
-              key={`${item}-${idx}`}
-              className="flex items-center justify-between rounded-md border border-border/50 bg-muted/30 px-2.5 py-1 font-mono text-xs"
-            >
-              <span className="truncate">{item}</span>
-              <button
-                type="button"
-                onClick={() => onChange(items.filter((_, i) => i !== idx))}
-                className="text-muted-foreground hover:text-destructive"
-              >
-                <TrashIcon size={13} />
-              </button>
-            </div>
-          ))}
-        </div>
-      ) : null}
-    </div>
   );
 }

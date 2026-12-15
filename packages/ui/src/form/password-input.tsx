@@ -27,6 +27,7 @@ export function PasswordInput({
   disabled,
   value,
   onChange,
+  variant = "filled",
   className,
   wrapperClassName,
   ...props
@@ -51,6 +52,7 @@ export function PasswordInput({
         <Input
           id={fieldId}
           name={name}
+          variant={variant}
           type={visible ? "text" : "password"}
           required={required}
           disabled={disabled || processing}

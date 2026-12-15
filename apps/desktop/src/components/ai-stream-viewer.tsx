@@ -57,7 +57,7 @@ export function AiStreamViewer({ events }: { events: SseEventRecord[] }) {
 
   if (events.length === 0) {
     return (
-      <p className="rounded-xl border border-border bg-background/60 px-4 py-6 text-center text-xs text-muted-foreground">
+      <p className="rounded-xl bg-card-nested px-4 py-6 text-center text-xs text-text-secondary">
         No Server-Sent Events captured yet. Streaming chunks appear live as they arrive.
       </p>
     );
@@ -65,53 +65,55 @@ export function AiStreamViewer({ events }: { events: SseEventRecord[] }) {
 
   return (
     <div className="space-y-3">
-      {assembled.length > 0 && (
-        <div className="rounded-2xl border border-brand-accent/35 bg-brand-accent-soft p-4">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-              <SparkleIcon size={15} weight="duotone" className="text-foreground dark:text-brand-accent" />
-              <span>Assembled AI Token Stream</span>
-              {model && (
-                <Badge variant="secondary" className="font-mono text-[10px]">
+      {assembled.length > 0 ? (
+        <div className="rounded-2xl bg-brand-accent-soft p-4">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-text-heading">
+              <SparkleIcon
+                size={15}
+                weight="duotone"
+                className="text-foreground dark:text-brand-accent"
+              />
+              <span>Assembled Response</span>
+              {model ? (
+                <Badge variant="secondary" className="font-mono text-[10.5px]">
                   {model}
                 </Badge>
-              )}
-              <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
+              ) : null}
+              <span className="font-mono text-[11px] font-normal text-text-secondary tabular-nums">
                 {tokenChunks} chunks
               </span>
             </div>
-            <CopyButton value={assembled} />
+            <CopyButton value={assembled} size="xs" />
           </div>
-          <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground selectable">
+          <p className="selectable whitespace-pre-wrap text-xs leading-relaxed text-text-heading">
             {assembled}
           </p>
         </div>
-      )}
+      ) : null}
 
-      <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-background/60">
+      <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
         {events.map((ev) => {
           const pretty = tryPrettyJson(ev.data);
           return (
-            <div key={ev.seq} className="space-y-1.5 px-3.5 py-2.5 text-xs">
+            <div key={ev.seq} className="space-y-1.5 px-4 py-3 text-xs">
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-muted-foreground">#{ev.seq}</span>
-                  {ev.event && (
+                  <span className="font-mono text-text-muted tabular-nums">#{ev.seq}</span>
+                  {ev.event ? (
                     <Badge variant="outline" className="font-mono text-[10px]">
                       {ev.event}
                     </Badge>
-                  )}
-                  {ev.id && (
-                    <span className="font-mono text-[10px] text-muted-foreground">
-                      id: {ev.id}
-                    </span>
-                  )}
+                  ) : null}
+                  {ev.id ? (
+                    <span className="font-mono text-[10.5px] text-text-muted">id: {ev.id}</span>
+                  ) : null}
                 </div>
-                <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                <span className="font-mono text-[10.5px] text-text-hint tabular-nums">
                   {formatUnixMs(ev.timestamp_unix_ms)}
                 </span>
               </div>
-              <pre className="max-h-40 overflow-auto rounded-lg bg-card p-2 font-mono text-[11px] leading-relaxed text-foreground">
+              <pre className="selectable max-h-40 overflow-auto rounded-lg bg-surface-recessed p-2.5 font-mono text-[11px] leading-relaxed text-text-heading">
                 <code>{pretty.isJson ? pretty.formatted : ev.data}</code>
               </pre>
             </div>

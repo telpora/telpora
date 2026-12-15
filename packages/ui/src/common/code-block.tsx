@@ -17,19 +17,19 @@ export function CodeBlock({
   return (
     <div
       className={cn(
-        "overflow-hidden rounded-2xl border border-border bg-card",
+        "overflow-hidden rounded-xl bg-surface-recessed",
         className,
       )}
     >
       {title || copyable ? (
-        <div className="flex items-center justify-between border-b border-border px-3.5 py-2">
-          <span className="text-xs font-medium text-muted-foreground">
-            {title ?? ""}
+        <div className="flex items-center justify-between border-b border-border-subtle px-3.5 py-2">
+          <span className="text-[11.5px] font-medium text-text-muted">
+            {title ?? "Terminal"}
           </span>
           {copyable ? <CopyButton value={code} /> : null}
         </div>
       ) : null}
-      <pre className="overflow-x-auto p-3.5 font-mono text-xs leading-relaxed text-card-foreground">
+      <pre className="overflow-x-auto px-3.5 py-3 font-mono text-xs leading-relaxed text-text-title">
         <code>{code}</code>
       </pre>
     </div>

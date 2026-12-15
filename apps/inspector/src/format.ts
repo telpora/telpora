@@ -28,33 +28,33 @@ export function formatTime(iso: string): string {
 export function methodBadgeClass(method: string): string {
   switch (method.toUpperCase()) {
     case "GET":
-      return "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400";
+      return "bg-success-soft text-success";
     case "POST":
-      return "bg-[var(--brand-accent-soft)] text-foreground dark:text-[var(--brand-accent)]";
+      return "bg-info-soft text-info";
     case "PUT":
     case "PATCH":
-      return "bg-amber-500/12 text-amber-700 dark:text-amber-400";
+      return "bg-warning-soft text-warning";
     case "DELETE":
-      return "bg-red-500/12 text-red-700 dark:text-red-400";
+      return "bg-destructive-soft text-destructive";
     default:
-      return "bg-muted text-muted-foreground";
+      return "bg-surface-recessed text-text-secondary";
   }
 }
 
 export function statusBadgeClass(status: number): string {
   if (status >= 200 && status < 300) {
-    return "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400";
+    return "bg-success-soft text-success";
   }
   if (status >= 300 && status < 400) {
-    return "bg-blue-500/12 text-blue-700 dark:text-blue-400";
+    return "bg-info-soft text-info";
   }
   if (status >= 400 && status < 500) {
-    return "bg-amber-500/12 text-amber-700 dark:text-amber-400";
+    return "bg-warning-soft text-warning";
   }
   if (status >= 500) {
-    return "bg-red-500/12 text-red-700 dark:text-red-400";
+    return "bg-destructive-soft text-destructive";
   }
-  return "bg-muted text-muted-foreground";
+  return "bg-surface-recessed text-text-secondary";
 }
 
 export function tryFormatJson(raw: string): { isJson: boolean; formatted: string } {

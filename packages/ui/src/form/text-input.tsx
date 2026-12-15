@@ -25,6 +25,7 @@ export function TextInput({
   disabled,
   value,
   onChange,
+  variant = "filled",
   wrapperClassName,
   ...props
 }: TextInputProps) {
@@ -46,6 +47,7 @@ export function TextInput({
       <Input
         id={fieldId}
         name={name}
+        variant={variant}
         required={required}
         disabled={disabled || processing}
         aria-invalid={Boolean(resolvedError) || undefined}

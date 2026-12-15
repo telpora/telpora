@@ -25,6 +25,7 @@ import {
   CaretLeftIcon,
   CaretRightIcon,
   MagnifyingGlassIcon,
+  XIcon,
 } from "@phosphor-icons/react";
 import { Button } from "../primitives/button";
 import { Checkbox } from "../primitives/checkbox";
@@ -185,19 +186,21 @@ export function DataTable<TData extends RowData>({
   const rows = table.getRowModel().rows;
   const totalPages = Math.max(1, table.getPageCount());
   const currentPage = table.state.pagination.pageIndex + 1;
+  const isEmpty = !loading && rows.length === 0;
 
   return (
     <div className={cn("flex flex-col gap-3", className)}>
       {searchable || toolbar || (selectedRows.length > 0 && bulkActions) ? (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-1 items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
             {searchable ? (
               <div className="relative w-full max-w-xs">
                 <MagnifyingGlassIcon
                   size={15}
-                  className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground"
+                  className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-text-hint"
                 />
                 <Input
+                  variant="filled"
                   value={activeSearch}
                   onChange={(e) => {
                     const next = e.target.value;
@@ -205,8 +208,21 @@ export function DataTable<TData extends RowData>({
                     else setInternalSearch(next);
                   }}
                   placeholder={searchPlaceholder}
-                  className="pl-9"
+                  className="h-9 bg-card pr-8 pl-9 text-xs"
                 />
+                {activeSearch ? (
+                  <button
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => {
+                      if (onSearchChange) onSearchChange("");
+                      else setInternalSearch("");
+                    }}
+                    className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-md p-0.5 text-text-hint hover:bg-surface-hover hover:text-foreground"
+                  >
+                    <XIcon size={13} />
+                  </button>
+                ) : null}
               </div>
             ) : null}
             {selectedRows.length > 0 && bulkActions ? (
@@ -220,109 +236,113 @@ export function DataTable<TData extends RowData>({
         </div>
       ) : null}
 
-      <div className="overflow-hidden rounded-2xl border border-border bg-card">
-        <Table>
-          <TableHeader>
-            {table.getHeaderGroups().map((headerGroup) => (
-              <TableRow key={headerGroup.id}>
-                {headerGroup.headers.map((header) => {
-                  const canSort = header.column.getCanSort();
-                  const sorted = header.column.getIsSorted();
-                  return (
-                    <TableHead key={header.id}>
-                      {header.isPlaceholder ? null : canSort ? (
-                        <button
-                          type="button"
-                          onClick={header.column.getToggleSortingHandler()}
-                          className="inline-flex items-center gap-1.5 font-medium hover:text-foreground"
-                        >
-                          {flexRender(
+      {isEmpty ? (
+        emptyState ? (
+          <div>{emptyState}</div>
+        ) : (
+          <div className="flex flex-col items-center justify-center rounded-2xl bg-card px-6 py-12 text-center text-xs text-muted-foreground">
+            No results found.
+          </div>
+        )
+      ) : (
+        <div className="overflow-hidden rounded-2xl bg-card">
+          <Table>
+            <TableHeader>
+              {table.getHeaderGroups().map((headerGroup) => (
+                <TableRow key={headerGroup.id}>
+                  {headerGroup.headers.map((header) => {
+                    const canSort = header.column.getCanSort();
+                    const sorted = header.column.getIsSorted();
+                    return (
+                      <TableHead key={header.id}>
+                        {header.isPlaceholder ? null : canSort ? (
+                          <button
+                            type="button"
+                            onClick={header.column.getToggleSortingHandler()}
+                            className="inline-flex items-center gap-1.5 font-medium hover:text-foreground"
+                          >
+                            {flexRender(
+                              header.column.columnDef.header,
+                              header.getContext(),
+                            )}
+                            {sorted === "asc" ? (
+                              <ArrowUpIcon size={13} />
+                            ) : sorted === "desc" ? (
+                              <ArrowDownIcon size={13} />
+                            ) : (
+                              <ArrowsDownUpIcon size={13} className="opacity-45" />
+                            )}
+                          </button>
+                        ) : (
+                          flexRender(
                             header.column.columnDef.header,
                             header.getContext(),
-                          )}
-                          {sorted === "asc" ? (
-                            <ArrowUpIcon size={13} />
-                          ) : sorted === "desc" ? (
-                            <ArrowDownIcon size={13} />
-                          ) : (
-                            <ArrowsDownUpIcon size={13} className="opacity-45" />
-                          )}
-                        </button>
-                      ) : (
-                        flexRender(
-                          header.column.columnDef.header,
-                          header.getContext(),
-                        )
-                      )}
-                    </TableHead>
-                  );
-                })}
-              </TableRow>
-            ))}
-          </TableHeader>
-          <TableBody>
-            {loading ? (
-              Array.from({ length: skeletonRows }).map((_, idx) => (
-                <TableRow key={`skeleton-${idx}`}>
-                  {resolvedColumns.map((__, cIdx) => (
-                    <TableCell key={`skeleton-${idx}-${cIdx}`}>
-                      <Skeleton className="h-4 w-full max-w-40" />
-                    </TableCell>
-                  ))}
+                          )
+                        )}
+                      </TableHead>
+                    );
+                  })}
                 </TableRow>
-              ))
-            ) : rows.length > 0 ? (
-              rows.map((row) => (
-                <TableRow
-                  key={row.id}
-                  data-state={row.getIsSelected() ? "selected" : undefined}
-                  onClick={onRowClick ? () => onRowClick(row.original) : undefined}
-                  className={cn(onRowClick && "cursor-pointer")}
-                >
-                  {row.getAllCells().map((cell) => (
-                    <TableCell key={cell.id}>
-                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                    </TableCell>
+              ))}
+            </TableHeader>
+            <TableBody>
+              {loading
+                ? Array.from({ length: skeletonRows }).map((_, idx) => (
+                    <TableRow key={`skeleton-${idx}`}>
+                      {resolvedColumns.map((__, cIdx) => (
+                        <TableCell key={`skeleton-${idx}-${cIdx}`}>
+                          <Skeleton
+                            className={cn(
+                              "h-4 rounded-md",
+                              cIdx === 0 ? "w-44" : cIdx === resolvedColumns.length - 1 ? "ml-auto w-16" : "w-24",
+                            )}
+                          />
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  ))
+                : rows.map((row) => (
+                    <TableRow
+                      key={row.id}
+                      data-state={row.getIsSelected() ? "selected" : undefined}
+                      onClick={onRowClick ? () => onRowClick(row.original) : undefined}
+                      className={cn(onRowClick && "cursor-pointer")}
+                    >
+                      {row.getAllCells().map((cell) => (
+                        <TableCell key={cell.id}>
+                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        </TableCell>
+                      ))}
+                    </TableRow>
                   ))}
-                </TableRow>
-              ))
-            ) : (
-              <TableRow>
-                <TableCell
-                  colSpan={resolvedColumns.length}
-                  className="h-32 text-center text-muted-foreground"
-                >
-                  {emptyState ?? "No results found."}
-                </TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </div>
+            </TableBody>
+          </Table>
+        </div>
+      )}
 
       {totalPages > 1 ? (
-        <div className="flex items-center justify-between text-xs text-muted-foreground">
-          <span>
+        <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
+          <span className="tabular-nums">
             Page {currentPage} of {totalPages}
           </span>
           <div className="flex items-center gap-1.5">
             <Button
-              variant="outline"
+              variant="secondary"
               size="sm"
               disabled={!table.getCanPreviousPage()}
               onClick={() => table.previousPage()}
             >
-              <CaretLeftIcon size={14} />
+              <CaretLeftIcon size={13} />
               Previous
             </Button>
             <Button
-              variant="outline"
+              variant="secondary"
               size="sm"
               disabled={!table.getCanNextPage()}
               onClick={() => table.nextPage()}
             >
               Next
-              <CaretRightIcon size={14} />
+              <CaretRightIcon size={13} />
             </Button>
           </div>
         </div>

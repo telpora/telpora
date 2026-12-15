@@ -11,25 +11,31 @@ export type AlertVariant = "info" | "success" | "warning" | "destructive";
 
 const VARIANT_MAP: Record<
   AlertVariant,
-  { container: string; icon: React.ReactNode }
+  { container: string; iconBg: string; titleColor: string; icon: React.ReactNode }
 > = {
   info: {
-    container: "border-border bg-card text-card-foreground",
-    icon: <InfoIcon size={18} weight="duotone" className="text-muted-foreground" />,
+    container: "bg-card-nested text-foreground",
+    iconBg: "bg-info-soft text-info",
+    titleColor: "text-text-heading",
+    icon: <InfoIcon size={16} weight="duotone" />,
   },
   success: {
-    container: "border-success/25 bg-success/10 text-foreground",
-    icon: <CheckCircleIcon size={18} weight="duotone" className="text-success" />,
+    container: "bg-success-soft text-foreground",
+    iconBg: "bg-success/15 text-success",
+    titleColor: "text-text-heading",
+    icon: <CheckCircleIcon size={16} weight="duotone" />,
   },
   warning: {
-    container: "border-warning/25 bg-warning/10 text-foreground",
-    icon: <WarningIcon size={18} weight="duotone" className="text-warning" />,
+    container: "bg-warning-soft text-foreground",
+    iconBg: "bg-warning/15 text-warning",
+    titleColor: "text-text-heading",
+    icon: <WarningIcon size={16} weight="duotone" />,
   },
   destructive: {
-    container: "border-destructive/25 bg-destructive/10 text-foreground",
-    icon: (
-      <WarningCircleIcon size={18} weight="duotone" className="text-destructive" />
-    ),
+    container: "bg-destructive-soft text-foreground",
+    iconBg: "bg-destructive/15 text-destructive",
+    titleColor: "text-destructive",
+    icon: <WarningCircleIcon size={16} weight="duotone" />,
   },
 };
 
@@ -48,25 +54,32 @@ export function AlertBanner({
   action,
   className,
 }: AlertBannerProps) {
-  const { container, icon } = VARIANT_MAP[variant];
+  const { container, iconBg, titleColor, icon } = VARIANT_MAP[variant];
 
   return (
     <div
       role={variant === "destructive" ? "alert" : "status"}
       className={cn(
-        "flex items-start gap-3 rounded-2xl border px-4 py-3 text-sm",
+        "flex items-start gap-3 rounded-2xl px-4 py-3.5 text-xs",
         container,
         className,
       )}
     >
-      <span className="mt-0.5 shrink-0">{icon}</span>
+      <span
+        className={cn(
+          "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg",
+          iconBg,
+        )}
+      >
+        {icon}
+      </span>
       <div className="min-w-0 flex-1 space-y-0.5">
-        {title ? <div className="font-medium">{title}</div> : null}
+        {title ? <div className={cn("text-[13.5px] font-semibold", titleColor)}>{title}</div> : null}
         {description ? (
-          <div className="text-xs text-muted-foreground">{description}</div>
+          <div className="text-xs leading-relaxed text-text-body">{description}</div>
         ) : null}
       </div>
-      {action ? <div className="shrink-0">{action}</div> : null}
+      {action ? <div className="shrink-0 self-center">{action}</div> : null}
     </div>
   );
 }

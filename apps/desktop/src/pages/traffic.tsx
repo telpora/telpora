@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowCounterClockwiseIcon,
+  CopySimpleIcon,
   PauseCircleIcon,
-  PlayIcon,
+  PencilSimpleIcon,
   PlusIcon,
   ShieldIcon,
   TrashIcon,
+  WarningIcon,
   WaveformIcon,
-  XCircleIcon,
 } from "@phosphor-icons/react";
 import type {
   AiCopilotConfig,
@@ -17,8 +19,28 @@ import type {
   PausedRequest,
   TrafficStats,
 } from "@telpora/shared";
-import { Button, EmptyState, Modal, SwitchInput, TextInput, cn, toast } from "@telpora/ui";
-import { ipc } from "../lib/ipc";
+import {
+  AlertBanner,
+  Badge,
+  Button,
+  CodeInput,
+  MethodBadge,
+  Modal,
+  NumberInput,
+  ResourceList,
+  ResourceRow,
+  SectionCard,
+  SelectInput,
+  Switch,
+  TextInput,
+  UnderlineTabs,
+  cn,
+  toast,
+} from "@telpora/ui";
+import { BreakpointRuleSheet } from "../components/traffic/breakpoint-rule-sheet";
+import { PausedWorkbench } from "../components/traffic/paused-workbench";
+import { formatDuration } from "../lib/format";
+import { ipc, type DesktopPrefs } from "../lib/ipc";
 import { InspectorPage } from "./inspector";
 
 export interface TrafficPageProps {
@@ -30,6 +52,8 @@ export interface TrafficPageProps {
   pausedRequests: PausedRequest[];
   mocks: MockRule[];
   aiConfig: AiCopilotConfig | null;
+  prefs?: DesktopPrefs | null;
+  onPrefsChanged?: (next: DesktopPrefs) => void;
   initialTab?: "stream" | "paused" | "rules";
   initialScopeFilter?: string | null;
   initialEntryId?: string | null;
@@ -41,6 +65,23 @@ export interface TrafficPageProps {
 
 type TrafficTab = "stream" | "paused" | "rules";
 
+const HTTP_METHOD_OPTIONS = [
+  { value: "", label: "Any Method" },
+  { value: "GET", label: "GET" },
+  { value: "POST", label: "POST" },
+  { value: "PUT", label: "PUT" },
+  { value: "PATCH", label: "PATCH" },
+  { value: "DELETE", label: "DELETE" },
+  { value: "OPTIONS", label: "OPTIONS" },
+];
+
+function phaseShortLabel(phase?: BreakpointRule["phase"]): string {
+  if (phase === "response") return "RES";
+  if (phase === "both") return "REQ+RES";
+  if (phase === "websocket") return "WS";
+  return "REQ";
+}
+
 export function TrafficPage({
   entries,
   tunnels,
@@ -50,6 +91,8 @@ export function TrafficPage({
   pausedRequests,
   mocks,
   aiConfig,
+  prefs,
+  onPrefsChanged,
   initialTab = "stream",
   initialScopeFilter,
   initialEntryId,
@@ -59,155 +102,220 @@ export function TrafficPage({
   onSaveGeneratedDecoder,
 }: TrafficPageProps) {
   const [tab, setTab] = useState<TrafficTab>(initialTab);
-  const [bpModal, setBpModal] = useState(false);
-  const [bpMethod, setBpMethod] = useState("");
-  const [bpPath, setBpPath] = useState("/api/*");
+  const [globalEnabled, setGlobalEnabled] = useState<boolean>(
+    stats?.breakpoints_global_enabled ?? true,
+  );
 
+  // Breakpoint Rule Sheet (create & edit)
+  const [bpSheetOpen, setBpSheetOpen] = useState(false);
+  const [editingBpRule, setEditingBpRule] = useState<BreakpointRule | null>(null);
+
+  // Mock modal (create & edit)
   const [mockModal, setMockModal] = useState(false);
+  const [editingMockId, setEditingMockId] = useState<string | null>(null);
   const [mockMethod, setMockMethod] = useState("GET");
   const [mockPath, setMockPath] = useState("/api/mock");
-  const [mockStatus, setMockStatus] = useState("200");
-  const [mockBody, setMockBody] = useState('{"ok": true}');
+  const [mockStatus, setMockStatus] = useState<number | "">(200);
+  const [mockDelayMs, setMockDelayMs] = useState<number | "">(0);
+  const [mockBody, setMockBody] = useState('{\n  "ok": true\n}');
 
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
 
-  const handleResolvePaused = async (
-    pauseId: string,
-    action: "continue" | "abort",
-  ) => {
+  useEffect(() => {
+    if (typeof stats?.breakpoints_global_enabled === "boolean") {
+      setGlobalEnabled(stats.breakpoints_global_enabled);
+    }
+  }, [stats?.breakpoints_global_enabled]);
+
+  const handleToggleGlobalBreakpoints = async (enabled: boolean) => {
+    setGlobalEnabled(enabled);
     try {
-      await ipc.resolvePausedRequest(
-        pauseId,
-        action === "continue" ? { action: "continue" } : { action: "abort", reason: "Dropped in Workbench" },
-      );
-      toast.success(action === "continue" ? "Request forwarded" : "Request dropped");
+      await ipc.setBreakpointsGlobalStatus(enabled);
       onRefreshRules();
+      toast.success(enabled ? "Breakpoints active" : "All breakpoints muted");
+    } catch (err) {
+      setGlobalEnabled(!enabled);
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleAutoFocus = async (checked: boolean) => {
+    if (!prefs) return;
+    try {
+      const saved = await ipc.saveDesktopPrefs({ ...prefs, auto_focus_breakpoints: checked });
+      onPrefsChanged?.(saved);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleCreateBreakpoint = async () => {
+  const openNewBreakpoint = () => {
+    setEditingBpRule(null);
+    setBpSheetOpen(true);
+  };
+
+  const openEditBreakpoint = (rule: BreakpointRule) => {
+    setEditingBpRule(rule);
+    setBpSheetOpen(true);
+  };
+
+  const handleDuplicateBreakpoint = async (rule: BreakpointRule) => {
     try {
-      const id = crypto.randomUUID();
-      const pattern = bpPath.trim() || "*";
       await ipc.upsertBreakpointRule({
-        id,
-        name: `${bpMethod.trim() || "ANY"} ${pattern}`,
-        enabled: true,
-        scope_key: null,
-        method: bpMethod.trim() ? bpMethod.trim().toUpperCase() : null,
-        path_pattern: pattern,
+        ...rule,
+        id: "",
+        name: `${rule.name} (copy)`,
+        hit_count: 0,
       });
-      setBpModal(false);
-      setBpMethod("");
-      setBpPath("/api/*");
       onRefreshRules();
-      toast.success("Breakpoint rule added");
+      toast.success("Breakpoint duplicated");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleCreateMock = async () => {
+  const openNewMock = () => {
+    setEditingMockId(null);
+    setMockMethod("GET");
+    setMockPath("/api/mock");
+    setMockStatus(200);
+    setMockDelayMs(0);
+    setMockBody('{\n  "ok": true\n}');
+    setMockModal(true);
+  };
+
+  const openEditMock = (rule: MockRule) => {
+    setEditingMockId(rule.id);
+    setMockMethod(rule.method ?? "");
+    setMockPath(rule.path_pattern);
+    setMockStatus(rule.status);
+    setMockDelayMs(rule.delay_ms);
+    setMockBody(rule.body);
+    setMockModal(true);
+  };
+
+  const handleSaveMock = async () => {
     try {
-      const id = crypto.randomUUID();
+      const id = editingMockId ?? crypto.randomUUID();
+      const existing = editingMockId ? mocks.find((m) => m.id === editingMockId) : null;
       const pattern = mockPath.trim() || "*";
       await ipc.upsertMockRule({
         id,
-        name: `${mockMethod.trim() || "ANY"} ${pattern}`,
-        enabled: true,
-        scope_key: null,
-        method: mockMethod.trim() ? mockMethod.trim().toUpperCase() : null,
+        name: `${mockMethod || "ANY"} ${pattern}`,
+        enabled: existing ? existing.enabled : true,
+        scope_key: existing?.scope_key ?? null,
+        method: mockMethod ? mockMethod.toUpperCase() : null,
         path_pattern: pattern,
-        status: Number(mockStatus) || 200,
-        headers: [["content-type", "application/json"]],
+        status: typeof mockStatus === "number" ? mockStatus : 200,
+        headers: existing?.headers ?? [["content-type", "application/json"]],
         body: mockBody,
-        delay_ms: 0,
+        delay_ms: typeof mockDelayMs === "number" ? mockDelayMs : 0,
       });
       setMockModal(false);
       onRefreshRules();
-      toast.success("Mock rule added");
+      toast.success(editingMockId ? "Mock rule updated" : "Mock rule added");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
   };
 
+  const handleSavePausedAsMock = async (mock: MockRule) => {
+    try {
+      await ipc.upsertMockRule(mock);
+      onRefreshRules();
+      toast.success(`Saved local mock for ${mock.path_pattern}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const resolveScopeDisplay = (scopeKey?: string | null) => {
+    if (!scopeKey) return "All tunnels";
+    const t = tunnels.find((tun) => tun.scope_key === scopeKey);
+    return t ? t.name || t.public_urls[0]?.replace(/^https?:\/\//, "") || t.local_target : "Specific tunnel";
+  };
+
+  const hasShadowingMock = (rule: BreakpointRule) => {
+    if (rule.phase === "websocket") return false;
+    return mocks.some(
+      (m) =>
+        m.enabled &&
+        m.path_pattern === rule.path_pattern &&
+        (!m.method || !rule.method || m.method.toUpperCase() === rule.method.toUpperCase()),
+    );
+  };
+
+  const errCount = (stats?.errors_4xx ?? 0) + (stats?.errors_5xx ?? 0);
+  const streamCount = (stats?.ws_entries ?? 0) + (stats?.sse_entries ?? 0);
+
   return (
     <div className="telpora-view-enter flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Native Segmented Tab Bar */}
-      <div className="flex shrink-0 items-center justify-between border-b border-border/50 px-5 py-2">
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setTab("stream")}
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-              tab === "stream"
-                ? "bg-foreground/[0.08] text-foreground"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <WaveformIcon size={13} />
-            <span>Live Stream</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("paused")}
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-              tab === "paused"
-                ? "bg-foreground/[0.08] text-foreground"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <PauseCircleIcon size={13} />
-            <span>Paused</span>
-            {pausedRequests.length > 0 ? (
-              <span className="rounded-full bg-warning px-1.5 py-0.2 font-mono text-[10px] font-semibold text-warning-foreground tabular-nums">
-                {pausedRequests.length}
-              </span>
-            ) : null}
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("rules")}
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-              tab === "rules"
-                ? "bg-foreground/[0.08] text-foreground"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <ShieldIcon size={13} />
-            <span>Rules</span>
-            {breakpoints.length + mocks.length > 0 ? (
-              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                {breakpoints.length + mocks.length}
-              </span>
-            ) : null}
-          </button>
-        </div>
-
-        {tab === "rules" ? (
-          <div className="flex items-center gap-1.5">
-            <Button size="sm" variant="outline" onClick={() => setBpModal(true)}>
-              <PlusIcon size={13} className="mr-1" />
-              Breakpoint
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => setMockModal(true)}>
-              <PlusIcon size={13} className="mr-1" />
-              Mock
-            </Button>
-          </div>
-        ) : null}
+      {/* Unified Top Bar: UnderlineTabs + Live Telemetry Strip */}
+      <div className="shrink-0 px-5 pt-3">
+        <UnderlineTabs
+          value={tab}
+          onValueChange={(v) => setTab(v as TrafficTab)}
+          items={[
+            {
+              id: "stream",
+              label: "Live Stream",
+              icon: <WaveformIcon weight={tab === "stream" ? "duotone" : "regular"} />,
+              count: entries.length,
+            },
+            {
+              id: "paused",
+              label: "Paused",
+              icon: <PauseCircleIcon weight={tab === "paused" ? "duotone" : "regular"} />,
+              count: pausedRequests.length > 0 ? pausedRequests.length : undefined,
+            },
+            {
+              id: "rules",
+              label: "Rules",
+              icon: <ShieldIcon weight={tab === "rules" ? "duotone" : "regular"} />,
+              count: breakpoints.length + mocks.length,
+            },
+          ]}
+          trailing={
+            tab === "rules" ? (
+              <div className="flex items-center gap-1.5">
+                <Button size="xs" variant="outline" onClick={openNewBreakpoint}>
+                  <PlusIcon size={13} />
+                  Breakpoint
+                </Button>
+                <Button size="xs" variant="outline" onClick={openNewMock}>
+                  <PlusIcon size={13} />
+                  Local Mock
+                </Button>
+              </div>
+            ) : stats ? (
+              <div className="flex items-center gap-3 font-mono text-[11px] text-text-secondary tabular-nums">
+                <span>
+                  <strong className="font-semibold text-text-heading">{stats.total_entries}</strong>{" "}
+                  reqs
+                </span>
+                <span className={errCount > 0 ? "text-warning" : undefined}>
+                  {stats.errors_4xx} 4xx ·{" "}
+                  <span className={stats.errors_5xx > 0 ? "text-destructive" : undefined}>
+                    {stats.errors_5xx} 5xx
+                  </span>
+                </span>
+                {streamCount > 0 ? (
+                  <span className="text-info">
+                    {stats.ws_entries} WS · {stats.sse_entries} SSE
+                  </span>
+                ) : null}
+                <span>avg {formatDuration(stats.avg_duration_ms)}</span>
+              </div>
+            ) : undefined
+          }
+        />
       </div>
 
       {/* Body */}
       {tab === "stream" ? (
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-5 py-4">
           <InspectorPage
             entries={entries}
             tunnels={tunnels}
@@ -219,221 +327,367 @@ export function TrafficPage({
             initialEntryId={initialEntryId}
             onOpenTunnelDetail={onSelectTunnel}
             onRefresh={onRefresh}
+            onRefreshRules={onRefreshRules}
             onSaveGeneratedDecoder={onSaveGeneratedDecoder}
           />
         </div>
       ) : tab === "paused" ? (
-        <div className="min-h-0 flex-1 overflow-y-auto p-6">
-          {pausedRequests.length === 0 ? (
-            <EmptyState
-              icon={<PauseCircleIcon size={24} weight="duotone" />}
-              title="No paused requests"
-              description="Requests matching an active breakpoint rule will pause here so you can forward or drop them."
-            />
-          ) : (
-            <div className="mx-auto max-w-[820px] divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card">
-              {pausedRequests.map((req) => (
-                <div
-                  key={req.id}
-                  className="flex items-center justify-between gap-4 px-4 py-3"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 font-mono text-xs">
-                      <span className="font-semibold text-warning">{req.method}</span>
-                      <span className="truncate text-foreground">{req.path}</span>
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">
-                      Tunnel: <span className="font-mono">{req.scope_key}</span>
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <Button
-                      size="sm"
-                      onClick={() => void handleResolvePaused(req.id, "continue")}
-                    >
-                      <PlayIcon size={13} className="mr-1" />
-                      Forward
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void handleResolvePaused(req.id, "abort")}
-                    >
-                      <XCircleIcon size={13} className="mr-1" />
-                      Drop
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <PausedWorkbench
+          pausedRequests={pausedRequests}
+          tunnels={tunnels}
+          autoFocus={Boolean(prefs?.auto_focus_breakpoints)}
+          onToggleAutoFocus={(next) => void handleToggleAutoFocus(next)}
+          onResolved={onRefreshRules}
+          onOpenRules={() => setTab("rules")}
+          onSaveAsMock={handleSavePausedAsMock}
+        />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto p-6">
-          <div className="mx-auto max-w-[840px] space-y-6">
+          <div className="mx-auto max-w-[940px] space-y-6">
+            {!globalEnabled ? (
+              <AlertBanner
+                variant="warning"
+                title="All breakpoints are temporarily muted"
+                description="Live traffic passes through without pausing while your individual rules stay saved."
+                action={
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => void handleToggleGlobalBreakpoints(true)}
+                  >
+                    Resume Breakpoints
+                  </Button>
+                }
+              />
+            ) : null}
+
             {/* Breakpoints */}
-            <section className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">
-                  Breakpoints
-                </h2>
-              </div>
+            <SectionCard
+              flush
+              title="Breakpoints"
+              description="Pause matching HTTP requests, HTTP responses, or WebSocket frames mid-flight."
+              badge={
+                breakpoints.length > 0 ? (
+                  <Badge variant="secondary" className="font-mono tabular-nums">
+                    {breakpoints.length}
+                  </Badge>
+                ) : undefined
+              }
+              actions={
+                <div className="flex items-center gap-3">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-text-secondary">
+                    <Switch
+                      size="sm"
+                      checked={globalEnabled}
+                      onCheckedChange={(checked) => void handleToggleGlobalBreakpoints(checked)}
+                      aria-label="Enable all breakpoints"
+                    />
+                    <span>{globalEnabled ? "Active" : "Muted"}</span>
+                  </label>
+                  <Button size="xs" variant="outline" onClick={openNewBreakpoint}>
+                    <PlusIcon size={13} />
+                    Add Breakpoint
+                  </Button>
+                </div>
+              }
+            >
               {breakpoints.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border/60 px-4 py-6 text-center text-xs text-muted-foreground">
-                  No breakpoint rules configured.
+                <div className="px-5 py-8 text-center text-xs text-text-secondary">
+                  No breakpoint rules configured. Add a rule or click Break on any captured request.
                 </div>
               ) : (
-                <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card">
-                  {breakpoints.map((rule) => (
-                    <div
-                      key={rule.id}
-                      className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5 font-mono">
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-[11px]">
-                          {rule.method ?? "ANY"}
-                        </span>
-                        <span className="truncate text-foreground">{rule.path_pattern}</span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <SwitchInput
-                          label=""
-                          checked={rule.enabled}
-                          onChange={async (checked) => {
-                            await ipc.upsertBreakpointRule({ ...rule, enabled: checked });
-                            onRefreshRules();
-                          }}
-                        />
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await ipc.deleteBreakpointRule(rule.id);
-                            onRefreshRules();
-                          }}
-                          className="text-muted-foreground hover:text-destructive"
-                        >
-                          <TrashIcon size={14} />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <ResourceList contained={false}>
+                  {breakpoints.map((rule) => {
+                    const phase = rule.phase ?? "request";
+                    const condCount = rule.conditions?.length ?? 0;
+                    const hits = rule.hit_count ?? 0;
+                    const exhausted = Boolean(rule.max_hits && hits >= rule.max_hits);
+                    const shadowed = hasShadowingMock(rule);
+                    return (
+                      <ResourceRow
+                        key={rule.id}
+                        onClick={() => openEditBreakpoint(rule)}
+                        title={
+                          <span className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                            <Badge
+                              variant="secondary"
+                              className={cn(
+                                "px-1.5 py-0 text-[10px]",
+                                phase === "response"
+                                  ? "text-info"
+                                  : phase === "request"
+                                    ? "text-warning"
+                                    : undefined,
+                              )}
+                            >
+                              {phaseShortLabel(phase)}
+                            </Badge>
+                            {phase !== "websocket" ? (
+                              <MethodBadge method={rule.method ?? "ANY"} />
+                            ) : null}
+                            <span className="truncate font-medium text-text-heading">
+                              {rule.path_pattern}
+                            </span>
+                            {rule.path_match_mode && rule.path_match_mode !== "glob" ? (
+                              <Badge variant="outline" className="text-[10px]">
+                                {rule.path_match_mode}
+                              </Badge>
+                            ) : null}
+                            {rule.max_hits === 1 ? (
+                              <Badge variant="outline" className="text-[10px]">
+                                one-shot
+                              </Badge>
+                            ) : null}
+                            {shadowed ? (
+                              <span
+                                title="An enabled Local Mock matches this same route and runs before breakpoints."
+                                className="inline-flex items-center gap-1 text-[10.5px] font-sans text-warning"
+                              >
+                                <WarningIcon size={12} weight="fill" />
+                                shadowed by mock
+                              </span>
+                            ) : null}
+                          </span>
+                        }
+                        subtitle={
+                          <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-text-secondary">
+                            <span>{resolveScopeDisplay(rule.scope_key)}</span>
+                            {condCount > 0 ? (
+                              <>
+                                <span>·</span>
+                                <span>
+                                  {condCount} condition{condCount === 1 ? "" : "s"}
+                                </span>
+                              </>
+                            ) : null}
+                            {hits > 0 || rule.max_hits ? (
+                              <>
+                                <span>·</span>
+                                <span className="font-mono tabular-nums">
+                                  {rule.max_hits ? `${hits}/${rule.max_hits} hits` : `${hits} hits`}
+                                </span>
+                              </>
+                            ) : null}
+                          </span>
+                        }
+                        actions={
+                          <div className="flex items-center gap-1.5">
+                            {exhausted ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                title="Reset hit counter & re-enable"
+                                onClick={async () => {
+                                  await ipc.resetBreakpointHits(rule.id);
+                                  onRefreshRules();
+                                  toast.success("Rule re-armed");
+                                }}
+                              >
+                                <ArrowCounterClockwiseIcon size={12} />
+                                Re-arm
+                              </Button>
+                            ) : null}
+                            <Switch
+                              size="sm"
+                              checked={rule.enabled}
+                              aria-label={`Toggle breakpoint ${rule.name}`}
+                              onCheckedChange={async (checked) => {
+                                await ipc.upsertBreakpointRule({ ...rule, enabled: checked });
+                                onRefreshRules();
+                              }}
+                            />
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title="Duplicate rule"
+                              onClick={() => void handleDuplicateBreakpoint(rule)}
+                            >
+                              <CopySimpleIcon size={13} />
+                            </Button>
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title="Edit rule"
+                              onClick={() => openEditBreakpoint(rule)}
+                            >
+                              <PencilSimpleIcon size={13} />
+                            </Button>
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title="Delete rule"
+                              className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
+                              onClick={async () => {
+                                await ipc.deleteBreakpointRule(rule.id);
+                                onRefreshRules();
+                                toast.success("Breakpoint removed");
+                              }}
+                            >
+                              <TrashIcon size={14} />
+                            </Button>
+                          </div>
+                        }
+                      />
+                    );
+                  })}
+                </ResourceList>
               )}
-            </section>
+            </SectionCard>
 
             {/* Local Mocks */}
-            <section className="space-y-2.5">
-              <h2 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">
-                Local Mocks
-              </h2>
+            <SectionCard
+              flush
+              title="Local Mocks"
+              description="Reply immediately to matching requests with a custom HTTP status, delay, and body. Evaluated before breakpoints."
+              badge={
+                mocks.length > 0 ? (
+                  <Badge variant="secondary" className="font-mono tabular-nums">
+                    {mocks.length}
+                  </Badge>
+                ) : undefined
+              }
+              actions={
+                <Button size="xs" variant="outline" onClick={openNewMock}>
+                  <PlusIcon size={13} />
+                  Add Mock
+                </Button>
+              }
+            >
               {mocks.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border/60 px-4 py-6 text-center text-xs text-muted-foreground">
+                <div className="px-5 py-8 text-center text-xs text-text-secondary">
                   No local mock rules configured.
                 </div>
               ) : (
-                <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-card">
+                <ResourceList contained={false}>
                   {mocks.map((rule) => (
-                    <div
+                    <ResourceRow
                       key={rule.id}
-                      className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5 font-mono">
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-[11px]">
-                          {rule.method ?? "ANY"}
+                      onClick={() => openEditMock(rule)}
+                      title={
+                        <span className="flex items-center gap-2 font-mono text-xs">
+                          <MethodBadge method={rule.method ?? "ANY"} />
+                          <span className="truncate font-medium text-text-heading">
+                            {rule.path_pattern}
+                          </span>
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              "font-mono text-[10.5px] tabular-nums",
+                              rule.status >= 500
+                                ? "text-destructive"
+                                : rule.status >= 400
+                                  ? "text-warning"
+                                  : "text-success",
+                            )}
+                          >
+                            HTTP {rule.status}
+                          </Badge>
+                          {rule.delay_ms > 0 ? (
+                            <span className="text-[11px] text-text-muted tabular-nums">
+                              +{rule.delay_ms}ms
+                            </span>
+                          ) : null}
                         </span>
-                        <span className="truncate text-foreground">{rule.path_pattern}</span>
-                        <span className="text-muted-foreground">→ {rule.status}</span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <SwitchInput
-                          label=""
-                          checked={rule.enabled}
-                          onChange={async (checked) => {
-                            await ipc.upsertMockRule({ ...rule, enabled: checked });
-                            onRefreshRules();
-                          }}
-                        />
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await ipc.deleteMockRule(rule.id);
-                            onRefreshRules();
-                          }}
-                          className="text-muted-foreground hover:text-destructive"
-                        >
-                          <TrashIcon size={14} />
-                        </button>
-                      </div>
-                    </div>
+                      }
+                      subtitle={
+                        <span className="truncate font-mono text-[11px] text-text-muted">
+                          {rule.body.replace(/\s+/g, " ").slice(0, 96) || "(empty body)"}
+                        </span>
+                      }
+                      actions={
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            size="sm"
+                            checked={rule.enabled}
+                            aria-label={`Toggle mock ${rule.name}`}
+                            onCheckedChange={async (checked) => {
+                              await ipc.upsertMockRule({ ...rule, enabled: checked });
+                              onRefreshRules();
+                            }}
+                          />
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            title="Edit mock"
+                            onClick={() => openEditMock(rule)}
+                          >
+                            <PencilSimpleIcon size={13} />
+                          </Button>
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            title="Delete mock"
+                            className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
+                            onClick={async () => {
+                              await ipc.deleteMockRule(rule.id);
+                              onRefreshRules();
+                              toast.success("Mock rule removed");
+                            }}
+                          >
+                            <TrashIcon size={14} />
+                          </Button>
+                        </div>
+                      }
+                    />
                   ))}
-                </div>
+                </ResourceList>
               )}
-            </section>
+            </SectionCard>
           </div>
         </div>
       )}
 
-      {/* Add Breakpoint Modal */}
-      <Modal
-        open={bpModal}
-        onOpenChange={setBpModal}
-        title="New Breakpoint Rule"
-        footer={
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" size="sm" onClick={() => setBpModal(false)}>
-              Cancel
-            </Button>
-            <Button size="sm" onClick={() => void handleCreateBreakpoint()}>
-              Add Rule
-            </Button>
-          </div>
-        }
-      >
-        <div className="space-y-3">
-          <TextInput
-            label="HTTP Method"
-            placeholder="POST (leave blank for any)"
-            value={bpMethod}
-            onChange={setBpMethod}
-          />
-          <TextInput
-            label="Path Pattern"
-            placeholder="/webhooks/*"
-            value={bpPath}
-            onChange={setBpPath}
-          />
-        </div>
-      </Modal>
+      {/* Advanced Breakpoint Rule Sheet */}
+      <BreakpointRuleSheet
+        open={bpSheetOpen}
+        onOpenChange={setBpSheetOpen}
+        editingRule={editingBpRule}
+        tunnels={tunnels}
+        onSaved={onRefreshRules}
+      />
 
-      {/* Add Mock Modal */}
+      {/* Add / Edit Mock Modal */}
       <Modal
         open={mockModal}
         onOpenChange={setMockModal}
-        title="New Local Mock Rule"
+        size="lg"
+        title={editingMockId ? "Edit Local Mock Rule" : "New Local Mock Rule"}
+        description="Return a custom response directly without forwarding to your local app."
         footer={
           <div className="flex justify-end gap-2">
             <Button variant="ghost" size="sm" onClick={() => setMockModal(false)}>
               Cancel
             </Button>
-            <Button size="sm" onClick={() => void handleCreateMock()}>
-              Add Mock
+            <Button size="sm" onClick={() => void handleSaveMock()}>
+              {editingMockId ? "Save Changes" : "Add Mock"}
             </Button>
           </div>
         }
       >
-        <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-3">
-            <TextInput
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <SelectInput
               label="Method"
-              placeholder="GET"
               value={mockMethod}
               onChange={setMockMethod}
+              options={HTTP_METHOD_OPTIONS}
             />
-            <TextInput
+            <NumberInput
               label="HTTP Status"
+              min={100}
+              max={599}
               placeholder="200"
               value={mockStatus}
               onChange={setMockStatus}
+            />
+            <NumberInput
+              label="Delay (ms)"
+              optional
+              min={0}
+              max={60000}
+              placeholder="0"
+              value={mockDelayMs}
+              onChange={setMockDelayMs}
             />
           </div>
           <TextInput
@@ -442,11 +696,13 @@ export function TrafficPage({
             value={mockPath}
             onChange={setMockPath}
           />
-          <TextInput
-            label="JSON Body"
-            placeholder='{"ok": true}'
+          <CodeInput
+            label="Response Body (JSON)"
+            language="json"
             value={mockBody}
             onChange={setMockBody}
+            minHeight="140px"
+            maxHeight="260px"
           />
         </div>
       </Modal>

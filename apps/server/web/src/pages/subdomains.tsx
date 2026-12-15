@@ -1,17 +1,28 @@
 import * as React from "react";
 import type { Subdomain } from "@telpora/shared";
-import { GlobeSimpleIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
+import {
+  GlobeSimpleIcon,
+  PlusIcon,
+  ShieldCheckIcon,
+  TrashIcon,
+} from "@phosphor-icons/react";
 import {
   Badge,
   Button,
   ConfirmDialog,
   CopyButton,
-  DataTable,
-  type DataTableColumn,
   EmptyState,
   Form,
+  MetricRow,
   Modal,
+  OverviewCard,
   PageHeader,
+  ResourceList,
+  ResourceListSkeleton,
+  ResourceRow,
+  SearchInput,
+  SectionCard,
+  SplitLayout,
   SubmitButton,
   TextInput,
   toast,
@@ -25,6 +36,7 @@ export interface SubdomainsPageProps {
 export function SubdomainsPage({ baseDomain }: SubdomainsPageProps) {
   const [items, setItems] = React.useState<Subdomain[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [search, setSearch] = React.useState("");
   const [createOpen, setCreateOpen] = React.useState(false);
   const [name, setName] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
@@ -77,70 +89,17 @@ export function SubdomainsPage({ baseDomain }: SubdomainsPageProps) {
     }
   };
 
-  const columns: DataTableColumn<Subdomain, unknown>[] = [
-    {
-      accessorKey: "name",
-      header: "Subdomain",
-      cell: ({ row }) => {
-        const fqdn = `${row.original.name}.${baseDomain}`;
-        return (
-          <div className="flex items-center gap-1.5 font-mono text-xs">
-            <span className="font-medium text-foreground">{fqdn}</span>
-            <CopyButton value={`https://${fqdn}`} />
-          </div>
-        );
-      },
-    },
-    {
-      id: "policy",
-      header: "Edge Policy",
-      enableSorting: false,
-      cell: ({ row }) => {
-        const p = row.original.policy;
-        const badges: string[] = [];
-        if (p?.basic_auth) badges.push("Basic Auth");
-        if (p?.ip_allow?.length) badges.push(`${p.ip_allow.length} CIDRs`);
-        if (p?.hmac) badges.push("HMAC");
-        return badges.length > 0 ? (
-          <div className="flex flex-wrap gap-1">
-            {badges.map((b) => (
-              <Badge key={b} variant="secondary">
-                {b}
-              </Badge>
-            ))}
-          </div>
-        ) : (
-          <span className="text-xs text-muted-foreground">None</span>
-        );
-      },
-    },
-    {
-      accessorKey: "created_at",
-      header: "Reserved",
-      cell: ({ row }) => (
-        <span className="text-xs text-muted-foreground">
-          {formatTimestamp(row.original.created_at)}
-        </span>
-      ),
-    },
-    {
-      id: "actions",
-      header: "",
-      enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex justify-end">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={`Delete ${row.original.name}`}
-            onClick={() => setDeleteTarget(row.original)}
-          >
-            <TrashIcon size={15} />
-          </Button>
-        </div>
-      ),
-    },
-  ];
+  const filtered = items.filter((item) => {
+    if (!search.trim()) return true;
+    return item.name.toLowerCase().includes(search.toLowerCase());
+  });
+
+  const protectedCount = items.filter(
+    (s) =>
+      Boolean(s.policy?.basic_auth) ||
+      Boolean(s.policy?.hmac) ||
+      Boolean(s.policy?.ip_allow?.length),
+  ).length;
 
   return (
     <div className="space-y-6">
@@ -155,27 +114,124 @@ export function SubdomainsPage({ baseDomain }: SubdomainsPageProps) {
         }
       />
 
-      <DataTable
-        data={items}
-        columns={columns}
-        loading={loading}
-        searchable
-        searchPlaceholder="Filter subdomains..."
-        getRowId={(r) => r.id}
-        emptyState={
-          <EmptyState
-            icon={<GlobeSimpleIcon size={22} weight="duotone" />}
-            title="No reserved subdomains"
-            description="Reserve a stable subdomain like `api` or `webhooks` so your URL never changes."
-            action={
-              <Button size="sm" onClick={() => setCreateOpen(true)}>
-                <PlusIcon size={15} />
-                Reserve Subdomain
-              </Button>
-            }
-          />
+      <SplitLayout
+        asideWidth="sm"
+        collapseAside={!loading && items.length === 0}
+        aside={
+          <OverviewCard
+            icon={<GlobeSimpleIcon weight="duotone" />}
+            title="Subdomain Pool"
+          >
+            <MetricRow
+              icon={<GlobeSimpleIcon />}
+              iconTone="accent"
+              label="Reserved"
+              value={items.length}
+            />
+            <MetricRow
+              icon={<ShieldCheckIcon />}
+              iconTone={protectedCount > 0 ? "success" : "neutral"}
+              label="Policy Protected"
+              value={protectedCount}
+            />
+            <MetricRow label="Base Domain" value={`*.${baseDomain}`} mono />
+          </OverviewCard>
         }
-      />
+      >
+        {items.length > 0 ? (
+          <SearchInput
+            value={search}
+            onChange={setSearch}
+            placeholder="Filter reserved subdomains…"
+            wrapperClassName="w-full sm:w-72"
+          />
+        ) : null}
+
+        <SectionCard flush>
+          {loading ? (
+            <div className="p-4">
+              <ResourceListSkeleton rows={4} />
+            </div>
+          ) : (
+            <ResourceList
+              contained={false}
+              emptyState={
+                search.trim() ? (
+                  <EmptyState
+                    filtered
+                    title="No matching subdomains"
+                    description="Try a different search term."
+                    action={
+                      <Button size="sm" variant="outline" onClick={() => setSearch("")}>
+                        Clear filter
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <EmptyState
+                    illustrationName="domains"
+                    title="No reserved subdomains"
+                    description={
+                      <>
+                        Reserve a stable subdomain like{" "}
+                        <code className="font-mono text-text-heading">api</code> or{" "}
+                        <code className="font-mono text-text-heading">webhooks</code> so your URL
+                        never changes across reconnects.
+                      </>
+                    }
+                    action={
+                      <Button size="sm" onClick={() => setCreateOpen(true)}>
+                        <PlusIcon size={15} />
+                        Reserve Subdomain
+                      </Button>
+                    }
+                  />
+                )
+              }
+            >
+              {filtered.map((item) => {
+                const fqdn = `${item.name}.${baseDomain}`;
+                const p = item.policy;
+                const guards: string[] = [];
+                if (p?.basic_auth) guards.push("Basic Auth");
+                if (p?.ip_allow?.length) guards.push(`${p.ip_allow.length} CIDRs`);
+                if (p?.hmac) guards.push("HMAC");
+
+                return (
+                  <ResourceRow
+                    key={item.id}
+                    leading={<GlobeSimpleIcon />}
+                    title={
+                      <>
+                        <span className="font-mono text-[13.5px]">{fqdn}</span>
+                        {guards.map((g) => (
+                          <Badge key={g} variant="secondary" className="text-[11px]">
+                            {g}
+                          </Badge>
+                        ))}
+                      </>
+                    }
+                    subtitle={`Reserved ${formatTimestamp(item.created_at)}`}
+                    actions={
+                      <div className="flex items-center gap-1">
+                        <CopyButton value={`https://${fqdn}`} />
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Delete ${item.name}`}
+                          onClick={() => setDeleteTarget(item)}
+                        >
+                          <TrashIcon size={15} />
+                        </Button>
+                      </div>
+                    }
+                  />
+                );
+              })}
+            </ResourceList>
+          )}
+        </SectionCard>
+      </SplitLayout>
 
       <Modal
         open={createOpen}
@@ -193,7 +249,7 @@ export function SubdomainsPage({ baseDomain }: SubdomainsPageProps) {
             onChange={setName}
             required
           />
-          <div className="flex justify-end gap-2">
+          <div className="flex justify-end gap-2 pt-2">
             <Button
               type="button"
               variant="outline"
@@ -201,7 +257,7 @@ export function SubdomainsPage({ baseDomain }: SubdomainsPageProps) {
             >
               Cancel
             </Button>
-            <SubmitButton loadingLabel="Reserving...">Reserve</SubmitButton>
+            <SubmitButton loadingLabel="Reserving…">Reserve</SubmitButton>
           </div>
         </Form>
       </Modal>

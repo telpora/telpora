@@ -5,6 +5,7 @@ import {
   fetchPausedScopes,
   fetchRequests,
   fetchStats,
+  getBreakpointsGlobalStatus,
   listBreakpointRules,
   listMockRules,
   listPausedRequests,
@@ -28,6 +29,7 @@ import {
   SunIcon,
   TelporaMark,
   TrashIcon,
+  XIcon,
 } from "./icons";
 import {
   normalizeRequest,
@@ -45,9 +47,9 @@ import {
 const METHODS: MethodFilter[] = ["ALL", "GET", "POST", "PUT", "PATCH", "DELETE"];
 const STATUSES: StatusFilter[] = ["ALL", "2xx", "3xx", "4xx", "5xx"];
 const KINDS: Array<{ id: KindFilter; label: string }> = [
-  { id: "ALL", label: "Kind: All" },
+  { id: "ALL", label: "All" },
   { id: "http", label: "HTTP" },
-  { id: "web_socket", label: "WebSocket" },
+  { id: "web_socket", label: "WS" },
   { id: "sse", label: "SSE" },
 ];
 
@@ -77,6 +79,7 @@ export function App() {
   const [pausedScopes, setPausedScopes] = useState<string[]>([]);
   const [stats, setStats] = useState<TrafficStats | null>(null);
   const [breakpoints, setBreakpoints] = useState<BreakpointRule[]>([]);
+  const [breakpointsGlobalEnabled, setBreakpointsGlobalEnabled] = useState(true);
   const [pausedRequests, setPausedRequests] = useState<PausedRequest[]>([]);
   const [mocks, setMocks] = useState<MockRule[]>([]);
   const [replaying, setReplaying] = useState(false);
@@ -92,13 +95,14 @@ export function App() {
 
   const hydrateAll = useCallback(async (signal?: AbortSignal) => {
     try {
-      const [items, st, scopes, bpRules, bpPaused, mockRules] = await Promise.all([
+      const [items, st, scopes, bpRules, bpPaused, mockRules, bpGlobal] = await Promise.all([
         fetchRequests(signal),
         fetchStats(signal).catch(() => null),
         fetchPausedScopes(signal).catch(() => []),
         listBreakpointRules(signal).catch(() => []),
         listPausedRequests(signal).catch(() => []),
         listMockRules(signal).catch(() => []),
+        getBreakpointsGlobalStatus(signal).catch(() => true),
       ]);
       setRequests(items);
       if (st) setStats(st);
@@ -106,6 +110,7 @@ export function App() {
       setBreakpoints(bpRules);
       setPausedRequests(bpPaused);
       setMocks(mockRules);
+      setBreakpointsGlobalEnabled(bpGlobal);
       setSelectedId((prev) => {
         if (prev && items.some((r) => r.id === prev)) return prev;
         return items[0]?.id ?? null;
@@ -121,10 +126,10 @@ export function App() {
       listPausedRequests().then(setPausedRequests),
       listMockRules().then(setMocks),
       fetchStats().then(setStats),
+      getBreakpointsGlobalStatus().then(setBreakpointsGlobalEnabled),
     ]).catch(() => {});
   }, []);
 
-  // Zero-polling live WebSocket push stream
   useEffect(() => {
     const controller = new AbortController();
     void hydrateAll(controller.signal);
@@ -176,6 +181,11 @@ export function App() {
           ]);
         } else if (evt.kind === "breakpoint_resolved") {
           setPausedRequests((prev) => prev.filter((p) => p.id !== evt.pause_id));
+        } else if (evt.kind === "rules_changed") {
+          void Promise.all([
+            listBreakpointRules().then(setBreakpoints),
+            getBreakpointsGlobalStatus().then(setBreakpointsGlobalEnabled),
+          ]).catch(() => {});
         } else if (evt.kind === "cleared") {
           if (!evt.tunnel) {
             setRequests([]);
@@ -198,7 +208,6 @@ export function App() {
     };
   }, [hydrateAll]);
 
-  // Press "/" to focus search
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -332,172 +341,125 @@ export function App() {
     setView("diff");
   };
 
+  const hasActiveFilters =
+    Boolean(search.trim()) ||
+    methodFilter !== "ALL" ||
+    statusFilter !== "ALL" ||
+    kindFilter !== "ALL" ||
+    scopeFilter !== "ALL";
+
+  const clearFilters = () => {
+    setSearch("");
+    setMethodFilter("ALL");
+    setStatusFilter("ALL");
+    setKindFilter("ALL");
+    setScopeFilter("ALL");
+  };
+
   return (
     <div class="flex h-full flex-col bg-background text-foreground">
-      {/* Top navigation bar */}
-      <header class="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-4 py-2.5">
-        <div class="flex items-center gap-3">
+      {/* Slim Top Navigation Bar */}
+      <header class="flex items-center justify-between gap-3 border-b border-border-subtle bg-card px-4 py-2.5">
+        <div class="flex items-center gap-3.5">
           <div class="flex items-center gap-2">
-            <TelporaMark class="h-5 w-9 text-foreground" />
-            <span class="text-sm font-semibold tracking-tight text-foreground">telpora</span>
-            <span class="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground">
+            <TelporaMark class="h-5 w-8 text-foreground" />
+            <span class="text-[15px] font-semibold tracking-tight text-text-heading lowercase">
+              telpora
+            </span>
+            <span class="rounded-md bg-surface-recessed px-2 py-0.5 font-mono text-[10.5px] font-medium text-text-secondary">
               inspector
             </span>
           </div>
 
-          <div class="inline-flex rounded-xl bg-muted p-0.5">
+          <div
+            role="tablist"
+            aria-label="Inspector sections"
+            class="inline-flex items-center gap-0.5 rounded-xl bg-surface-recessed p-1"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={view === "traffic"}
               onClick={() => setView("traffic")}
-              class={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+              class={`h-7 rounded-lg px-3 text-xs font-medium transition-all ${
                 view === "traffic"
-                  ? "bg-card text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
+                  ? "bg-card text-text-heading shadow-xs"
+                  : "text-text-secondary hover:text-text-title"
               }`}
             >
               Traffic
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={view === "intercept"}
               onClick={() => setView("intercept")}
-              class={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+              class={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-all ${
                 view === "intercept"
-                  ? "bg-card text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
+                  ? "bg-card text-text-heading shadow-xs"
+                  : "text-text-secondary hover:text-text-title"
               }`}
             >
-              <ShieldIcon class="size-3" />
+              <ShieldIcon class="size-3.5" />
               <span>Intercept</span>
               {pausedRequests.length > 0 && (
-                <span class="rounded-full bg-amber-500 px-1.5 py-0.2 font-mono text-[10px] font-bold text-black">
+                <span class="rounded-full bg-warning-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-warning leading-none">
                   {pausedRequests.length}
                 </span>
               )}
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={view === "diff"}
               onClick={() => setView("diff")}
-              class={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+              class={`inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-all ${
                 view === "diff"
-                  ? "bg-card text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
+                  ? "bg-card text-text-heading shadow-xs"
+                  : "text-text-secondary hover:text-text-title"
               }`}
             >
-              <DiffIcon class="size-3" />
+              <DiffIcon class="size-3.5" />
               <span>Diff</span>
             </button>
           </div>
+        </div>
 
+        <div class="flex items-center gap-2">
           <button
             type="button"
             onClick={() => void handleToggleCapture()}
             title={capturePaused ? "Resume capture" : "Pause capture"}
-            class="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+            class="inline-flex h-8 items-center gap-2 rounded-xl bg-surface-recessed px-3 text-xs font-medium text-text-heading transition-colors hover:bg-surface-hover"
           >
             <span
-              class={`size-1.5 rounded-full ${
+              class={`size-2 rounded-full ${
                 !connected
                   ? "bg-destructive"
                   : capturePaused
-                    ? "bg-amber-500"
-                    : "bg-[var(--brand-accent)]"
+                    ? "bg-warning"
+                    : "bg-success animate-pulse"
               }`}
             />
             {capturePaused ? (
-              <PlayIcon class="size-3 text-muted-foreground" />
+              <PlayIcon class="size-3 text-text-secondary" />
             ) : (
-              <PauseIcon class="size-3 text-muted-foreground" />
+              <PauseIcon class="size-3 text-text-secondary" />
             )}
             <span>
-              {!connected ? "Reconnecting…" : capturePaused ? "Capture Paused" : "Live Push"}
+              {!connected ? "Reconnecting…" : capturePaused ? "Paused" : "Live"}
             </span>
-            <span class="font-mono text-muted-foreground tabular-nums">({requests.length})</span>
+            <span class="font-mono text-[11px] text-text-muted tabular-nums">
+              {requests.length}
+            </span>
           </button>
-        </div>
-
-        {/* Filters & utility actions */}
-        <div class="flex flex-1 flex-wrap items-center justify-end gap-2">
-          {view === "traffic" && (
-            <>
-              <div class="relative min-w-[170px] max-w-xs flex-1">
-                <SearchIcon class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                <input
-                  ref={searchInputRef}
-                  type="search"
-                  value={search}
-                  onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
-                  placeholder="Filter path, provider, status… (/)"
-                  class="w-full rounded-lg border border-border bg-input py-1.5 pr-3 pl-8 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
-                />
-              </div>
-
-              {availableScopes.length > 1 && (
-                <select
-                  aria-label="Filter by tunnel"
-                  value={scopeFilter}
-                  onChange={(e) => setScopeFilter((e.target as HTMLSelectElement).value)}
-                  class="rounded-lg border border-border bg-input px-2.5 py-1.5 font-mono text-xs text-foreground"
-                >
-                  <option value="ALL">Tunnel: All</option>
-                  {availableScopes.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              )}
-
-              <select
-                aria-label="Filter by kind"
-                value={kindFilter}
-                onChange={(e) => setKindFilter((e.target as HTMLSelectElement).value as KindFilter)}
-                class="rounded-lg border border-border bg-input px-2 py-1.5 font-mono text-xs text-foreground"
-              >
-                {KINDS.map((k) => (
-                  <option key={k.id} value={k.id}>
-                    {k.label}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Filter by HTTP method"
-                value={methodFilter}
-                onChange={(e) =>
-                  setMethodFilter((e.target as HTMLSelectElement).value as MethodFilter)
-                }
-                class="rounded-lg border border-border bg-input px-2 py-1.5 font-mono text-xs text-foreground"
-              >
-                {METHODS.map((m) => (
-                  <option key={m} value={m}>
-                    {m === "ALL" ? "Method: All" : m}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Filter by HTTP status"
-                value={statusFilter}
-                onChange={(e) =>
-                  setStatusFilter((e.target as HTMLSelectElement).value as StatusFilter)
-                }
-                class="rounded-lg border border-border bg-input px-2 py-1.5 font-mono text-xs text-foreground"
-              >
-                {STATUSES.map((s) => (
-                  <option key={s} value={s}>
-                    {s === "ALL" ? "Status: All" : s}
-                  </option>
-                ))}
-              </select>
-            </>
-          )}
 
           <button
             type="button"
             disabled={clearing || requests.length === 0}
             onClick={() => void handleClear()}
             title="Clear captured requests"
-            class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+            class="inline-flex h-8 items-center gap-1.5 rounded-xl bg-surface-recessed px-3 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-heading disabled:opacity-40"
           >
             <TrashIcon class="size-3.5" />
             <span>Clear</span>
@@ -507,43 +469,172 @@ export function App() {
             type="button"
             onClick={toggleTheme}
             aria-label={dark ? "Switch to light theme" : "Switch to dark theme"}
-            class="inline-flex size-8 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            class="inline-flex size-8 items-center justify-center rounded-xl bg-surface-recessed text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-heading"
           >
             {dark ? <SunIcon class="size-4" /> : <MoonIcon class="size-4" />}
           </button>
         </div>
       </header>
 
-      {/* Live stats strip */}
-      {stats && (
-        <div class="flex flex-wrap items-center gap-4 border-b border-border bg-card/50 px-4 py-1.5 font-mono text-[11px] text-muted-foreground">
-          <span>
-            Total: <strong class="text-foreground">{stats.total_entries}</strong>
-          </span>
-          <span>
-            4xx:{" "}
-            <strong class={stats.errors_4xx > 0 ? "text-amber-500" : "text-foreground"}>
-              {stats.errors_4xx}
-            </strong>
-          </span>
-          <span>
-            5xx:{" "}
-            <strong class={stats.errors_5xx > 0 ? "text-red-500" : "text-foreground"}>
-              {stats.errors_5xx}
-            </strong>
-          </span>
-          <span>
-            WS: <strong class="text-foreground">{stats.ws_entries}</strong>
-          </span>
-          <span>
-            SSE: <strong class="text-foreground">{stats.sse_entries}</strong>
-          </span>
-          <span>
-            Mocked: <strong class="text-foreground">{stats.mocked_entries}</strong>
-          </span>
-          <span>
-            Avg: <strong class="text-foreground">{formatDuration(stats.avg_duration_ms)}</strong>
-          </span>
+      {/* Dedicated Traffic Filter & Telemetry Sub-Toolbar */}
+      {view === "traffic" && (
+        <div class="space-y-2 border-b border-border-subtle bg-background px-4 py-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2.5">
+            <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              {/* Search input */}
+              <div class="relative min-w-[200px] max-w-xs flex-1">
+                <SearchIcon class="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-text-hint" />
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  value={search}
+                  onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
+                  placeholder="Search path, provider, status…"
+                  class="h-8 w-full rounded-xl bg-card pr-8 pl-8.5 text-xs text-text-heading placeholder:text-text-hint focus:ring-2 focus:ring-ring focus:outline-none"
+                />
+                {search ? (
+                  <button
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => setSearch("")}
+                    class="absolute top-1/2 right-2 -translate-y-1/2 rounded-md p-0.5 text-text-hint hover:text-text-heading"
+                  >
+                    <XIcon class="size-3" />
+                  </button>
+                ) : (
+                  <kbd class="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 rounded bg-surface-recessed px-1.5 py-0.5 font-mono text-[10px] text-text-hint">
+                    /
+                  </kbd>
+                )}
+              </div>
+
+              {/* Kind pills */}
+              <div class="inline-flex shrink-0 items-center gap-0.5 rounded-xl bg-card p-1" role="group" aria-label="Filter by protocol kind">
+                {KINDS.map((k) => (
+                  <button
+                    key={k.id}
+                    type="button"
+                    onClick={() => setKindFilter(k.id)}
+                    class={`h-6 shrink-0 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium transition-colors ${
+                      kindFilter === k.id
+                        ? "bg-primary text-primary-foreground"
+                        : "text-text-secondary hover:text-text-heading"
+                    }`}
+                  >
+                    {k.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Method pills */}
+              <div class="inline-flex shrink-0 items-center gap-0.5 rounded-xl bg-card p-1" role="group" aria-label="Filter by HTTP method">
+                {METHODS.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setMethodFilter(m)}
+                    class={`h-6 shrink-0 whitespace-nowrap rounded-lg px-2 font-mono text-[11px] font-medium transition-colors ${
+                      methodFilter === m
+                        ? "bg-primary text-primary-foreground"
+                        : "text-text-secondary hover:text-text-heading"
+                    }`}
+                  >
+                    {m === "ALL" ? "Any" : m}
+                  </button>
+                ))}
+              </div>
+
+              {/* Status pills */}
+              <div class="inline-flex shrink-0 items-center gap-0.5 rounded-xl bg-card p-1" role="group" aria-label="Filter by HTTP status">
+                {STATUSES.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setStatusFilter(s)}
+                    class={`h-6 shrink-0 whitespace-nowrap rounded-lg px-2 font-mono text-[11px] font-medium transition-colors ${
+                      statusFilter === s
+                        ? "bg-primary text-primary-foreground"
+                        : "text-text-secondary hover:text-text-heading"
+                    }`}
+                  >
+                    {s === "ALL" ? "All" : s}
+                  </button>
+                ))}
+              </div>
+
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={clearFilters}
+                  class="shrink-0 whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium text-text-secondary transition-colors hover:bg-card hover:text-text-heading"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
+            {/* Inline Telemetry Summary */}
+            {stats && (
+              <div class="hidden shrink-0 items-center gap-3 font-mono text-[11px] text-text-secondary xl:flex tabular-nums">
+                <span>
+                  4xx{" "}
+                  <strong class={stats.errors_4xx > 0 ? "text-warning" : "text-text-heading"}>
+                    {stats.errors_4xx}
+                  </strong>
+                </span>
+                <span>
+                  5xx{" "}
+                  <strong class={stats.errors_5xx > 0 ? "text-destructive" : "text-text-heading"}>
+                    {stats.errors_5xx}
+                  </strong>
+                </span>
+                {stats.mocked_entries > 0 && (
+                  <span>
+                    Mock <strong class="text-text-heading">{stats.mocked_entries}</strong>
+                  </span>
+                )}
+                <span>
+                  Avg <strong class="text-text-heading">{formatDuration(stats.avg_duration_ms)}</strong>
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Dedicated scrollable tunnel scope strip (zero wrapping or viewport overflow) */}
+          {availableScopes.length > 1 && (
+            <div
+              class="flex max-w-full items-center gap-1 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              role="group"
+              aria-label="Filter by tunnel"
+            >
+              <button
+                type="button"
+                onClick={() => setScopeFilter("ALL")}
+                class={`h-6 shrink-0 whitespace-nowrap rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+                  scopeFilter === "ALL"
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-card text-text-secondary hover:text-text-heading"
+                }`}
+              >
+                All Tunnels
+              </button>
+              {availableScopes.map((scope) => (
+                <button
+                  key={scope}
+                  type="button"
+                  title={scope}
+                  onClick={() => setScopeFilter(scope)}
+                  class={`h-6 max-w-[200px] shrink-0 truncate whitespace-nowrap rounded-lg px-2.5 font-mono text-[11px] font-medium transition-colors ${
+                    scopeFilter === scope
+                      ? "bg-primary text-primary-foreground"
+                      : "bg-card text-text-secondary hover:text-text-heading"
+                  }`}
+                >
+                  {scope}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -554,12 +645,14 @@ export function App() {
             breakpoints={breakpoints}
             paused={pausedRequests}
             mocks={mocks}
+            globalEnabled={breakpointsGlobalEnabled}
+            onGlobalEnabledChange={setBreakpointsGlobalEnabled}
             onRefresh={refreshIntercept}
           />
         </div>
       ) : view === "diff" ? (
-        <main class="min-h-0 flex-1 p-3">
-          <div class="h-full overflow-hidden rounded-2xl border border-border bg-card">
+        <main class="min-h-0 flex-1 p-4">
+          <div class="h-full overflow-hidden rounded-2xl bg-card">
             <ResponseDiff
               requests={requests}
               initialLeftId={diffLeftId}
@@ -568,11 +661,11 @@ export function App() {
           </div>
         </main>
       ) : (
-        <main class="grid min-h-0 flex-1 grid-cols-1 gap-3 p-3 md:grid-cols-[380px_1fr] lg:grid-cols-[420px_1fr]">
-          <section class="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border bg-card">
-            <div class="flex items-center justify-between border-b border-border px-3.5 py-2 text-[11px] font-medium text-muted-foreground">
+        <main class="grid min-h-0 flex-1 grid-cols-1 gap-4 p-4 pt-3 md:grid-cols-[372px_1fr] lg:grid-cols-[412px_1fr]">
+          <section class="flex min-h-0 flex-col overflow-hidden rounded-2xl bg-card">
+            <div class="flex items-center justify-between border-b border-border-subtle px-4 py-2.5 text-xs font-medium text-text-secondary">
               <span>Requests</span>
-              <span class="font-mono tabular-nums">
+              <span class="font-mono text-[11px] text-text-muted tabular-nums">
                 {filteredRequests.length}
                 {filteredRequests.length !== requests.length ? ` / ${requests.length}` : ""}
               </span>
@@ -590,7 +683,7 @@ export function App() {
             </div>
           </section>
 
-          <section class="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border bg-card">
+          <section class="flex min-h-0 flex-col overflow-hidden rounded-2xl bg-card">
             <RequestDetail
               request={selectedRequest}
               replaying={replaying}

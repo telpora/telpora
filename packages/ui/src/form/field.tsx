@@ -27,7 +27,7 @@ export function Field({
     <div className={cn("flex flex-col gap-1.5", className)}>
       {label ? (
         <div className="flex items-center justify-between gap-2">
-          <Label htmlFor={id} className="text-sm font-medium text-foreground">
+          <Label htmlFor={id} className="text-xs font-medium text-foreground">
             <span>{label}</span>
             {required ? (
               <span aria-hidden="true" className="text-destructive">

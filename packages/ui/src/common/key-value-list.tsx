@@ -11,26 +11,41 @@ export interface KeyValueItem {
 
 export interface KeyValueListProps {
   items: KeyValueItem[];
+  variant?: "card" | "nested" | "flush";
   className?: string;
 }
 
-export function KeyValueList({ items, className }: KeyValueListProps) {
+const VARIANT_CLASSES = {
+  card: "rounded-2xl bg-card",
+  nested: "rounded-xl bg-card-nested",
+  flush: "bg-transparent",
+} as const;
+
+export function KeyValueList({
+  items,
+  variant = "card",
+  className,
+}: KeyValueListProps) {
   return (
     <dl
       className={cn(
-        "divide-y divide-border rounded-2xl border border-border bg-card",
+        "divide-y divide-border-subtle",
+        VARIANT_CLASSES[variant],
         className,
       )}
     >
       {items.map((item, idx) => (
         <div
           key={idx}
-          className="flex flex-col gap-1 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+          className={cn(
+            "flex flex-col gap-1 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4",
+            variant === "flush" ? "px-0" : "px-4",
+          )}
         >
-          <dt className="shrink-0 text-xs font-medium text-muted-foreground">
+          <dt className="shrink-0 text-xs font-medium text-text-muted">
             {item.label}
           </dt>
-          <dd className="flex min-w-0 items-center gap-1.5 text-sm text-card-foreground">
+          <dd className="flex min-w-0 items-center gap-1.5 text-[13.5px] text-text-title">
             <span className={cn("truncate", item.mono && "font-mono text-xs")}>
               {item.value}
             </span>

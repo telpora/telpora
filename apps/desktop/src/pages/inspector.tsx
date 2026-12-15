@@ -1,14 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowCounterClockwiseIcon,
   ArrowUpRightIcon,
   ArrowsLeftRightIcon,
+  CaretUpDownIcon,
+  CheckIcon,
   CopyIcon,
-  MagnifyingGlassIcon,
   PauseIcon,
   PencilSimpleIcon,
   PlayIcon,
+  PlugsConnectedIcon,
   SparkleIcon,
   TrashIcon,
   XIcon,
@@ -31,18 +33,20 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   EmptyState,
-  FilterGroup,
+  FeatureIllustration,
   KeyValueInput,
+  MasterDetailLayout,
+  MethodBadge,
   Modal,
   PageHeader,
+  ProtocolBadge,
+  SearchInput,
   SelectInput,
-  StatusBadge,
-  SwitchInput,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
+  StatusDot,
+  Switch,
   TextInput,
+  UnderlineTabs,
+  cn,
   detectCodeLanguage,
   toast,
   type KeyValuePair,
@@ -69,35 +73,26 @@ interface InspectorPageProps {
   initialEntryId?: string | null;
   onOpenTunnelDetail?: (tunnelId: string) => void;
   onRefresh: () => void;
+  onRefreshRules?: () => void;
   onSaveGeneratedDecoder?: (toml: string) => void;
 }
 
-type ResourceMode =
+type ResourceGroup =
   | "all"
-  | "fetch"
-  | "doc"
-  | "js"
-  | "css"
-  | "img"
-  | "media"
-  | "font"
-  | "ws"
-  | "sse"
-  | "webhook"
+  | "api"
+  | "webhooks"
+  | "streams"
+  | "pages"
+  | "assets"
   | "other";
 
-const RESOURCE_MODES: Array<{ id: ResourceMode; label: string }> = [
+const RESOURCE_GROUPS: Array<{ id: ResourceGroup; label: string }> = [
   { id: "all", label: "All" },
-  { id: "fetch", label: "Fetch/XHR" },
-  { id: "doc", label: "Doc" },
-  { id: "js", label: "JS" },
-  { id: "css", label: "CSS" },
-  { id: "img", label: "Img" },
-  { id: "media", label: "Media" },
-  { id: "font", label: "Font" },
-  { id: "ws", label: "WS" },
-  { id: "sse", label: "SSE" },
-  { id: "webhook", label: "Webhook" },
+  { id: "api", label: "API / XHR" },
+  { id: "webhooks", label: "Webhooks" },
+  { id: "streams", label: "Streams" },
+  { id: "pages", label: "Pages" },
+  { id: "assets", label: "Assets" },
   { id: "other", label: "Other" },
 ];
 
@@ -108,7 +103,7 @@ const EXPORT_FORMATS = [
   { id: "har", label: "HAR 1.2 (JSON)" },
   { id: "pest", label: "Laravel Pest test" },
   { id: "reqwest", label: "Rust reqwest" },
-  { id: "ai_markdown", label: "Copy for AI (Redacted)" },
+  { id: "ai_markdown", label: "Copy for AI (secrets removed)" },
 ];
 
 function findHeader(headers: Array<[string, string]>, name: string): string {
@@ -119,25 +114,44 @@ function findHeader(headers: Array<[string, string]>, name: string): string {
   return "";
 }
 
-function classifyResource(entry: CapturedExchange): ResourceMode {
-  if (entry.decoded_webhook) return "webhook";
-  if (entry.kind === "web_socket") return "ws";
-  if (entry.kind === "sse") return "sse";
+function classifyResourceGroup(entry: CapturedExchange): Exclude<ResourceGroup, "all"> {
+  if (entry.decoded_webhook) return "webhooks";
+  if (entry.kind === "web_socket" || entry.kind === "sse") return "streams";
 
   const ct = findHeader(entry.response_headers, "content-type").toLowerCase();
-  if (ct.includes("application/json") || ct.includes("application/graphql")) return "fetch";
-  if (ct.includes("text/html")) return "doc";
-  if (ct.includes("javascript") || ct.includes("ecmascript")) return "js";
-  if (ct.includes("text/css")) return "css";
-  if (ct.startsWith("image/")) return "img";
-  if (ct.startsWith("audio/") || ct.startsWith("video/")) return "media";
-  if (ct.startsWith("font/") || ct.includes("woff")) return "font";
+  if (ct.includes("application/json") || ct.includes("application/graphql") || ct.includes("application/xml")) {
+    return "api";
+  }
+  if (ct.includes("text/html")) return "pages";
+  if (
+    ct.includes("javascript") ||
+    ct.includes("ecmascript") ||
+    ct.includes("text/css") ||
+    ct.startsWith("image/") ||
+    ct.startsWith("audio/") ||
+    ct.startsWith("video/") ||
+    ct.startsWith("font/") ||
+    ct.includes("woff")
+  ) {
+    return "assets";
+  }
 
   const path = entry.path.split("?")[0].toLowerCase();
-  if (path.endsWith(".js") || path.endsWith(".mjs") || path.endsWith(".ts")) return "js";
-  if (path.endsWith(".css")) return "css";
-  if (/\.(png|jpe?g|gif|svg|webp|ico)$/.test(path)) return "img";
-  if (/\.(woff2?|ttf|otf|eot)$/.test(path)) return "font";
+  if (
+    path.endsWith(".js") ||
+    path.endsWith(".mjs") ||
+    path.endsWith(".ts") ||
+    path.endsWith(".css") ||
+    /\.(png|jpe?g|gif|svg|webp|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav)$/.test(path)
+  ) {
+    return "assets";
+  }
+  if (path.startsWith("/api/") || path.startsWith("/graphql") || path.startsWith("/trpc")) {
+    return "api";
+  }
+  if (path.includes("webhook") || path.includes("/hooks/")) {
+    return "webhooks";
+  }
   return "other";
 }
 
@@ -170,13 +184,17 @@ export function InspectorPage({
   initialEntryId,
   onOpenTunnelDetail,
   onRefresh,
+  onRefreshRules,
   onSaveGeneratedDecoder,
 }: InspectorPageProps) {
   const [selectedId, setSelectedId] = useState<string | null>(
     initialEntryId ?? entries[0]?.id ?? null,
   );
+  const [detailTab, setDetailTab] = useState<"request" | "response" | "ws" | "sse">("request");
   const [scopeFilter, setScopeFilter] = useState(initialScopeFilter ?? "ALL");
-  const [resourceMode, setResourceMode] = useState<ResourceMode>("all");
+  const [scopeModalOpen, setScopeModalOpen] = useState(false);
+  const [scopeSearch, setScopeSearch] = useState("");
+  const [resourceGroup, setResourceGroup] = useState<ResourceGroup>("all");
   const [methodFilter, setMethodFilter] = useState("ALL");
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [search, setSearch] = useState("");
@@ -214,15 +232,153 @@ export function InspectorPage({
     if (initialEntryId) setSelectedId(initialEntryId);
   }, [initialEntryId]);
 
-  const scopePills = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const e of entries) {
-      if (e.scope_key) counts.set(e.scope_key, (counts.get(e.scope_key) ?? 0) + 1);
+  const scopeLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const t of tunnels) {
+      if (t.scope_key) {
+        const cleanHost = t.public_urls[0]?.replace(/^https?:\/\//, "");
+        map.set(t.scope_key, t.name || cleanHost || t.local_target);
+      }
     }
-    return Array.from(counts.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([scopeKey, count]) => ({ id: scopeKey, label: scopeKey, count }));
-  }, [entries]);
+    for (const e of entries) {
+      if (!e.scope_key || map.has(e.scope_key)) continue;
+      const host = findHeader(e.request_headers, "host").trim();
+      if (host) {
+        map.set(e.scope_key, host);
+      }
+    }
+    return map;
+  }, [tunnels, entries]);
+
+  const formatScopeLabel = useCallback(
+    (scopeKey?: string | null): string => {
+      if (!scopeKey) return "Tunnel";
+      const resolved = scopeLabelMap.get(scopeKey);
+      if (resolved) return resolved;
+      const tunMatch = scopeKey.match(/tun_([a-z0-9]{4})/i);
+      if (tunMatch) return `Past tunnel · ${tunMatch[1]}`;
+      return scopeKey.length > 24 ? `${scopeKey.slice(0, 20)}…` : scopeKey;
+    },
+    [scopeLabelMap],
+  );
+
+  const scopeDirectory = useMemo(() => {
+    const tunnelByScope = new Map<string, ManagedTunnel>();
+    for (const t of tunnels) {
+      if (t.scope_key) tunnelByScope.set(t.scope_key, t);
+    }
+
+    const statsByScope = new Map<
+      string,
+      {
+        count: number;
+        errors: number;
+        lastSeenMs: number;
+        host: string;
+        sampleReq: string;
+      }
+    >();
+
+    for (const e of entries) {
+      if (!e.scope_key) continue;
+      const existing = statsByScope.get(e.scope_key);
+      const isErr = e.status >= 400;
+      const host = findHeader(e.request_headers, "host").trim();
+      const sampleReq = `${e.method} ${e.path}`;
+      if (!existing) {
+        statsByScope.set(e.scope_key, {
+          count: 1,
+          errors: isErr ? 1 : 0,
+          lastSeenMs: e.timestamp_unix_ms,
+          host,
+          sampleReq,
+        });
+      } else {
+        existing.count += 1;
+        if (isErr) existing.errors += 1;
+        if (e.timestamp_unix_ms > existing.lastSeenMs) {
+          existing.lastSeenMs = e.timestamp_unix_ms;
+          existing.sampleReq = sampleReq;
+        }
+        if (!existing.host && host) existing.host = host;
+      }
+    }
+
+    const allKeys = new Set<string>([...tunnelByScope.keys(), ...statsByScope.keys()]);
+
+    const active: Array<{
+      scopeKey: string;
+      tunnel: ManagedTunnel;
+      label: string;
+      publicHost: string;
+      localTarget: string;
+      count: number;
+      errors: number;
+      lastSeenMs: number;
+    }> = [];
+
+    const stopped: Array<{
+      scopeKey: string;
+      label: string;
+      sampleReq: string;
+      count: number;
+      errors: number;
+      lastSeenMs: number;
+    }> = [];
+
+    for (const scopeKey of allKeys) {
+      const tunnel = tunnelByScope.get(scopeKey);
+      const st = statsByScope.get(scopeKey);
+      if (tunnel) {
+        const publicHost = tunnel.public_urls[0]?.replace(/^https?:\/\//, "") ?? "";
+        active.push({
+          scopeKey,
+          tunnel,
+          label: tunnel.name || publicHost || tunnel.local_target,
+          publicHost,
+          localTarget: tunnel.local_target,
+          count: st?.count ?? 0,
+          errors: st?.errors ?? 0,
+          lastSeenMs: st?.lastSeenMs ?? tunnel.started_at_unix_ms,
+        });
+      } else if (st) {
+        const tunMatch = scopeKey.match(/tun_([a-z0-9]{4})/i);
+        const fallbackLabel = tunMatch ? `Past tunnel · ${tunMatch[1]}` : "Past tunnel";
+        stopped.push({
+          scopeKey,
+          label: st.host || fallbackLabel,
+          sampleReq: st.sampleReq,
+          count: st.count,
+          errors: st.errors,
+          lastSeenMs: st.lastSeenMs,
+        });
+      }
+    }
+
+    active.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+    stopped.sort((a, b) => b.lastSeenMs - a.lastSeenMs);
+
+    return { active, stopped, totalScopes: active.length + stopped.length };
+  }, [tunnels, entries]);
+
+  const filteredScopeDirectory = useMemo(() => {
+    const q = scopeSearch.trim().toLowerCase();
+    if (!q) return scopeDirectory;
+    return {
+      active: scopeDirectory.active.filter(
+        (item) =>
+          item.label.toLowerCase().includes(q) ||
+          item.publicHost.toLowerCase().includes(q) ||
+          item.localTarget.toLowerCase().includes(q),
+      ),
+      stopped: scopeDirectory.stopped.filter(
+        (item) =>
+          item.label.toLowerCase().includes(q) ||
+          item.sampleReq.toLowerCase().includes(q),
+      ),
+      totalScopes: scopeDirectory.totalScopes,
+    };
+  }, [scopeDirectory, scopeSearch]);
 
   const activeTunnelForScope = useMemo(
     () =>
@@ -232,11 +388,32 @@ export function InspectorPage({
     [tunnels, scopeFilter],
   );
 
+  const scopedEntries = useMemo(
+    () =>
+      scopeFilter === "ALL" ? entries : entries.filter((e) => e.scope_key === scopeFilter),
+    [entries, scopeFilter],
+  );
+
+  const resourceGroupCounts = useMemo(() => {
+    const counts: Record<ResourceGroup, number> = {
+      all: scopedEntries.length,
+      api: 0,
+      webhooks: 0,
+      streams: 0,
+      pages: 0,
+      assets: 0,
+      other: 0,
+    };
+    for (const e of scopedEntries) {
+      counts[classifyResourceGroup(e)] += 1;
+    }
+    return counts;
+  }, [scopedEntries]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return entries.filter((e) => {
-      if (scopeFilter !== "ALL" && e.scope_key !== scopeFilter) return false;
-      if (resourceMode !== "all" && classifyResource(e) !== resourceMode) return false;
+    return scopedEntries.filter((e) => {
+      if (resourceGroup !== "all" && classifyResourceGroup(e) !== resourceGroup) return false;
       if (methodFilter !== "ALL" && e.method !== methodFilter) return false;
       if (statusFilter === "2xx" && !(e.status >= 200 && e.status < 300)) return false;
       if (statusFilter === "3xx" && !(e.status >= 300 && e.status < 400)) return false;
@@ -247,12 +424,12 @@ export function InspectorPage({
         .toLowerCase()
         .includes(q);
     });
-  }, [entries, scopeFilter, resourceMode, methodFilter, statusFilter, search]);
+  }, [scopedEntries, resourceGroup, methodFilter, statusFilter, search]);
 
   const rowVirtualizer = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => listParentRef.current,
-    estimateSize: () => 58,
+    estimateSize: () => 62,
     overscan: 12,
   });
 
@@ -264,6 +441,21 @@ export function InspectorPage({
       null,
     [filtered, entries, selectedId],
   );
+
+  useEffect(() => {
+    if (!selected) return;
+    if (selected.kind === "sse" && detailTab !== "sse") {
+      setDetailTab("sse");
+    } else if (selected.kind === "web_socket" && detailTab === "sse") {
+      setDetailTab("ws");
+    } else if (
+      selected.kind === "http" &&
+      ((detailTab === "ws" && selected.ws_frames.length === 0) ||
+        (detailTab === "sse" && selected.sse_events.length === 0))
+    ) {
+      setDetailTab("request");
+    }
+  }, [selected?.id]);
 
   const activeScopeKey = scopeFilter === "ALL" ? "*" : scopeFilter;
   const capturePaused =
@@ -425,7 +617,15 @@ export function InspectorPage({
     [diffResult, diffOnlyChanges],
   );
 
-  const visibleDiffHeaders = useMemo(
+  const visibleDiffReqHeaders = useMemo(
+    () =>
+      (diffResult?.request_headers ?? []).filter(
+        (h) => !diffOnlyChanges || h.kind !== "unchanged",
+      ),
+    [diffResult, diffOnlyChanges],
+  );
+
+  const visibleDiffRespHeaders = useMemo(
     () =>
       (diffResult?.response_headers ?? []).filter(
         (h) => !diffOnlyChanges || h.kind !== "unchanged",
@@ -437,11 +637,11 @@ export function InspectorPage({
     <div
       className={
         embedded
-          ? "flex h-full min-h-0 flex-col gap-3"
+          ? "flex h-full min-h-0 flex-col gap-3.5"
           : "flex h-[calc(100dvh-100px)] min-h-[520px] flex-col gap-3.5"
       }
     >
-      {!embedded && (
+      {!embedded ? (
         <PageHeader
           title="Inspector"
           description={
@@ -483,77 +683,78 @@ export function InspectorPage({
             </div>
           }
         />
-      )}
+      ) : null}
 
-      {embedded && capturePaused && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/10 px-3.5 py-2 text-xs">
-          <div className="flex items-center gap-2 text-warning">
-            <PauseIcon className="size-3.5 shrink-0" />
-            <span>
-              Traffic capture is paused for <strong>{scopeFilter}</strong>. Requests still forward
-              normally.
-            </span>
-          </div>
-          <Button size="xs" variant="outline" onClick={() => void handleToggleCapture()}>
-            <PlayIcon className="size-3" />
-            Resume
-          </Button>
-        </div>
-      )}
+      {embedded && capturePaused ? (
+        <AlertBanner
+          variant="warning"
+          title={`Traffic capture is paused for ${formatScopeLabel(scopeFilter)}`}
+          description="Requests continue forwarding to localhost normally."
+          action={
+            <Button size="xs" variant="outline" onClick={() => void handleToggleCapture()}>
+              <PlayIcon className="size-3" />
+              Resume
+            </Button>
+          }
+        />
+      ) : null}
 
-      {/* DevTools-Grade Filter Toolbar */}
-      <div className="space-y-2 rounded-2xl border border-border/50 bg-card p-3">
-        {!embedded && scopePills.length > 0 && (
-          <div className="flex min-w-0 items-center gap-2 border-b border-border/50 pb-2">
-            <span className="shrink-0 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
-              Scope
-            </span>
-            <FilterGroup
-              className="flex-1"
-              ariaLabel="Filter traffic by tunnel scope"
-              value={scopeFilter}
-              onValueChange={setScopeFilter}
-              items={[
-                { id: "ALL", label: "All Tunnels", count: entries.length },
-                ...scopePills,
-              ]}
-            />
-            {activeTunnelForScope && onOpenTunnelDetail && (
-              <Button
-                size="xs"
-                variant="ghost"
-                className="shrink-0 text-brand-accent-foreground dark:text-brand-accent"
-                onClick={() => onOpenTunnelDetail(activeTunnelForScope.id)}
-              >
-                Open {activeTunnelForScope.name} Workspace
-                <ArrowUpRightIcon className="size-3.5" />
-              </Button>
-            )}
-          </div>
-        )}
-
-        {/* Search + Method/Status selects */}
+      {/* Compact 2-Row Filter Card */}
+      <div className="space-y-2.5 rounded-2xl bg-card p-3.5">
+        {/* Row 1: Search + Tunnel Switcher + Method/Status + Capture Controls */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[200px] flex-1">
-            <MagnifyingGlassIcon className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search path, webhook provider, event, status…"
-              className="h-8 w-full rounded-xl border border-input bg-background/80 pr-8 pl-8 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
-            />
-            {search && (
+          <SearchInput
+            value={search}
+            onChange={setSearch}
+            placeholder="Search path, webhook provider, event, status…"
+            wrapperClassName="min-w-[200px] flex-1"
+            className="h-9 text-xs"
+          />
+
+          {scopeDirectory.totalScopes > 0 ? (
+            <div className="inline-flex h-9 items-center overflow-hidden rounded-xl border border-input-border bg-input transition-colors hover:border-input-border-hover hover:bg-input-hover">
               <button
                 type="button"
-                aria-label="Clear search"
-                onClick={() => setSearch("")}
-                className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                onClick={() => {
+                  setScopeSearch("");
+                  setScopeModalOpen(true);
+                }}
+                className="flex h-full items-center gap-2 px-3 text-xs font-medium text-text-heading"
               >
-                <XIcon className="size-3.5" />
+                {scopeFilter === "ALL" ? (
+                  <>
+                    <PlugsConnectedIcon size={14} className="shrink-0 text-text-muted" />
+                    <span>All Tunnels</span>
+                    <span className="font-mono text-[11px] text-text-muted tabular-nums">
+                      {entries.length}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <StatusDot
+                      status={activeTunnelForScope ? "active" : "inactive"}
+                      pulse={Boolean(activeTunnelForScope)}
+                    />
+                    <span className="max-w-[140px] truncate">
+                      {formatScopeLabel(scopeFilter)}
+                    </span>
+                  </>
+                )}
+                <CaretUpDownIcon size={12} className="shrink-0 text-text-muted" />
               </button>
-            )}
-          </div>
+              {scopeFilter !== "ALL" ? (
+                <button
+                  type="button"
+                  title="Show all tunnels"
+                  onClick={() => setScopeFilter("ALL")}
+                  className="flex h-full items-center border-l border-border-subtle px-2 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-heading"
+                >
+                  <XIcon size={12} />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="w-32">
             <SelectInput
               value={methodFilter}
@@ -577,34 +778,86 @@ export function InspectorPage({
               ]}
             />
           </div>
+          {embedded ? (
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                title={capturePaused ? "Resume capture" : "Pause capture"}
+                onClick={() => void handleToggleCapture()}
+              >
+                {capturePaused ? <PlayIcon size={14} /> : <PauseIcon size={14} />}
+                {capturePaused ? "Resume" : "Pause"}
+              </Button>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                title={`Clear (${filtered.length})`}
+                disabled={entries.length === 0}
+                onClick={() =>
+                  void ipc
+                    .clearInspectorEntries(scopeFilter === "ALL" ? null : scopeFilter)
+                    .then(() => {
+                      setSelectedId(null);
+                      onRefresh();
+                    })
+                }
+              >
+                <TrashIcon size={14} />
+              </Button>
+            </div>
+          ) : null}
         </div>
 
-        {/* Chrome DevTools Resource Type Strip */}
-        <div className="flex items-center gap-2 border-t border-border/50 pt-2">
-          <FilterGroup
-            className="flex-1"
-            ariaLabel="Filter by resource type"
-            value={resourceMode}
-            onValueChange={(v) => setResourceMode(v as ResourceMode)}
-            items={RESOURCE_MODES}
-          />
-          <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-            {filtered.length} / {entries.length}
-          </span>
-        </div>
+        {/* Row 2: Tab-Style Grouped Network Types */}
+        <UnderlineTabs
+          className="border-b-0"
+          value={resourceGroup}
+          onValueChange={(v) => setResourceGroup(v as ResourceGroup)}
+          items={RESOURCE_GROUPS.map((group) => ({
+            id: group.id,
+            label: group.label,
+            count: resourceGroupCounts[group.id] > 0 || group.id === "all"
+              ? resourceGroupCounts[group.id]
+              : undefined,
+          }))}
+          trailing={
+            <div className="flex shrink-0 items-center gap-2">
+              {activeTunnelForScope && onOpenTunnelDetail ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => onOpenTunnelDetail(activeTunnelForScope.id)}
+                >
+                  {activeTunnelForScope.name}
+                  <ArrowUpRightIcon size={12} />
+                </Button>
+              ) : null}
+              <span className="font-mono text-[11px] text-text-muted tabular-nums">
+                {filtered.length} / {entries.length}
+              </span>
+            </div>
+          }
+        />
       </div>
 
-      {/* Main Split View: Virtualized List + Syntax-Highlighted Detail */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 lg:grid-cols-[360px_1fr]">
-        {/* Virtualized Request List */}
-        <div className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border/50 bg-card">
-          {filtered.length === 0 ? (
+      {/* Main Split View: Layered MasterDetailLayout */}
+      <MasterDetailLayout
+        masterWidth="lg"
+        className="p-0"
+        master={
+          filtered.length === 0 ? (
             <div className="flex flex-1 items-center justify-center p-6">
               <EmptyState
+                illustration={
+                  entries.length === 0 ? (
+                    <FeatureIllustration name="traces" size="md" />
+                  ) : undefined
+                }
                 title={entries.length === 0 ? "Waiting for traffic" : "No matching requests"}
                 description={
                   entries.length === 0
-                    ? "HTTP, WebSocket, and SSE requests appear live from telporad."
+                    ? "HTTP, WebSocket, and SSE requests appear here live."
                     : "Adjust your scope, resource type, or search filters."
                 }
               />
@@ -637,52 +890,64 @@ export function InspectorPage({
                         height: `${vRow.size}px`,
                         transform: `translateY(${vRow.start}px)`,
                       }}
-                      className={`flex flex-col justify-center gap-1 border-b border-border/50 px-3.5 text-left transition-colors ${
-                        isSelected ? "bg-brand-accent-soft" : "hover:bg-foreground/[0.035]"
-                      }`}
+                      className={cn(
+                        "flex flex-col justify-center gap-1 border-b border-border-subtle px-4 text-left transition-colors",
+                        isSelected ? "bg-surface-active" : "hover:bg-surface-hover",
+                      )}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1.5 font-mono text-xs">
-                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                            {entry.method}
-                          </Badge>
-                          {entry.kind !== "http" && (
-                            <Badge variant="secondary" className="px-1 py-0 text-[9px] uppercase">
-                              {entry.kind === "web_socket" ? "WS" : "SSE"}
-                            </Badge>
-                          )}
-                          {entry.mocked && (
-                            <Badge variant="secondary" className="px-1 py-0 text-[9px]">
+                        <div className="flex min-w-0 items-center gap-2 font-mono text-xs">
+                          <MethodBadge method={entry.method} />
+                          {entry.kind !== "http" ? (
+                            <ProtocolBadge
+                              protocol={entry.kind === "web_socket" ? "WS" : "SSE"}
+                            />
+                          ) : null}
+                          {entry.mocked ? (
+                            <Badge variant="secondary" className="px-1.5 py-0 text-[9.5px]">
                               MOCK
                             </Badge>
-                          )}
-                          <span className="truncate font-medium text-foreground">
+                          ) : null}
+                          <span className="truncate font-medium text-text-heading">
                             {entry.path}
                           </span>
                         </div>
-                        <StatusBadge
-                          status={
+                        <span
+                          className={cn(
+                            "shrink-0 font-mono text-xs font-semibold tabular-nums",
                             entry.status >= 500
-                              ? "error"
+                              ? "text-destructive"
                               : entry.status >= 400
-                                ? "warning"
-                                : "active"
-                          }
-                          label={String(entry.status || "—")}
-                        />
+                                ? "text-warning"
+                                : entry.status >= 300
+                                  ? "text-info"
+                                  : "text-success",
+                          )}
+                        >
+                          {entry.status || "—"}
+                        </span>
                       </div>
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-text-secondary">
                         <div className="flex min-w-0 items-center gap-1.5 truncate">
-                          {entry.decoded_webhook && (
-                            <span className="truncate rounded bg-brand-accent-soft px-1.5 py-0 text-[10px] font-medium text-foreground dark:text-brand-accent">
+                          {entry.intercepted ? (
+                            <span className="shrink-0 rounded-md bg-warning-soft px-1.5 py-0.5 text-[10px] font-medium text-warning">
+                              Intercepted
+                            </span>
+                          ) : null}
+                          {entry.decoded_webhook ? (
+                            <span className="truncate rounded-md bg-brand-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-foreground dark:text-brand-accent">
                               {entry.decoded_webhook.provider}
                               {entry.decoded_webhook.event_type
                                 ? ` · ${entry.decoded_webhook.event_type}`
                                 : ""}
                             </span>
+                          ) : (
+                            <span className="truncate text-[10.5px] text-text-hint">
+                              {formatScopeLabel(entry.scope_key)}
+                            </span>
                           )}
                         </div>
-                        <span className="shrink-0 font-mono text-[10px] tabular-nums">
+                        <span className="shrink-0 font-mono text-[10.5px] text-text-muted tabular-nums">
                           {formatDuration(entry.duration_ms)} · {formatUnixMs(entry.timestamp_unix_ms)}
                         </span>
                       </div>
@@ -691,29 +956,44 @@ export function InspectorPage({
                 })}
               </div>
             </div>
-          )}
-        </div>
-
-        {/* Right Detail Panel */}
-        <div className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border/50 bg-card">
-          {!selected ? (
+          )
+        }
+        detail={
+          !selected ? (
             <div className="flex flex-1 items-center justify-center p-6">
               <EmptyState
+                illustration={<FeatureIllustration name="traces" size="md" />}
                 title="Select a request to inspect"
                 description="View syntax-highlighted payloads, searchable headers, WS frames, AI SSE streams, diff responses, and export in 7 formats."
               />
             </div>
           ) : (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 font-mono text-sm font-semibold">
-                    <Badge variant="outline">{selected.method}</Badge>
-                    <span className="truncate selectable">{selected.path}</span>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-5 py-3.5">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2 font-mono text-sm font-semibold text-text-heading">
+                    <MethodBadge method={selected.method} />
+                    <span className="selectable truncate">{selected.path}</span>
+                    {selected.intercepted ? (
+                      <Badge variant="outline" className="font-sans text-[10px] text-warning">
+                        Intercepted
+                      </Badge>
+                    ) : null}
                   </div>
-                  <p className="mt-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-                    HTTP {selected.status} · {formatDuration(selected.duration_ms)} ·{" "}
-                    {selected.scope_key}
+                  <p className="font-mono text-[11px] text-text-secondary tabular-nums">
+                    <span
+                      className={cn(
+                        "font-semibold",
+                        selected.status >= 500
+                          ? "text-destructive"
+                          : selected.status >= 400
+                            ? "text-warning"
+                            : "text-success",
+                      )}
+                    >
+                      HTTP {selected.status}
+                    </span>{" "}
+                    · {formatDuration(selected.duration_ms)} · {formatScopeLabel(selected.scope_key)}
                   </p>
                 </div>
 
@@ -721,8 +1001,56 @@ export function InspectorPage({
                   <DropdownMenu>
                     <DropdownMenuTrigger
                       render={
-                        <Button size="sm" variant="outline">
-                          <CopyIcon className="size-3.5" />
+                        <Button size="xs" variant="outline">
+                          <PauseIcon size={13} />
+                          Break
+                        </Button>
+                      }
+                    />
+                    <DropdownMenuContent align="end">
+                      {(
+                        [
+                          { label: "Break on Request", phase: "request", maxHits: null },
+                          { label: "Break on Response", phase: "response", maxHits: null },
+                          { label: "Break on Both", phase: "both", maxHits: null },
+                          { label: "Pause Next Request Only (One-Shot)", phase: "request", maxHits: 1 },
+                        ] as const
+                      ).map((opt) => (
+                        <DropdownMenuItem
+                          key={opt.label}
+                          onClick={async () => {
+                            const pathOnly = selected.path.split("?")[0] || "/";
+                            const isWs = selected.kind === "web_socket";
+                            try {
+                              await ipc.upsertBreakpointRule({
+                                id: "",
+                                name: `${isWs ? "WS" : selected.method} ${pathOnly}`,
+                                enabled: true,
+                                phase: isWs ? "websocket" : opt.phase,
+                                scope_key: selected.scope_key || null,
+                                method: isWs ? null : selected.method,
+                                path_pattern: pathOnly,
+                                path_match_mode: "exact",
+                                max_hits: opt.maxHits,
+                              });
+                              onRefreshRules?.();
+                              toast.success(`Breakpoint set for ${selected.method} ${pathOnly}`);
+                            } catch (err) {
+                              toast.error(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                        >
+                          {opt.label}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={
+                        <Button size="xs" variant="outline">
+                          <CopyIcon size={13} />
                           Export
                         </Button>
                       }
@@ -740,35 +1068,35 @@ export function InspectorPage({
                   </DropdownMenu>
 
                   <Button
-                    size="sm"
+                    size="xs"
                     variant="outline"
                     disabled={entries.length < 2}
                     onClick={() => openDiffModal(selected)}
                   >
-                    <ArrowsLeftRightIcon className="size-3.5" />
+                    <ArrowsLeftRightIcon size={13} />
                     Diff
                   </Button>
 
-                  <Button size="sm" variant="outline" onClick={() => openEditReplay(selected)}>
-                    <PencilSimpleIcon className="size-3.5" />
+                  <Button size="xs" variant="outline" onClick={() => openEditReplay(selected)}>
+                    <PencilSimpleIcon size={13} />
                     Edit
                   </Button>
 
                   <Button
-                    size="sm"
+                    size="xs"
                     disabled={replaying}
                     onClick={() => void handleReplay(selected)}
                   >
-                    <ArrowCounterClockwiseIcon className="size-3.5" />
+                    <ArrowCounterClockwiseIcon size={13} />
                     Replay
                   </Button>
 
-                  {aiConfig?.enabled && (
+                  {aiConfig?.enabled ? (
                     <DropdownMenu>
                       <DropdownMenuTrigger
                         render={
-                          <Button size="sm" variant="secondary" disabled={aiBusy}>
-                            <SparkleIcon className="size-3.5" />
+                          <Button size="xs" variant="secondary" disabled={aiBusy}>
+                            <SparkleIcon size={13} weight="duotone" />
                             {aiBusy ? "Thinking…" : "AI"}
                           </Button>
                         }
@@ -782,25 +1110,25 @@ export function InspectorPage({
                         </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>
-                  )}
+                  ) : null}
                 </div>
               </div>
 
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
-                {aiOutput && (
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
+                {aiOutput ? (
                   <AlertBanner
                     variant="info"
                     title={aiOutputTitle}
                     description={
-                      <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-xs selectable">
+                      <pre className="selectable mt-2 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-xs">
                         {aiOutput}
                       </pre>
                     }
-                    action={<CopyButton value={aiOutput} />}
+                    action={<CopyButton value={aiOutput} size="xs" />}
                   />
-                )}
+                ) : null}
 
-                {selected.decoded_webhook && (
+                {selected.decoded_webhook ? (
                   <AlertBanner
                     variant="success"
                     title={`${selected.decoded_webhook.display_name} (${selected.decoded_webhook.category})`}
@@ -815,59 +1143,73 @@ export function InspectorPage({
                       .filter(Boolean)
                       .join(" · ")}
                   />
-                )}
+                ) : null}
 
-                <Tabs defaultValue={selected.kind === "sse" ? "sse" : "request"}>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <TabsList>
-                      <TabsTrigger value="request">
-                        Request ({formatBytes(selected.request_body.length)})
-                      </TabsTrigger>
-                      <TabsTrigger value="response">
-                        Response ({formatBytes(selected.response_body.length)})
-                      </TabsTrigger>
-                      {(selected.kind === "web_socket" || selected.ws_frames.length > 0) && (
-                        <TabsTrigger value="ws">
-                          WS Frames ({selected.ws_frames.length})
-                        </TabsTrigger>
-                      )}
-                      {(selected.kind === "sse" || selected.sse_events.length > 0) && (
-                        <TabsTrigger value="sse">
-                          SSE / AI Stream ({selected.sse_events.length})
-                        </TabsTrigger>
-                      )}
-                    </TabsList>
-
-                    <div className="relative w-48">
-                      <MagnifyingGlassIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3 -translate-y-1/2 text-muted-foreground" />
-                      <input
-                        type="text"
+                <UnderlineTabs
+                  value={detailTab}
+                  onValueChange={(v) =>
+                    setDetailTab(v as "request" | "response" | "ws" | "sse")
+                  }
+                  items={[
+                    {
+                      id: "request",
+                      label: `Request (${formatBytes(selected.request_body.length)})`,
+                    },
+                    {
+                      id: "response",
+                      label: `Response (${formatBytes(selected.response_body.length)})`,
+                    },
+                    ...(selected.kind === "web_socket" || selected.ws_frames.length > 0
+                      ? [
+                          {
+                            id: "ws",
+                            label: "WS Frames",
+                            count: selected.ws_frames.length,
+                          },
+                        ]
+                      : []),
+                    ...(selected.kind === "sse" || selected.sse_events.length > 0
+                      ? [
+                          {
+                            id: "sse",
+                            label: "SSE / AI Stream",
+                            count: selected.sse_events.length,
+                          },
+                        ]
+                      : []),
+                  ]}
+                  trailing={
+                    detailTab === "request" || detailTab === "response" ? (
+                      <SearchInput
                         value={headerQuery}
-                        onChange={(e) => setHeaderQuery(e.target.value)}
+                        onChange={setHeaderQuery}
                         placeholder="Filter headers…"
-                        className="h-7 w-full rounded-lg border border-input bg-background/80 pr-2.5 pl-7 text-[11px] text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+                        wrapperClassName="w-44"
+                        className="h-7 rounded-lg text-[11px]"
                       />
-                    </div>
-                  </div>
+                    ) : undefined
+                  }
+                />
 
-                  <TabsContent value="request" className="mt-3 space-y-3">
-                    <div className="overflow-hidden rounded-xl border border-border/60 bg-background/50">
+                {detailTab === "request" ? (
+                  <div className="space-y-4">
+                    <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
                       {filterHeaders(selected.request_headers).map(([k, v], i) => (
                         <div
                           key={`${k}-${i}`}
-                          className="grid grid-cols-[180px_1fr] gap-2 border-b border-border/50 px-3 py-1.5 font-mono text-xs last:border-b-0"
+                          className="grid grid-cols-[170px_1fr] gap-3 px-4 py-2 font-mono text-xs"
                         >
-                          <span className="text-muted-foreground">{k}</span>
-                          <span className="break-all text-foreground selectable">{v}</span>
+                          <span className="truncate text-text-secondary">{k}</span>
+                          <span className="selectable break-all text-text-heading">{v}</span>
                         </div>
                       ))}
                     </div>
-                    <div className="space-y-1.5">
+                    <div className="space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs font-medium text-muted-foreground">
+                        <span className="text-xs font-medium text-text-secondary">
                           Request Body ({formatBytes(selected.request_body.length)})
                         </span>
-                        {reqBody && <CopyButton value={reqPretty.formatted} />}
+                        {reqBody ? <CopyButton value={reqPretty.formatted} size="xs" /> : null}
                       </div>
                       <CodeInput
                         readOnly
@@ -877,26 +1219,26 @@ export function InspectorPage({
                         maxHeight="360px"
                       />
                     </div>
-                  </TabsContent>
-
-                  <TabsContent value="response" className="mt-3 space-y-3">
-                    <div className="overflow-hidden rounded-xl border border-border/60 bg-background/50">
+                  </div>
+                ) : detailTab === "response" ? (
+                  <div className="space-y-4">
+                    <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
                       {filterHeaders(selected.response_headers).map(([k, v], i) => (
                         <div
                           key={`${k}-${i}`}
-                          className="grid grid-cols-[180px_1fr] gap-2 border-b border-border/50 px-3 py-1.5 font-mono text-xs last:border-b-0"
+                          className="grid grid-cols-[170px_1fr] gap-3 px-4 py-2 font-mono text-xs"
                         >
-                          <span className="text-muted-foreground">{k}</span>
-                          <span className="break-all text-foreground selectable">{v}</span>
+                          <span className="truncate text-text-secondary">{k}</span>
+                          <span className="selectable break-all text-text-heading">{v}</span>
                         </div>
                       ))}
                     </div>
-                    <div className="space-y-1.5">
+                    <div className="space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs font-medium text-muted-foreground">
+                        <span className="text-xs font-medium text-text-secondary">
                           Response Body ({formatBytes(selected.response_body.length)})
                         </span>
-                        {respBody && <CopyButton value={respPretty.formatted} />}
+                        {respBody ? <CopyButton value={respPretty.formatted} size="xs" /> : null}
                       </div>
                       <CodeInput
                         readOnly
@@ -906,40 +1248,37 @@ export function InspectorPage({
                         maxHeight="400px"
                       />
                     </div>
-                  </TabsContent>
-
-                  <TabsContent value="ws" className="mt-3 space-y-2">
+                  </div>
+                ) : detailTab === "ws" ? (
+                  <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
                     {selected.ws_frames.map((frame) => (
-                      <div
-                        key={frame.seq}
-                        className="rounded-xl border border-border/60 bg-background/60 p-3 font-mono text-xs"
-                      >
-                        <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
-                          <span>
-                            #{frame.seq} ·{" "}
-                            {frame.direction === "client_to_server" ? "C → S" : "S → C"} ·{" "}
-                            {frame.opcode}
+                      <div key={frame.seq} className="space-y-1.5 px-4 py-3 font-mono text-xs">
+                        <div className="flex items-center justify-between text-[11px] text-text-secondary">
+                          <span className="flex items-center gap-2">
+                            <span className="text-text-hint">#{frame.seq}</span>
+                            <Badge variant="outline" className="text-[10px]">
+                              {frame.direction === "client_to_server" ? "C → S" : "S → C"}
+                            </Badge>
+                            <span>{frame.opcode}</span>
                           </span>
-                          <span>{formatBytes(frame.size_bytes)}</span>
+                          <span className="tabular-nums">{formatBytes(frame.size_bytes)}</span>
                         </div>
-                        <pre className="overflow-auto whitespace-pre-wrap text-foreground selectable">
+                        <pre className="selectable overflow-auto whitespace-pre-wrap rounded-lg bg-surface-recessed p-2.5 text-[11px] text-text-heading">
                           {frame.payload_preview}
                         </pre>
                       </div>
                     ))}
-                  </TabsContent>
-
-                  <TabsContent value="sse" className="mt-3">
-                    <AiStreamViewer events={selected.sse_events} />
-                  </TabsContent>
-                </Tabs>
+                  </div>
+                ) : (
+                  <AiStreamViewer events={selected.sse_events} />
+                )}
               </div>
             </>
-          )}
-        </div>
-      </div>
+          )
+        }
+      />
 
-      {/* Edit & Replay Modal (with Query Params + CodeMirror 6) */}
+      {/* Edit & Replay Modal */}
       <Modal
         open={editOpen}
         onOpenChange={setEditOpen}
@@ -948,17 +1287,17 @@ export function InspectorPage({
         description="Modify method, path, query parameters, headers, or body and replay directly to localhost."
         footer={
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setEditOpen(false)}>
+            <Button variant="ghost" size="sm" onClick={() => setEditOpen(false)}>
               Cancel
             </Button>
-            <Button disabled={replaying} onClick={() => void submitEditReplay()}>
+            <Button size="sm" disabled={replaying} onClick={() => void submitEditReplay()}>
               Send Replay
             </Button>
           </div>
         }
       >
-        <div className="max-h-[65vh] space-y-3 overflow-y-auto pr-1">
-          <div className="grid grid-cols-[120px_1fr] gap-2">
+        <div className="max-h-[65vh] space-y-4 overflow-y-auto pr-1">
+          <div className="grid grid-cols-[120px_1fr] gap-3">
             <SelectInput
               label="Method"
               value={editMethod}
@@ -980,7 +1319,8 @@ export function InspectorPage({
             addLabel="Add query param"
           />
           <TextInput
-            label="Target Base URL (optional)"
+            label="Target Base URL"
+            optional
             value={editTarget}
             onChange={setEditTarget}
             placeholder="http://127.0.0.1:3000"
@@ -1002,13 +1342,13 @@ export function InspectorPage({
         </div>
       </Modal>
 
-      {/* Response Diff Modal (with "Only changes" toggle) */}
+      {/* Response Diff Modal */}
       <Modal
         open={diffOpen}
         onOpenChange={setDiffOpen}
         size="xl"
-        title="Compare Captured Exchanges"
-        description="Inspect header deltas and unified line-by-line response body diff."
+        title="Compare Requests"
+        description="See what changed between two requests, including headers and response body."
       >
         <div className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1032,52 +1372,89 @@ export function InspectorPage({
             />
           </div>
 
-          <SwitchInput
-            label="Only show changed headers & lines"
-            checked={diffOnlyChanges}
-            onChange={setDiffOnlyChanges}
-          />
+          <div className="flex items-center justify-between gap-3 rounded-xl bg-card-nested px-4 py-2.5">
+            <span className="text-xs font-medium text-text-title">
+              Only show changed headers &amp; lines
+            </span>
+            <Switch
+              size="sm"
+              checked={diffOnlyChanges}
+              onCheckedChange={setDiffOnlyChanges}
+              aria-label="Only show changed headers and lines"
+            />
+          </div>
 
-          {diffResult && (
-            <div className="space-y-3">
-              <div className="flex items-center gap-3 font-mono text-xs">
+          {diffResult ? (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-4 font-mono text-xs text-text-secondary tabular-nums">
                 <span>
-                  Status: {diffResult.left_status} → {diffResult.right_status}
+                  Status:{" "}
+                  <strong className="text-text-heading">
+                    {diffResult.left_status} → {diffResult.right_status}
+                  </strong>
                 </span>
                 <span>
-                  Latency delta: {diffResult.duration_delta_ms >= 0 ? "+" : ""}
-                  {diffResult.duration_delta_ms}ms
+                  Latency delta:{" "}
+                  <strong className="text-text-heading">
+                    {diffResult.duration_delta_ms >= 0 ? "+" : ""}
+                    {diffResult.duration_delta_ms}ms
+                  </strong>
                 </span>
               </div>
 
-              {visibleDiffHeaders.length > 0 && (
-                <div className="overflow-hidden rounded-xl border border-border/60 bg-background/50 font-mono text-xs">
-                  {visibleDiffHeaders.map((h) => (
-                    <div
-                      key={h.name}
-                      className="grid grid-cols-[160px_1fr_1fr] gap-2 border-b border-border/50 px-3 py-1.5 last:border-b-0"
-                    >
-                      <span className="text-muted-foreground">{h.name}</span>
-                      <span className="truncate text-destructive">{h.left ?? "—"}</span>
-                      <span className="truncate text-success">{h.right ?? "—"}</span>
-                    </div>
-                  ))}
+              {visibleDiffReqHeaders.length > 0 ? (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-semibold tracking-wider text-text-hint uppercase">
+                    Request Headers
+                  </p>
+                  <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested font-mono text-xs">
+                    {visibleDiffReqHeaders.map((h) => (
+                      <div
+                        key={`req-${h.name}`}
+                        className="grid grid-cols-[160px_1fr_1fr] gap-2 px-3.5 py-2"
+                      >
+                        <span className="truncate text-text-secondary">{h.name}</span>
+                        <span className="truncate text-destructive">{h.left ?? "—"}</span>
+                        <span className="truncate text-success">{h.right ?? "—"}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              )}
+              ) : null}
 
-              <pre className="max-h-80 overflow-auto rounded-xl border border-border bg-background p-3 font-mono text-xs selectable">
+              {visibleDiffRespHeaders.length > 0 ? (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-semibold tracking-wider text-text-hint uppercase">
+                    Response Headers
+                  </p>
+                  <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested font-mono text-xs">
+                    {visibleDiffRespHeaders.map((h) => (
+                      <div
+                        key={`resp-${h.name}`}
+                        className="grid grid-cols-[160px_1fr_1fr] gap-2 px-3.5 py-2"
+                      >
+                        <span className="truncate text-text-secondary">{h.name}</span>
+                        <span className="truncate text-destructive">{h.left ?? "—"}</span>
+                        <span className="truncate text-success">{h.right ?? "—"}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              <pre className="selectable max-h-80 overflow-auto rounded-xl bg-surface-recessed p-3.5 font-mono text-xs">
                 {visibleDiffLines.length === 0 ? (
-                  <span className="text-muted-foreground">Response bodies are identical.</span>
+                  <span className="text-text-muted">Response bodies are identical.</span>
                 ) : (
                   visibleDiffLines.map((line, i) => (
                     <div
                       key={i}
                       className={
                         line.kind === "added"
-                          ? "bg-success/12 text-success"
+                          ? "bg-success-soft px-1 text-success"
                           : line.kind === "removed"
-                            ? "bg-destructive/12 text-destructive"
-                            : "text-muted-foreground"
+                            ? "bg-destructive-soft px-1 text-destructive"
+                            : "px-1 text-text-secondary"
                       }
                     >
                       {line.kind === "added" ? "+ " : line.kind === "removed" ? "- " : "  "}
@@ -1087,7 +1464,179 @@ export function InspectorPage({
                 )}
               </pre>
             </div>
-          )}
+          ) : null}
+        </div>
+      </Modal>
+
+      {/* Tunnel Scope Switcher Modal */}
+      <Modal
+        open={scopeModalOpen}
+        onOpenChange={setScopeModalOpen}
+        size="md"
+        title="Filter by Tunnel"
+        description="Choose a tunnel to focus the traffic stream."
+      >
+        <div className="space-y-4">
+          {scopeDirectory.totalScopes > 3 ? (
+            <SearchInput
+              value={scopeSearch}
+              onChange={setScopeSearch}
+              placeholder="Search by name, domain, or local port…"
+              className="h-9 text-xs"
+              autoFocus
+            />
+          ) : null}
+
+          <div className="max-h-[380px] space-y-4 overflow-y-auto pr-0.5">
+            {!scopeSearch.trim() ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setScopeFilter("ALL");
+                  setScopeModalOpen(false);
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition-colors",
+                  scopeFilter === "ALL"
+                    ? "bg-surface-active text-text-heading"
+                    : "bg-card-nested text-text-heading hover:bg-surface-hover",
+                )}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <PlugsConnectedIcon size={15} weight="duotone" className="shrink-0 text-text-muted" />
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-medium">All Tunnels</p>
+                    <p className="text-[11px] text-text-secondary">
+                      {entries.length.toLocaleString()} request{entries.length === 1 ? "" : "s"} across{" "}
+                      {scopeDirectory.totalScopes} tunnel{scopeDirectory.totalScopes === 1 ? "" : "s"}
+                    </p>
+                  </div>
+                </div>
+                {scopeFilter === "ALL" ? (
+                  <CheckIcon size={15} weight="bold" className="shrink-0 text-foreground dark:text-brand-accent" />
+                ) : null}
+              </button>
+            ) : null}
+
+            {filteredScopeDirectory.active.length > 0 ? (
+              <div className="space-y-1.5">
+                <p className="px-1 text-[11px] font-medium text-text-muted">Active</p>
+                <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
+                  {filteredScopeDirectory.active.map((item) => {
+                    const selectedItem = scopeFilter === item.scopeKey;
+                    return (
+                      <button
+                        key={item.scopeKey}
+                        type="button"
+                        onClick={() => {
+                          setScopeFilter(item.scopeKey);
+                          setScopeModalOpen(false);
+                        }}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors",
+                          selectedItem ? "bg-surface-active" : "hover:bg-surface-hover",
+                        )}
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <StatusDot status="active" pulse />
+                            <span className="truncate text-[13px] font-medium text-text-heading">
+                              {item.label}
+                            </span>
+                            <ProtocolBadge protocol={item.tunnel.kind} />
+                          </div>
+                          <p className="truncate pl-4 font-mono text-[11px] text-text-secondary">
+                            {item.publicHost
+                              ? `${item.publicHost} → ${item.localTarget}`
+                              : item.localTarget}
+                          </p>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2.5">
+                          <div className="text-right font-mono text-[11px] tabular-nums">
+                            <span className="text-text-secondary">{item.count} req</span>
+                            {item.errors > 0 ? (
+                              <span className="ml-1.5 text-destructive">{item.errors} err</span>
+                            ) : null}
+                          </div>
+                          {selectedItem ? (
+                            <CheckIcon
+                              size={15}
+                              weight="bold"
+                              className="text-foreground dark:text-brand-accent"
+                            />
+                          ) : null}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {filteredScopeDirectory.stopped.length > 0 ? (
+              <div className="space-y-1.5">
+                <p className="px-1 text-[11px] font-medium text-text-muted">Stopped</p>
+                <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
+                  {filteredScopeDirectory.stopped.map((item) => {
+                    const selectedItem = scopeFilter === item.scopeKey;
+                    return (
+                      <button
+                        key={item.scopeKey}
+                        type="button"
+                        onClick={() => {
+                          setScopeFilter(item.scopeKey);
+                          setScopeModalOpen(false);
+                        }}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors",
+                          selectedItem ? "bg-surface-active" : "hover:bg-surface-hover",
+                        )}
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <StatusDot status="inactive" />
+                            <span className="truncate text-[13px] font-medium text-text-heading">
+                              {item.label}
+                            </span>
+                            <span className="shrink-0 font-mono text-[10.5px] text-text-muted tabular-nums">
+                              {formatUnixMs(item.lastSeenMs)}
+                            </span>
+                          </div>
+                          <p className="truncate pl-4 font-mono text-[11px] text-text-secondary">
+                            {item.sampleReq}
+                          </p>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2.5">
+                          <div className="text-right font-mono text-[11px] tabular-nums">
+                            <span className="text-text-secondary">{item.count} req</span>
+                            {item.errors > 0 ? (
+                              <span className="ml-1.5 text-destructive">{item.errors} err</span>
+                            ) : null}
+                          </div>
+                          {selectedItem ? (
+                            <CheckIcon
+                              size={15}
+                              weight="bold"
+                              className="text-foreground dark:text-brand-accent"
+                            />
+                          ) : null}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {filteredScopeDirectory.active.length === 0 &&
+            filteredScopeDirectory.stopped.length === 0 ? (
+              <p className="rounded-xl bg-card-nested px-4 py-6 text-center text-xs text-text-secondary">
+                No tunnels match your search.
+              </p>
+            ) : null}
+          </div>
         </div>
       </Modal>
     </div>

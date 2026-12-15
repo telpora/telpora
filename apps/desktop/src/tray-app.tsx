@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowClockwiseIcon,
   ArrowSquareOutIcon,
   CloudIcon,
   FolderOpenIcon,
   HardDrivesIcon,
   LightningIcon,
   PowerIcon,
+  SpinnerGapIcon,
   StopCircleIcon,
 } from "@phosphor-icons/react";
 import type {
@@ -14,9 +16,24 @@ import type {
   ProfileRecord,
   ProfileSnapshot,
 } from "@telpora/shared";
-import { Button, CopyButton, TelporaMark, cn } from "@telpora/ui";
-import { ipc, isTauriRuntime, listenEvent, openExternalUrl } from "./lib/ipc";
+import {
+  AlertBanner,
+  Button,
+  CopyButton,
+  Input,
+  InputGroup,
+  InputGroupActions,
+  ProtocolBadge,
+  ResourceList,
+  ResourceRow,
+  StatusBadge,
+  StatusDot,
+  TelporaMark,
+  cn,
+} from "@telpora/ui";
+import { emitEvent, ipc, isTauriRuntime, listenEvent, openExternalUrl } from "./lib/ipc";
 import { isLinux } from "./lib/platform";
+import { recordRecentFolder } from "./lib/recent-folders";
 import {
   applyDomTheme,
   getSavedThemePreference,
@@ -30,6 +47,7 @@ export function TrayApp() {
   const [snapshot, setSnapshot] = useState<ProfileSnapshot | null>(null);
   const [tunnels, setTunnels] = useState<ManagedTunnel[]>([]);
   const [services, setServices] = useState<DiscoveredService[]>([]);
+  const [scanningServices, setScanningServices] = useState(false);
   const [quickPort, setQuickPort] = useState("");
   const [starting, setStarting] = useState(false);
   const [draggingFolder, setDraggingFolder] = useState(false);
@@ -54,6 +72,16 @@ export function TrayApp() {
     }
   }, []);
 
+  const handleRescanServices = useCallback(async () => {
+    setScanningServices(true);
+    try {
+      const svcs = await ipc.discoverLocalServices().catch(() => []);
+      setServices(svcs);
+    } finally {
+      setScanningServices(false);
+    }
+  }, []);
+
   useEffect(() => {
     applyDomTheme(themePrefRef.current);
     const unsubTheme = subscribeThemeChanges(
@@ -65,16 +93,28 @@ export function TrayApp() {
 
     void hydrate();
 
+    let cancelled = false;
     const unsubs: Array<() => void> = [unsubTheme];
-    void listenEvent<ManagedTunnel[]>("tunnels://updated", setTunnels).then((u) => unsubs.push(u));
-    void listenEvent<string>("profiles://updated", () => {
-      void hydrate();
-    }).then((u) => unsubs.push(u));
+    const registerUnsub = (u: () => void) => {
+      if (cancelled) {
+        u();
+      } else {
+        unsubs.push(u);
+      }
+    };
 
-    // Drag-and-drop static folder sharing onto Tray popover
+    void listenEvent<ManagedTunnel[]>("tunnels://updated", (next) => {
+      if (!cancelled) setTunnels(next);
+    }).then(registerUnsub);
+    void listenEvent<string>("profiles://updated", () => {
+      if (!cancelled) void hydrate();
+    }).then(registerUnsub);
+
     if (isTauriRuntime()) {
       void import("@tauri-apps/api/webviewWindow").then(async ({ getCurrentWebviewWindow }) => {
+        if (cancelled) return;
         const unlisten = await getCurrentWebviewWindow().onDragDropEvent((event) => {
+          if (cancelled) return;
           if (event.payload.type === "over") {
             setDraggingFolder(true);
           } else if (event.payload.type === "leave") {
@@ -85,16 +125,24 @@ export function TrayApp() {
             if (firstPath) {
               void ipc
                 .startStaticFolderTunnel({ folder_path: firstPath, spa: true })
-                .then(() => ipc.listTunnels().then(setTunnels))
-                .catch((e) => setError(String(e)));
+                .then(() => {
+                  recordRecentFolder(firstPath, { spa: true });
+                  return ipc.listTunnels().then((next) => {
+                    if (!cancelled) setTunnels(next);
+                  });
+                })
+                .catch((e) => {
+                  if (!cancelled) setError(String(e));
+                });
             }
           }
         });
-        unsubs.push(unlisten);
+        registerUnsub(unlisten);
       });
     }
 
     return () => {
+      cancelled = true;
       for (const u of unsubs) u();
     };
   }, [hydrate]);
@@ -107,6 +155,14 @@ export function TrayApp() {
     snapshot?.profile.edition === "cloud"
       ? (snapshot.active_workspace?.name ?? "Telpora Cloud")
       : (snapshot?.profile.name ?? "Self-Hosted");
+
+  const handleOpenWorkbench = async (tunnelId?: string) => {
+    await ipc.hideTrayWindow().catch(() => {});
+    await ipc.openMainWindow().catch(() => {});
+    if (tunnelId) {
+      await emitEvent("workbench://focus-tunnel", { tunnelId });
+    }
+  };
 
   const handleExpose = async (target: string, name?: string) => {
     const clean = target.trim();
@@ -124,30 +180,48 @@ export function TrayApp() {
     }
   };
 
-  // Strict Unauthenticated Tray Gate: zero empty tunnel shell or dead controls
-  if (!hydrating && !isAuthenticated) {
+  const shellClasses = cn(
+    "relative flex h-dvh w-full flex-col overflow-hidden border border-border-subtle bg-popover/96 text-popover-foreground select-none",
+    !isLinux && "rounded-2xl",
+  );
+
+  // Calm branded loading state prevents empty/auth flash during hydration
+  if (hydrating) {
     return (
-      <div
-        className={cn(
-          "flex h-dvh w-full flex-col justify-between overflow-hidden border border-border/60 bg-popover/92 p-5 text-popover-foreground select-none",
-          !isLinux && "rounded-2xl",
-        )}
-      >
-        <div className="flex flex-1 flex-col items-center justify-center text-center">
-          <div className="mb-3.5 flex size-11 items-center justify-center rounded-2xl border border-border/60 bg-card shadow-xs">
+      <div className={shellClasses}>
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
+          <div className="flex size-10 items-center justify-center rounded-2xl bg-surface-recessed">
             <TelporaMark className="size-5" />
           </div>
-          <h1 className="text-[15px] font-semibold tracking-tight">Sign in to Telpora</h1>
-          <p className="mt-1 max-w-[260px] text-xs leading-relaxed text-muted-foreground">
+          <div className="flex items-center gap-2 text-xs text-text-secondary">
+            <SpinnerGapIcon size={13} className="animate-spin" />
+            <span>Starting Telpora…</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Strict Unauthenticated Tray Gate
+  if (!isAuthenticated) {
+    return (
+      <div className={cn(shellClasses, "justify-between p-5")}>
+        <div className="flex flex-1 flex-col items-center justify-center text-center">
+          <div className="mb-3.5 flex size-11 items-center justify-center rounded-2xl bg-surface-recessed">
+            <TelporaMark className="size-5" />
+          </div>
+          <h1 className="text-[15px] font-semibold tracking-tight text-text-heading">
+            Sign in to Telpora
+          </h1>
+          <p className="mt-1 max-w-[260px] text-xs leading-relaxed text-text-secondary">
             Connect Telpora Cloud or a self-hosted server to start exposing local ports.
           </p>
 
-          <div className="mt-5 w-full space-y-2">
+          <div className="mx-auto mt-5 w-full max-w-[300px] space-y-2">
             <button
               type="button"
               onClick={async () => {
-                await ipc.hideTrayWindow();
-                await ipc.openMainWindow();
+                await handleOpenWorkbench();
                 void ipc.loginWithBrowser(null, null).catch(() => {});
               }}
               className="flex h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-brand-accent px-3 text-xs font-semibold text-brand-accent-foreground transition-all hover:brightness-95"
@@ -158,23 +232,20 @@ export function TrayApp() {
             <Button
               variant="outline"
               size="sm"
-              className="w-full justify-center rounded-xl"
-              onClick={async () => {
-                await ipc.hideTrayWindow();
-                await ipc.openMainWindow();
-              }}
+              className="w-full justify-center"
+              onClick={() => void handleOpenWorkbench()}
             >
-              <HardDrivesIcon size={14} className="mr-1.5" />
+              <HardDrivesIcon size={14} />
               Connect Self-Hosted Server
             </Button>
           </div>
         </div>
 
-        <div className="flex items-center justify-end border-t border-border/50 pt-2.5">
+        <div className="flex items-center justify-end border-t border-border-subtle pt-2.5">
           <button
             type="button"
             onClick={() => void ipc.quitUiKeepTunnels()}
-            className="inline-flex items-center gap-1 text-[11.5px] text-muted-foreground transition-colors hover:text-foreground"
+            className="inline-flex items-center gap-1 text-xs text-text-secondary transition-colors hover:text-foreground"
           >
             <PowerIcon size={13} />
             <span>Quit Telpora</span>
@@ -185,33 +256,22 @@ export function TrayApp() {
   }
 
   return (
-    <div
-      className={cn(
-        "relative flex h-dvh w-full flex-col overflow-hidden border border-border/60 bg-popover/92 text-popover-foreground select-none",
-        !isLinux && "rounded-2xl",
-        draggingFolder && "ring-2 ring-brand-accent",
-      )}
-    >
+    <div className={cn(shellClasses, draggingFolder && "ring-2 ring-brand-accent")}>
       {/* Header */}
-      <header className="flex shrink-0 items-center justify-between border-b border-border/50 px-3.5 py-2.5">
+      <header className="flex shrink-0 items-center justify-between border-b border-border-subtle px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <TelporaMark className="size-4 shrink-0" />
-          <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+          <span className="truncate text-[13px] font-semibold tracking-tight text-text-heading">
             {activeLabel}
           </span>
           {snapshot?.auth_state === "offline" ? (
-            <span className="rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning">
-              Offline
-            </span>
+            <StatusBadge status="warning" label="Offline" />
           ) : null}
         </div>
         <button
           type="button"
-          onClick={async () => {
-            await ipc.hideTrayWindow();
-            await ipc.openMainWindow();
-          }}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
+          onClick={() => void handleOpenWorkbench()}
+          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-foreground"
         >
           <span>Workbench</span>
           <ArrowSquareOutIcon size={12} />
@@ -224,28 +284,32 @@ export function TrayApp() {
           e.preventDefault();
           void handleExpose(quickPort);
         }}
-        className="flex shrink-0 items-center gap-1.5 border-b border-border/50 px-3.5 py-2.5"
+        className="shrink-0 border-b border-border-subtle px-3.5 py-2.5"
       >
-        <input
-          type="text"
-          value={quickPort}
-          onChange={(e) => setQuickPort(e.target.value)}
-          placeholder="Port or URL (e.g. 3000)"
-          className="h-8 min-w-0 flex-1 rounded-lg border border-border/60 bg-background/70 px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-foreground/25 focus:outline-none"
-        />
-        <button
-          type="submit"
-          disabled={starting || !quickPort.trim()}
-          className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-brand-accent px-2.5 text-xs font-semibold text-brand-accent-foreground transition-all hover:brightness-95 disabled:opacity-45"
-        >
-          <LightningIcon size={12} weight="fill" />
-          <span>Expose</span>
-        </button>
+        <InputGroup size="sm">
+          <Input
+            type="text"
+            value={quickPort}
+            onChange={(e) => setQuickPort(e.target.value)}
+            placeholder="Port or URL (e.g. 3000)"
+            className="font-mono text-xs"
+          />
+          <InputGroupActions>
+            <button
+              type="submit"
+              disabled={starting || !quickPort.trim()}
+              className="flex h-6 shrink-0 items-center gap-1 rounded-md bg-brand-accent px-2.5 text-[11.5px] font-semibold text-brand-accent-foreground transition-all hover:brightness-95 disabled:opacity-45"
+            >
+              <LightningIcon size={11} weight="fill" />
+              <span>Expose</span>
+            </button>
+          </InputGroupActions>
+        </InputGroup>
       </form>
 
       {error ? (
-        <div className="mx-3.5 mt-2 rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
-          {error}
+        <div className="px-3.5 pt-2.5">
+          <AlertBanner variant="destructive" title={error} />
         </div>
       ) : null}
 
@@ -253,134 +317,163 @@ export function TrayApp() {
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 py-3">
         {/* Active Tunnels */}
         <section className="space-y-1.5">
-          <div className="flex items-center justify-between text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+          <div className="flex items-center justify-between px-0.5 text-[11px] font-semibold tracking-wider text-text-hint uppercase">
             <span>Active Tunnels</span>
             {tunnels.length > 0 ? (
               <span className="font-mono tabular-nums">{tunnels.length}</span>
             ) : null}
           </div>
           {tunnels.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border/60 px-3 py-4 text-center text-[11.5px] text-muted-foreground">
+            <div className="rounded-xl bg-card px-3.5 py-4 text-center text-xs text-text-secondary">
               No active tunnels. Enter a port above or drop a folder here.
             </div>
           ) : (
-            <div className="divide-y divide-border/40 overflow-hidden rounded-xl border border-border/50 bg-card/80">
+            <ResourceList className="rounded-xl">
               {tunnels.map((t) => {
                 const url = t.public_urls[0] ?? "";
+                const status =
+                  t.status === "connected"
+                    ? "active"
+                    : t.status === "reconnecting"
+                      ? "warning"
+                      : "inactive";
                 return (
-                  <div
+                  <ResourceRow
                     key={t.id}
-                    className="flex items-center justify-between gap-2 px-2.5 py-2"
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className={cn(
-                          "size-2 shrink-0 rounded-full",
-                          t.status === "connected" ? "bg-success" : "bg-warning",
-                        )}
-                      />
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-medium text-foreground">
-                          {t.name}
-                        </div>
-                        <div className="truncate font-mono text-[10.5px] text-muted-foreground">
-                          {url.replace(/^https?:\/\//, "") || t.local_target}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      {url ? <CopyButton value={url} size="icon-xs" /> : null}
-                      {url.startsWith("http") ? (
+                    onClick={() => void handleOpenWorkbench(t.id)}
+                    className="[&>div]:px-3 [&>div]:py-2.5"
+                    title={
+                      <span className="flex min-w-0 items-center gap-2 text-xs font-medium text-text-heading">
+                        <StatusDot status={status} />
+                        <span className="truncate">{t.name}</span>
+                        <ProtocolBadge protocol={t.kind} />
+                      </span>
+                    }
+                    subtitle={
+                      <span className="truncate font-mono text-[11px] text-text-secondary">
+                        {url.replace(/^https?:\/\//, "") || t.local_target}
+                      </span>
+                    }
+                    actions={
+                      <div className="flex items-center gap-0.5">
+                        {url ? <CopyButton value={url} size="icon-xs" /> : null}
+                        {url.startsWith("http") ? (
+                          <button
+                            type="button"
+                            title="Open"
+                            onClick={() => void openExternalUrl(url)}
+                            className="flex size-6 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-hover hover:text-foreground"
+                          >
+                            <ArrowSquareOutIcon size={13} />
+                          </button>
+                        ) : null}
                         <button
                           type="button"
-                          title="Open"
-                          onClick={() => void openExternalUrl(url)}
-                          className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground"
+                          title="Stop"
+                          onClick={async () => {
+                            await ipc.stopTunnel(t.id);
+                            setTunnels(await ipc.listTunnels());
+                          }}
+                          className="flex size-6 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-destructive-soft hover:text-destructive"
                         >
-                          <ArrowSquareOutIcon size={13} />
+                          <StopCircleIcon size={14} />
                         </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        title="Stop"
-                        onClick={async () => {
-                          await ipc.stopTunnel(t.id);
-                          setTunnels(await ipc.listTunnels());
-                        }}
-                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                      >
-                        <StopCircleIcon size={14} />
-                      </button>
-                    </div>
-                  </div>
+                      </div>
+                    }
+                  />
                 );
               })}
-            </div>
+            </ResourceList>
           )}
         </section>
 
         {/* Detected Local Services */}
-        {services.length > 0 ? (
-          <section className="space-y-1.5">
-            <div className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+        <section className="space-y-1.5">
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[11px] font-semibold tracking-wider text-text-hint uppercase">
               Local Services
-            </div>
-            <div className="divide-y divide-border/40 overflow-hidden rounded-xl border border-border/50 bg-card/80">
+            </span>
+            <button
+              type="button"
+              disabled={scanningServices}
+              onClick={() => void handleRescanServices()}
+              className="inline-flex items-center gap-1 text-[11px] text-text-muted transition-colors hover:text-foreground disabled:opacity-50"
+            >
+              <ArrowClockwiseIcon
+                size={11}
+                className={scanningServices ? "animate-spin" : undefined}
+              />
+              <span>Scan</span>
+            </button>
+          </div>
+
+          {services.length > 0 ? (
+            <ResourceList className="rounded-xl">
               {services.slice(0, 4).map((svc) => (
-                <div
+                <ResourceRow
                   key={`${svc.source}-${svc.port}-${svc.name}`}
-                  className="flex items-center justify-between gap-2 px-2.5 py-2"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-medium text-foreground">{svc.name}</div>
-                    <div className="font-mono text-[10.5px] text-muted-foreground">
-                      :{svc.port}
-                    </div>
-                  </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-6 px-2 text-[11px]"
-                    disabled={starting}
-                    onClick={() =>
-                      void handleExpose(
-                        svc.target_url || `localhost:${svc.port}`,
-                        svc.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
-                      )
-                    }
-                  >
-                    Expose
-                  </Button>
-                </div>
+                  className="[&>div]:px-3 [&>div]:py-2"
+                  title={<span className="truncate text-xs font-medium">{svc.name}</span>}
+                  subtitle={
+                    <span className="font-mono text-[11px] text-text-secondary">
+                      {svc.port ? `:${svc.port}` : svc.target_url}
+                    </span>
+                  }
+                  actions={
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={starting}
+                      onClick={() =>
+                        void handleExpose(
+                          svc.target_url || `localhost:${svc.port}`,
+                          svc.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
+                        )
+                      }
+                    >
+                      Expose
+                    </Button>
+                  }
+                />
               ))}
+            </ResourceList>
+          ) : (
+            <div className="rounded-xl bg-card px-3 py-3 text-center text-xs text-text-muted">
+              No local dev servers detected.
             </div>
-          </section>
-        ) : null}
+          )}
+        </section>
+
+        {/* Always-available subtle folder drop affordance */}
+        <div className="flex items-center justify-center gap-1.5 rounded-xl bg-card-nested px-3 py-2 text-[11px] text-text-muted">
+          <FolderOpenIcon size={13} weight="duotone" />
+          <span>Drop any folder here to share as a static site</span>
+        </div>
       </div>
 
       {/* Drop overlay */}
       {draggingFolder ? (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-popover/95">
-          <FolderOpenIcon size={28} weight="duotone" className="text-brand-accent" />
-          <span className="text-xs font-medium text-foreground">Drop folder to share</span>
+          <FolderOpenIcon size={28} weight="duotone" className="text-foreground dark:text-brand-accent" />
+          <span className="text-xs font-medium text-text-heading">Drop folder to share</span>
         </div>
       ) : null}
 
       {/* Footer */}
-      <footer className="flex shrink-0 items-center justify-between border-t border-border/50 px-3.5 py-2 text-[11px] text-muted-foreground">
+      <footer className="flex shrink-0 items-center justify-between border-t border-border-subtle px-3.5 py-2 text-[11.5px] text-text-secondary">
         <button
           type="button"
           onClick={() => void ipc.quitUiKeepTunnels()}
           className="transition-colors hover:text-foreground"
         >
-          Quit UI
+          Quit (Keep Tunnels)
         </button>
         <button
           type="button"
           onClick={() => void ipc.stopAllAndQuit()}
           className="transition-colors hover:text-destructive"
         >
-          Stop All & Quit
+          Stop All &amp; Quit
         </button>
       </footer>
     </div>

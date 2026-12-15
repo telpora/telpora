@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import type { PresetScope, StackPresetRecord } from "@telpora/shared";
 import {
+  AlertBanner,
   Button,
   CodeInput,
   Modal,
   SelectInput,
+  TagInput,
   TextInput,
   TextareaInput,
   toast,
@@ -69,7 +71,7 @@ export function SavePresetModal({
   const [slug, setSlug] = useState("");
   const [description, setDescription] = useState("");
   const [category, setCategory] = useState("custom");
-  const [tagsRaw, setTagsRaw] = useState("");
+  const [tags, setTags] = useState<string[]>([]);
   const [toml, setToml] = useState(DEFAULT_PRESET_TOML);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -83,7 +85,7 @@ export function SavePresetModal({
       setSlug(editing.slug);
       setDescription(editing.description);
       setCategory(editing.category || "custom");
-      setTagsRaw(editing.tags.join(", "));
+      setTags(editing.tags);
       setToml(editing.toml);
     } else {
       const seedName = initialDraft?.name ?? "";
@@ -92,7 +94,7 @@ export function SavePresetModal({
       setSlug(initialDraft?.slug ?? toSlug(seedName));
       setDescription(initialDraft?.description ?? "");
       setCategory(initialDraft?.category ?? "custom");
-      setTagsRaw((initialDraft?.tags ?? []).join(", "));
+      setTags(initialDraft?.tags ?? []);
       setToml(initialDraft?.toml ?? DEFAULT_PRESET_TOML);
     }
   }, [open, editing, initialDraft]);
@@ -111,10 +113,7 @@ export function SavePresetModal({
 
     setSaving(true);
     try {
-      const tags = tagsRaw
-        .split(",")
-        .map((t) => t.trim().toLowerCase())
-        .filter(Boolean);
+      const cleanTags = tags.map((t) => t.trim().toLowerCase()).filter(Boolean);
       await ipc.savePreset({
         id: editing?.id ?? null,
         scope,
@@ -122,7 +121,7 @@ export function SavePresetModal({
         name: name.trim(),
         description: description.trim(),
         category,
-        tags,
+        tags: cleanTags,
         toml,
         profile: activeProfileName ?? null,
       });
@@ -147,13 +146,19 @@ export function SavePresetModal({
       title={editing ? `Edit Preset: ${editing.slug}` : "Save Stack Preset"}
       description="Reusable templates appear in Desktop & CLI. Never include literal passwords or tokens — use ${ENV_VAR} placeholders."
       size="lg"
+      footer={
+        <div className="flex w-full justify-end gap-2">
+          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button size="sm" disabled={saving} onClick={() => void handleSave()}>
+            {saving ? "Saving…" : editing ? "Save Changes" : "Save Preset"}
+          </Button>
+        </div>
+      }
     >
       <div className="space-y-4">
-        {error && (
-          <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {error}
-          </div>
-        )}
+        {error ? <AlertBanner variant="destructive" title={error} /> : null}
 
         <div className="grid gap-3 sm:grid-cols-2">
           <TextInput
@@ -172,19 +177,24 @@ export function SavePresetModal({
             value={slug}
             onChange={setSlug}
             placeholder="my-fullstack-setup"
-            hint="Used by `telpora init --preset <slug>`."
+            hint={
+              <>
+                Used by <code className="font-mono text-[11px]">telpora init --preset &lt;slug&gt;</code>
+              </>
+            }
           />
         </div>
 
         <TextareaInput
           label="Description"
+          optional
           value={description}
           onChange={setDescription}
           rows={2}
           placeholder="Short description of what local services this preset exposes."
         />
 
-        <div className="grid gap-3 sm:grid-cols-3">
+        <div className="grid gap-3 sm:grid-cols-2">
           <SelectInput
             label="Save Scope"
             value={scope}
@@ -205,33 +215,25 @@ export function SavePresetModal({
             onChange={setCategory}
             options={CATEGORIES}
           />
-          <TextInput
-            label="Tags"
-            optional
-            value={tagsRaw}
-            onChange={setTagsRaw}
-            placeholder="nextjs, api, stripe"
-          />
         </div>
+
+        <TagInput
+          label="Tags"
+          optional
+          value={tags}
+          onChange={setTags}
+          placeholder="nextjs, api, stripe"
+        />
 
         <CodeInput
           label="Stack TOML"
           language="toml"
           value={toml}
           onChange={setToml}
-          minHeight="200px"
-          maxHeight="300px"
-          hint="Plaintext secrets in basic_auth / bearer_token / verify_webhook are rejected; use ${ENV_VAR}."
+          minHeight="190px"
+          maxHeight="280px"
+          hint="Hardcoded passwords, tokens, and webhook secrets aren't allowed; use ${ENV_VAR} instead."
         />
-
-        <div className="flex justify-end gap-2 pt-1">
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button disabled={saving} onClick={() => void handleSave()}>
-            {saving ? "Saving…" : editing ? "Save Changes" : "Save Preset"}
-          </Button>
-        </div>
       </div>
     </Modal>
   );

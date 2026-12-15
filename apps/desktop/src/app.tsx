@@ -4,6 +4,7 @@ import {
   CheckIcon,
   CloudIcon,
   GearSixIcon,
+  GlobeHemisphereWestIcon,
   GlobeIcon,
   HardDrivesIcon,
   HouseIcon,
@@ -12,6 +13,8 @@ import {
   PlusIcon,
   SignOutIcon,
   StackIcon,
+  TerminalWindowIcon,
+  TrayIcon,
   WaveformIcon,
 } from "@phosphor-icons/react";
 import type {
@@ -44,6 +47,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   Modal,
+  StatusBadge,
   Toaster,
   TooltipProvider,
   cn,
@@ -80,17 +84,27 @@ import {
 } from "./lib/theme";
 import { setSentryCrashReporting } from "./lib/sentry";
 import { HomePage } from "./pages/home";
-import { NetworkPage } from "./pages/network";
+import { NetworkPage, type NetworkSection } from "./pages/network";
 import { SettingsPage, type SettingsPane } from "./pages/settings";
 import { StacksPage } from "./pages/stacks";
 import { TrafficPage } from "./pages/traffic";
-import { TunnelsPage } from "./pages/tunnels";
+import { TunnelsPage, type TunnelsMainTab } from "./pages/tunnels";
 
-type ViewId = "home" | "tunnels" | "traffic" | "stacks" | "network" | "settings";
+type ViewId =
+  | "home"
+  | "tunnels"
+  | "traffic"
+  | "stacks"
+  | "domains"
+  | "ports"
+  | "regions"
+  | "webhooks"
+  | "settings";
 
-interface NavState {
+export interface NavState {
   view: ViewId;
   tunnelId?: string | null;
+  tunnelsTab?: TunnelsMainTab;
   trafficTab?: "stream" | "paused" | "rules";
   inspectorScope?: string | null;
   inspectorEntryId?: string | null;
@@ -98,11 +112,14 @@ interface NavState {
 }
 
 const VIEW_TITLES: Record<ViewId, string> = {
-  home: "Home",
+  home: "Overview",
   tunnels: "Tunnels",
   traffic: "Traffic",
   stacks: "Stacks",
-  network: "Network",
+  domains: "Domains",
+  ports: "TCP Ports",
+  regions: "Regions",
+  webhooks: "Webhooks",
   settings: "Settings",
 };
 
@@ -282,6 +299,17 @@ export function App() {
         setPausedScopes(evt.paused_scopes);
       } else if (evt.kind === "breakpoint_hit" || evt.kind === "breakpoint_resolved") {
         void ipc.listPausedRequests().then(setPausedRequests).catch(() => {});
+        if (evt.kind === "breakpoint_hit") {
+          void ipc
+            .getDesktopPrefs()
+            .then((p) => {
+              if (p.auto_focus_breakpoints) {
+                setHistory((prev) => [...prev, { view: "traffic", trafficTab: "paused" }]);
+                setHistoryIdx((idx) => idx + 1);
+              }
+            })
+            .catch(() => {});
+        }
       }
     }).then((u) => unsubs.push(u));
 
@@ -298,6 +326,13 @@ export function App() {
     }).then((u) => unsubs.push(u));
     void listenEvent<void>("presets://updated", () => {
       void ipc.listPresets(null, false).then(setPresets).catch(() => {});
+    }).then((u) => unsubs.push(u));
+
+    void listenEvent<{ tunnelId?: string }>("workbench://focus-tunnel", (evt) => {
+      if (evt.tunnelId) {
+        setHistory((prev) => [...prev, { view: "tunnels", tunnelId: evt.tunnelId }]);
+        setHistoryIdx((idx) => idx + 1);
+      }
     }).then((u) => unsubs.push(u));
 
     void listenEvent<AppNotificationEvent>("app://notification", (evt) => {
@@ -326,6 +361,11 @@ export function App() {
     profiles.length > 0 &&
     (activeSnapshot?.auth_state === "authenticated" || activeSnapshot?.auth_state === "offline");
   const showFirstTimeSetup = isAuthenticated && prefs !== null && !prefs.onboarding_completed;
+  const edition = activeSnapshot?.profile.edition ?? "cloud";
+  const activeWorkspaceName =
+    edition === "cloud"
+      ? (activeSnapshot?.active_workspace?.name ?? "Telpora Cloud")
+      : (activeSnapshot?.profile.name ?? "Self-Hosted");
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -333,7 +373,7 @@ export function App() {
     }
   }, [isAuthenticated]);
 
-  // Global Desktop Keyboard Shortcuts (Cmd/Ctrl+1..6, N, ,, K)
+  // Global Desktop Keyboard Shortcuts (Cmd/Ctrl+1..8, N, ,, K)
   useEffect(() => {
     if (!isAuthenticated || showFirstTimeSetup) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -365,15 +405,21 @@ export function App() {
         navigate({ view: "stacks" });
       } else if (key === "5") {
         e.preventDefault();
-        navigate({ view: "network" });
+        navigate({ view: "domains" });
       } else if (key === "6") {
         e.preventDefault();
-        navigate({ view: "settings" });
+        navigate({ view: "ports" });
+      } else if (key === "7" && edition === "cloud") {
+        e.preventDefault();
+        navigate({ view: "regions" });
+      } else if (key === "8" && edition === "cloud") {
+        e.preventDefault();
+        navigate({ view: "webhooks" });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isAuthenticated, showFirstTimeSetup, navigate]);
+  }, [isAuthenticated, showFirstTimeSetup, navigate, edition]);
 
   const handleStopTunnel = useCallback(async (id: string) => {
     try {
@@ -402,19 +448,14 @@ export function App() {
     }
   }, []);
 
-  const edition = activeSnapshot?.profile.edition ?? "cloud";
-  const activeWorkspaceName =
-    edition === "cloud"
-      ? (activeSnapshot?.active_workspace?.name ?? "Telpora Cloud")
-      : (activeSnapshot?.profile.name ?? "Self-Hosted");
-
   const navigation: NavSection[] = useMemo(
     () => [
       {
+        label: "Workbench",
         items: [
           {
             id: "home",
-            label: "Home",
+            label: "Overview",
             icon: <HouseIcon weight={current.view === "home" ? "duotone" : "regular"} />,
             active: current.view === "home",
             onClick: () => navigate({ view: "home" }),
@@ -425,19 +466,21 @@ export function App() {
             icon: <PlugsConnectedIcon weight={current.view === "tunnels" ? "duotone" : "regular"} />,
             active: current.view === "tunnels",
             badge: tunnels.length > 0 ? tunnels.length : undefined,
-            onClick: () => navigate({ view: "tunnels", tunnelId: current.tunnelId ?? tunnels[0]?.id }),
+            badgeTone: "accent",
+            onClick: () =>
+              navigate({
+                view: "tunnels",
+                tunnelsTab: "active",
+                tunnelId: current.tunnelId ?? tunnels[0]?.id,
+              }),
           },
           {
             id: "traffic",
             label: "Traffic",
             icon: <WaveformIcon weight={current.view === "traffic" ? "duotone" : "regular"} />,
             active: current.view === "traffic",
-            badge:
-              pausedRequests.length > 0 ? (
-                <span className="rounded-full bg-warning px-1.5 py-0.5 font-mono text-[10px] font-semibold text-warning-foreground tabular-nums">
-                  {pausedRequests.length}
-                </span>
-              ) : undefined,
+            badge: pausedRequests.length > 0 ? pausedRequests.length : undefined,
+            badgeTone: "warning",
             onClick: () => navigate({ view: "traffic", trafficTab: "stream" }),
           },
           {
@@ -447,13 +490,52 @@ export function App() {
             active: current.view === "stacks",
             onClick: () => navigate({ view: "stacks" }),
           },
+        ],
+      },
+      {
+        label: "Network",
+        items: [
           {
-            id: "network",
-            label: "Network",
-            icon: <GlobeIcon weight={current.view === "network" ? "duotone" : "regular"} />,
-            active: current.view === "network",
-            onClick: () => navigate({ view: "network" }),
+            id: "domains",
+            label: "Domains",
+            icon: <GlobeIcon weight={current.view === "domains" ? "duotone" : "regular"} />,
+            active: current.view === "domains",
+            onClick: () => navigate({ view: "domains" }),
           },
+          {
+            id: "ports",
+            label: "TCP Ports",
+            icon: <TerminalWindowIcon weight={current.view === "ports" ? "duotone" : "regular"} />,
+            active: current.view === "ports",
+            onClick: () => navigate({ view: "ports" }),
+          },
+          ...(edition === "cloud"
+            ? [
+                {
+                  id: "regions",
+                  label: "Regions",
+                  icon: (
+                    <GlobeHemisphereWestIcon
+                      weight={current.view === "regions" ? "duotone" : "regular"}
+                    />
+                  ),
+                  active: current.view === "regions",
+                  onClick: () => navigate({ view: "regions" }),
+                },
+                {
+                  id: "webhooks",
+                  label: "Webhooks",
+                  icon: <TrayIcon weight={current.view === "webhooks" ? "duotone" : "regular"} />,
+                  active: current.view === "webhooks",
+                  onClick: () => navigate({ view: "webhooks" }),
+                },
+              ]
+            : []),
+        ],
+      },
+      {
+        label: "System",
+        items: [
           {
             id: "settings",
             label: "Settings",
@@ -464,7 +546,7 @@ export function App() {
         ],
       },
     ],
-    [current.view, current.tunnelId, tunnels, pausedRequests.length, navigate],
+    [current.view, current.tunnelId, tunnels, pausedRequests.length, edition, navigate],
   );
 
   const paletteItems: CommandPaletteItem[] = useMemo(() => {
@@ -479,7 +561,7 @@ export function App() {
       },
       {
         id: "nav-home",
-        label: "Go to Home",
+        label: "Go to Overview",
         group: "Navigate",
         shortcut: formatShortcut("1"),
         onSelect: () => navigate({ view: "home" }),
@@ -489,7 +571,19 @@ export function App() {
         label: "Go to Tunnels",
         group: "Navigate",
         shortcut: formatShortcut("2"),
-        onSelect: () => navigate({ view: "tunnels" }),
+        onSelect: () => navigate({ view: "tunnels", tunnelsTab: "active" }),
+      },
+      {
+        id: "nav-detected",
+        label: "Detected Local Services",
+        group: "Navigate",
+        onSelect: () => navigate({ view: "tunnels", tunnelsTab: "detected" }),
+      },
+      {
+        id: "nav-folders",
+        label: "Remembered Static Folders",
+        group: "Navigate",
+        onSelect: () => navigate({ view: "tunnels", tunnelsTab: "folders" }),
       },
       {
         id: "nav-traffic",
@@ -506,12 +600,37 @@ export function App() {
         onSelect: () => navigate({ view: "stacks" }),
       },
       {
-        id: "nav-network",
-        label: "Go to Network",
-        group: "Navigate",
+        id: "nav-domains",
+        label: "Go to Domains",
+        group: "Network",
         shortcut: formatShortcut("5"),
-        onSelect: () => navigate({ view: "network" }),
+        onSelect: () => navigate({ view: "domains" }),
       },
+      {
+        id: "nav-ports",
+        label: "Go to TCP Ports",
+        group: "Network",
+        shortcut: formatShortcut("6"),
+        onSelect: () => navigate({ view: "ports" }),
+      },
+      ...(edition === "cloud"
+        ? [
+            {
+              id: "nav-regions",
+              label: "Go to Regions",
+              group: "Network",
+              shortcut: formatShortcut("7"),
+              onSelect: () => navigate({ view: "regions" }),
+            },
+            {
+              id: "nav-webhooks",
+              label: "Go to Webhooks",
+              group: "Network",
+              shortcut: formatShortcut("8"),
+              onSelect: () => navigate({ view: "webhooks" }),
+            },
+          ]
+        : []),
       {
         id: "nav-settings",
         label: "Open Settings",
@@ -526,32 +645,59 @@ export function App() {
         label: `Inspect ${t.name}`,
         description: t.public_urls[0] ?? t.local_target,
         group: "Active Tunnels",
-        onSelect: () => navigate({ view: "tunnels", tunnelId: t.id }),
+        onSelect: () => navigate({ view: "tunnels", tunnelsTab: "active", tunnelId: t.id }),
       });
     }
     return items;
-  }, [tunnels, navigate]);
+  }, [tunnels, edition, navigate]);
 
-  const handleThemePreferenceChange = useCallback(
-    async (nextPref: ThemePreference) => {
-      setThemePref(nextPref);
-      const localResolved = applyDomTheme(nextPref);
-      setTheme(localResolved);
-      try {
-        const resolved = await ipc.setWindowTheme(nextPref);
-        setTheme(applyDomTheme(nextPref, resolved));
-        setPrefs((prev) => (prev ? { ...prev, theme: nextPref } : prev));
-      } catch {
-        // Offline / non-Tauri browser preview still retains DOM theme.
-      }
-    },
-    [],
-  );
+  const handleThemePreferenceChange = useCallback(async (nextPref: ThemePreference) => {
+    setThemePref(nextPref);
+    const localResolved = applyDomTheme(nextPref);
+    setTheme(localResolved);
+    try {
+      const resolved = await ipc.setWindowTheme(nextPref);
+      setTheme(applyDomTheme(nextPref, resolved));
+      setPrefs((prev) => (prev ? { ...prev, theme: nextPref } : prev));
+    } catch {
+      // Offline / non-Tauri browser preview still retains DOM theme.
+    }
+  }, []);
 
   const toggleTheme = useCallback(() => {
     const nextPref: ThemePreference = theme === "dark" ? "light" : "dark";
     void handleThemePreferenceChange(nextPref);
   }, [theme, handleThemePreferenceChange]);
+
+  const sharedLogoutDialog = (
+    <ConfirmDialog
+      open={logoutConfirmOpen}
+      onOpenChange={setLogoutConfirmOpen}
+      variant="destructive"
+      title={`Sign out of ${edition === "cloud" ? "Telpora Cloud" : (activeSnapshot?.profile.name ?? "this server")}?`}
+      description={(() => {
+        const profileTunnels = tunnels.filter(
+          (t) => t.profile === activeSnapshot?.profile.name,
+        ).length;
+        return profileTunnels > 0
+          ? `${profileTunnels} active tunnel${profileTunnels === 1 ? "" : "s"} on this connection will be stopped and your session will be revoked.`
+          : "Your session token will be revoked on the server and cleared from this device.";
+      })()}
+      confirmLabel="Sign out"
+      onConfirm={async () => {
+        const name = activeSnapshot?.profile.name;
+        setLogoutConfirmOpen(false);
+        if (!name) return;
+        try {
+          await ipc.logoutProfile(name);
+          await hydrate();
+          toast.success("Signed out");
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : String(err));
+        }
+      }}
+    />
+  );
 
   // Strict 3-State AuthGate: never render an empty workbench shell when unauthenticated
   if (hydrating || !isAuthenticated || showFirstTimeSetup) {
@@ -559,6 +705,7 @@ export function App() {
       <TooltipProvider>
         <AuthGate
           loading={hydrating}
+          profiles={profiles}
           snapshot={activeSnapshot}
           prefs={prefs}
           cliStatus={cliStatus}
@@ -566,6 +713,10 @@ export function App() {
           onToggleTheme={toggleTheme}
           onAuthenticated={async (nextSnap) => {
             setActiveSnapshot(nextSnap);
+            await hydrate();
+          }}
+          onSwitchProfile={async (profileName) => {
+            await ipc.selectProfile(profileName);
             await hydrate();
           }}
           onFinishSetup={async (crashReporting) => {
@@ -581,35 +732,8 @@ export function App() {
           }}
           onCliInstalled={setCliStatus}
         />
-        <ConfirmDialog
-        open={logoutConfirmOpen}
-        onOpenChange={setLogoutConfirmOpen}
-        variant="destructive"
-        title={`Sign out of ${edition === "cloud" ? "Telpora Cloud" : (activeSnapshot?.profile.name ?? "this server")}?`}
-        description={(() => {
-          const profileTunnels = tunnels.filter(
-            (t) => t.profile === activeSnapshot?.profile.name,
-          ).length;
-          return profileTunnels > 0
-            ? `${profileTunnels} active tunnel${profileTunnels === 1 ? "" : "s"} on this connection will be stopped and your session will be revoked.`
-            : "Your session token will be revoked on the server and cleared from this device.";
-        })()}
-        confirmLabel="Sign out"
-        onConfirm={async () => {
-          const name = activeSnapshot?.profile.name;
-          setLogoutConfirmOpen(false);
-          if (!name) return;
-          try {
-            await ipc.logoutProfile(name);
-            await hydrate();
-            toast.success("Signed out");
-          } catch (err) {
-            toast.error(err instanceof Error ? err.message : String(err));
-          }
-        }}
-      />
-
-      <Toaster position="bottom-right" />
+        {sharedLogoutDialog}
+        <Toaster position="bottom-right" />
       </TooltipProvider>
     );
   }
@@ -618,6 +742,7 @@ export function App() {
     <TooltipProvider>
       <AppShell
         variant="native"
+        sidebarScrollKey="telpora:desktop-sidebar-scroll"
         navigation={navigation}
         theme={theme}
         onToggleTheme={toggleTheme}
@@ -631,13 +756,11 @@ export function App() {
           onForward: () => setHistoryIdx((idx) => Math.min(history.length - 1, idx + 1)),
           center: (
             <div className="flex items-center gap-2">
-              <span className="text-[13px] font-medium text-foreground">
+              <span className="text-[13px] font-semibold tracking-tight text-text-heading">
                 {VIEW_TITLES[current.view]}
               </span>
               {activeSnapshot?.auth_state === "offline" ? (
-                <span className="rounded-md bg-warning/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warning">
-                  Offline
-                </span>
+                <StatusBadge status="warning" label="Offline" />
               ) : null}
             </div>
           ),
@@ -647,32 +770,30 @@ export function App() {
                 type="button"
                 onClick={() => setPaletteOpen(true)}
                 title={`Command Palette (${formatShortcut("K")})`}
-                className="flex h-7 items-center gap-1.5 rounded-md border border-border/50 bg-muted/40 px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                className="flex h-7 items-center gap-1.5 rounded-lg bg-surface-recessed px-2.5 text-[11.5px] text-text-secondary transition-colors hover:bg-surface-hover hover:text-foreground"
               >
                 <MagnifyingGlassIcon size={13} />
                 <span className="font-mono text-[10.5px]">{formatShortcut("K")}</span>
               </button>
-              {notifications.length > 0 ? (
-                <NotificationBell
-                  items={notifications}
-                  onMarkAllRead={() =>
-                    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
+              <NotificationBell
+                items={notifications}
+                onMarkAllRead={() =>
+                  setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
+                }
+                onClearAll={() => setNotifications([])}
+                onDismiss={(id) =>
+                  setNotifications((prev) => prev.filter((n) => n.id !== id))
+                }
+                onSelect={(n) => {
+                  if (n.kind === "breakpoint") {
+                    navigate({ view: "traffic", trafficTab: "paused" });
+                  } else if (n.kind === "5xx") {
+                    navigate({ view: "traffic", trafficTab: "stream", inspectorEntryId: n.targetId });
+                  } else {
+                    navigate({ view: "tunnels" });
                   }
-                  onClearAll={() => setNotifications([])}
-                  onDismiss={(id) =>
-                    setNotifications((prev) => prev.filter((n) => n.id !== id))
-                  }
-                  onSelect={(n) => {
-                    if (n.kind === "breakpoint") {
-                      navigate({ view: "traffic", trafficTab: "paused" });
-                    } else if (n.kind === "5xx") {
-                      navigate({ view: "traffic", trafficTab: "stream", inspectorEntryId: n.targetId });
-                    } else {
-                      navigate({ view: "tunnels" });
-                    }
-                  }}
-                />
-              ) : null}
+                }}
+              />
             </div>
           ),
         }}
@@ -681,7 +802,7 @@ export function App() {
             type="button"
             onClick={() => setDrawer({ open: true, mode: "http", target: "3000" })}
             className={cn(
-              "flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-brand-accent text-xs font-semibold text-brand-accent-foreground transition-all hover:brightness-95 active:scale-[0.99]",
+              "flex h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-brand-accent text-xs font-semibold text-brand-accent-foreground transition-all hover:brightness-95 active:scale-[0.99]",
               collapsed ? "px-0" : "px-3",
             )}
             title={`New Tunnel (${formatShortcut("N")})`}
@@ -694,30 +815,37 @@ export function App() {
           <DropdownMenu>
             <DropdownMenuTrigger
               className={cn(
-                "flex w-full items-center rounded-lg p-1.5 text-left transition-colors hover:bg-foreground/[0.06] outline-none",
+                "flex w-full items-center rounded-xl p-1.5 text-left transition-colors hover:bg-surface-hover outline-none",
                 collapsed ? "justify-center" : "gap-2.5",
               )}
             >
-              <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-foreground/[0.09] text-[11px] font-semibold text-foreground">
+              <div className="relative flex size-8 shrink-0 items-center justify-center rounded-lg bg-surface-active text-[11px] font-semibold text-text-heading">
                 {getInitials(activeWorkspaceName)}
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-sidebar",
+                    health?.ok ? "bg-success" : "bg-warning",
+                  )}
+                />
               </div>
               {!collapsed ? (
                 <>
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[12.5px] font-medium text-foreground">
+                    <div className="truncate text-[12.5px] font-medium text-text-heading">
                       {activeWorkspaceName}
                     </div>
-                    <div className="truncate text-[10.5px] text-muted-foreground">
+                    <div className="truncate text-[11px] text-text-muted">
                       {edition === "cloud"
                         ? (activeSnapshot?.whoami?.email ?? "Telpora Cloud")
                         : activeSnapshot?.profile.server_url.replace(/^https?:\/\//, "")}
                     </div>
                   </div>
-                  <CaretUpDownIcon size={13} className="shrink-0 text-muted-foreground" />
+                  <CaretUpDownIcon size={13} className="shrink-0 text-text-muted" />
                 </>
               ) : null}
             </DropdownMenuTrigger>
-            <DropdownMenuContent side="top" align="start" className="w-60">
+            <DropdownMenuContent side="top" align="start" className="w-64">
               {edition === "cloud" && (activeSnapshot?.workspaces?.length ?? 0) > 0 ? (
                 <>
                   <DropdownMenuGroup>
@@ -733,7 +861,7 @@ export function App() {
                             toast.success(`Switched to ${ws.name}`);
                           }}
                         >
-                          <CloudIcon size={14} className="mr-2 shrink-0 text-muted-foreground" />
+                          <CloudIcon size={14} className="mr-2 shrink-0 text-text-muted" />
                           <span className="flex-1 truncate">{ws.name}</span>
                           {active ? <CheckIcon size={14} weight="bold" /> : null}
                         </DropdownMenuItem>
@@ -757,9 +885,9 @@ export function App() {
                         }}
                       >
                         {p.edition === "cloud" ? (
-                          <CloudIcon size={14} className="mr-2 shrink-0 text-muted-foreground" />
+                          <CloudIcon size={14} className="mr-2 shrink-0 text-text-muted" />
                         ) : (
-                          <HardDrivesIcon size={14} className="mr-2 shrink-0 text-muted-foreground" />
+                          <HardDrivesIcon size={14} className="mr-2 shrink-0 text-text-muted" />
                         )}
                         <span className="flex-1 truncate">
                           {p.edition === "cloud" ? "Telpora Cloud" : p.name}
@@ -775,7 +903,7 @@ export function App() {
               <DropdownMenuItem
                 onClick={() => navigate({ view: "settings", settingsPane: "connections" })}
               >
-                <PlusIcon size={14} className="mr-2 text-muted-foreground" />
+                <PlusIcon size={14} className="mr-2 text-text-muted" />
                 <span>Manage connections…</span>
               </DropdownMenuItem>
               {activeSnapshot ? (
@@ -794,45 +922,130 @@ export function App() {
           </DropdownMenu>
         )}
       >
+        {pausedRequests.length > 0 &&
+        !(current.view === "traffic" && current.trafficTab === "paused") ? (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-warning-soft px-5 py-2 text-xs">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="size-2 shrink-0 animate-pulse rounded-full bg-warning" />
+              <span className="font-semibold text-text-heading">
+                {pausedRequests.length} paused at breakpoint
+              </span>
+              <span className="hidden truncate font-mono text-[11px] text-text-secondary sm:inline">
+                {pausedRequests[0].method} {pausedRequests[0].path}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="xs"
+                onClick={() => navigate({ view: "traffic", trafficTab: "paused" })}
+              >
+                Inspect
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={async () => {
+                  const count = await ipc.resolveAllPausedRequests(false);
+                  refreshRules();
+                  toast.success(`Forwarded ${count} paused item${count === 1 ? "" : "s"}`);
+                }}
+              >
+                Forward All
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-text-secondary hover:bg-destructive-soft hover:text-destructive"
+                onClick={async () => {
+                  const count = await ipc.resolveAllPausedRequests(true);
+                  refreshRules();
+                  toast.success(`Dropped ${count} paused item${count === 1 ? "" : "s"}`);
+                }}
+              >
+                Drop All
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         {current.view === "home" ? (
-          <HomePage
-            snapshot={activeSnapshot}
-            edition={edition}
-            tunnels={tunnels}
-            services={services}
-            stats={stats}
-            pausedRequests={pausedRequests}
-            onRefreshServices={() => {
-              void ipc.discoverLocalServices().then(setServices).catch(() => {});
-            }}
-            onOpenDrawer={(mode, target) =>
-              setDrawer({ open: true, mode, target: target ?? "3000" })
-            }
-            onSelectTunnel={(tunnelId) => navigate({ view: "tunnels", tunnelId })}
-            onInspectTunnel={(scopeKey) =>
-              navigate({ view: "traffic", trafficTab: "stream", inspectorScope: scopeKey })
-            }
-            onOpenPaused={() => navigate({ view: "traffic", trafficTab: "paused" })}
-            onShowQr={(url, label) => void handleShowQr(url, label)}
-            onStopTunnel={handleStopTunnel}
-            onTunnelStarted={(t) => {
-              void ipc.listTunnels().then(setTunnels).catch(() => {});
-              navigate({ view: "tunnels", tunnelId: t.id });
-            }}
-          />
+          <div className="telpora-view-enter min-h-0 flex-1 overflow-y-auto px-6 py-6">
+            <div className="mx-auto max-w-[1160px]">
+              <HomePage
+                snapshot={activeSnapshot}
+                edition={edition}
+                health={health}
+                cliStatus={cliStatus}
+                tunnels={tunnels}
+                entries={entries}
+                services={services}
+                savedStacks={savedStacks}
+                stats={stats}
+                pausedRequests={pausedRequests}
+                breakpoints={breakpoints}
+                mocks={mocks}
+                onOpenDrawer={(mode, target) =>
+                  setDrawer({ open: true, mode, target: target ?? "3000" })
+                }
+                onSelectTunnel={(tunnelId) =>
+                  navigate({ view: "tunnels", tunnelsTab: "active", tunnelId })
+                }
+                onOpenTunnelsTab={(tunnelsTab) => navigate({ view: "tunnels", tunnelsTab })}
+                onInspectTunnel={(scopeKey, entryId) =>
+                  navigate({
+                    view: "traffic",
+                    trafficTab: "stream",
+                    inspectorScope: scopeKey,
+                    inspectorEntryId: entryId ?? null,
+                  })
+                }
+                onOpenPaused={() => navigate({ view: "traffic", trafficTab: "paused" })}
+                onOpenRules={() => navigate({ view: "traffic", trafficTab: "rules" })}
+                onOpenStacks={() => navigate({ view: "stacks" })}
+                onOpenTraffic={() => navigate({ view: "traffic", trafficTab: "stream" })}
+                onOpenMcp={() => navigate({ view: "settings", settingsPane: "mcp" })}
+                onOpenDaemon={() => navigate({ view: "settings", settingsPane: "general" })}
+                onShowQr={(url, label) => void handleShowQr(url, label)}
+                onStopTunnel={handleStopTunnel}
+                onTunnelStarted={(t) => {
+                  void ipc.listTunnels().then(setTunnels).catch(() => {});
+                  navigate({ view: "tunnels", tunnelsTab: "active", tunnelId: t.id });
+                }}
+                onRefreshStacks={() => {
+                  void ipc.listSavedStacks().then(setSavedStacks).catch(() => {});
+                  void ipc.listTunnels().then(setTunnels).catch(() => {});
+                }}
+              />
+            </div>
+          </div>
         ) : current.view === "tunnels" ? (
           <TunnelsPage
             tunnels={tunnels}
             entries={entries}
+            services={services}
             selectedTunnelId={current.tunnelId}
+            initialTab={current.tunnelsTab ?? "active"}
             onSelectTunnel={(id) => {
               setHistory((prev) =>
                 prev.map((item, idx) => (idx === historyIdx ? { ...item, tunnelId: id } : item)),
               );
             }}
-            onNewTunnel={() => setDrawer({ open: true, mode: "http", target: "3000" })}
+            onNewTunnel={(mode, target) =>
+              setDrawer({
+                open: true,
+                mode: mode ?? "http",
+                target: target ?? (mode === "tcp" ? "5432" : mode === "static" ? "" : "3000"),
+              })
+            }
+            onRefreshServices={() => {
+              void ipc.discoverLocalServices().then(setServices).catch(() => {});
+            }}
             onStopTunnel={handleStopTunnel}
             onStopAll={handleStopAll}
+            onTunnelStarted={(t) => {
+              void ipc.listTunnels().then(setTunnels).catch(() => {});
+              navigate({ view: "tunnels", tunnelsTab: "active", tunnelId: t.id });
+            }}
             onInspectTunnel={(scopeKey, entryId) =>
               navigate({
                 view: "traffic",
@@ -853,6 +1066,8 @@ export function App() {
             pausedRequests={pausedRequests}
             mocks={mocks}
             aiConfig={aiConfig}
+            prefs={prefs}
+            onPrefsChanged={setPrefs}
             initialTab={current.trafficTab ?? "stream"}
             initialScopeFilter={current.inspectorScope}
             initialEntryId={current.inspectorEntryId}
@@ -870,55 +1085,69 @@ export function App() {
             }}
           />
         ) : current.view === "stacks" ? (
-          <div className="telpora-view-enter min-h-0 flex-1 overflow-y-auto px-6 py-5">
-            <StacksPage
-              savedStacks={savedStacks}
-              presets={presets}
-              tunnels={tunnels}
-              profiles={profiles}
-              activeSnapshot={activeSnapshot}
-              aiConfig={aiConfig}
-              onRefreshStacks={() => {
-                void ipc.listSavedStacks().then(setSavedStacks).catch(() => {});
-                void ipc.listTunnels().then(setTunnels).catch(() => {});
-              }}
-              onRefreshPresets={(force) => {
-                void ipc
-                  .listPresets(activeSnapshot?.profile.name ?? null, force ?? false)
-                  .then(setPresets)
-                  .catch(() => {});
-              }}
-              onInspectStack={(scopeKey) =>
-                navigate({ view: "traffic", trafficTab: "stream", inspectorScope: scopeKey })
-              }
-            />
+          <div className="telpora-view-enter min-h-0 flex-1 overflow-y-auto px-6 py-6">
+            <div className="mx-auto max-w-[1220px]">
+              <StacksPage
+                savedStacks={savedStacks}
+                presets={presets}
+                tunnels={tunnels}
+                profiles={profiles}
+                activeSnapshot={activeSnapshot}
+                aiConfig={aiConfig}
+                onRefreshStacks={() => {
+                  void ipc.listSavedStacks().then(setSavedStacks).catch(() => {});
+                  void ipc.listTunnels().then(setTunnels).catch(() => {});
+                }}
+                onRefreshPresets={(force) => {
+                  void ipc
+                    .listPresets(activeSnapshot?.profile.name ?? null, force ?? false)
+                    .then(setPresets)
+                    .catch(() => {});
+                }}
+                onInspectStack={(scopeKey) =>
+                  navigate({ view: "traffic", trafficTab: "stream", inspectorScope: scopeKey })
+                }
+              />
+            </div>
           </div>
-        ) : current.view === "network" ? (
-          <NetworkPage
-            edition={edition}
-            activeProfileName={activeSnapshot?.profile.name ?? null}
-          />
+        ) : current.view === "domains" ||
+          current.view === "ports" ||
+          current.view === "regions" ||
+          current.view === "webhooks" ? (
+          <div className="telpora-view-enter min-h-0 flex-1 overflow-y-auto px-6 py-6">
+            <div className="mx-auto max-w-[1160px]">
+              <NetworkPage
+                section={current.view as NetworkSection}
+                edition={edition}
+                activeProfileName={activeSnapshot?.profile.name ?? null}
+              />
+            </div>
+          </div>
         ) : (
-          <SettingsPage
-            initialPane={current.settingsPane ?? "connections"}
-            profiles={profiles}
-            activeSnapshot={activeSnapshot}
-            health={health}
-            cliStatus={cliStatus}
-            aiConfig={aiConfig}
-            prefs={prefs}
-            platformInfo={platformInfo}
-            theme={theme}
-            themePreference={themePref}
-            initialDecoderToml={generatedDecoderToml}
-            onToggleTheme={toggleTheme}
-            onThemePreferenceChange={(next) => void handleThemePreferenceChange(next)}
-            onClearInitialDecoder={() => setGeneratedDecoderToml(null)}
-            onHydrate={hydrate}
-            onPrefsChanged={setPrefs}
-            onCliStatusChanged={setCliStatus}
-            onAiConfigChanged={setAiConfig}
-          />
+          <div className="telpora-view-enter min-h-0 flex-1 overflow-y-auto px-6 py-6">
+            <div className="mx-auto max-w-[1040px]">
+              <SettingsPage
+                initialPane={current.settingsPane ?? "general"}
+                profiles={profiles}
+                activeSnapshot={activeSnapshot}
+                health={health}
+                cliStatus={cliStatus}
+                aiConfig={aiConfig}
+                prefs={prefs}
+                platformInfo={platformInfo}
+                theme={theme}
+                themePreference={themePref}
+                initialDecoderToml={generatedDecoderToml}
+                onToggleTheme={toggleTheme}
+                onThemePreferenceChange={(next) => void handleThemePreferenceChange(next)}
+                onClearInitialDecoder={() => setGeneratedDecoderToml(null)}
+                onHydrate={hydrate}
+                onPrefsChanged={setPrefs}
+                onCliStatusChanged={setCliStatus}
+                onAiConfigChanged={setAiConfig}
+              />
+            </div>
+          </div>
         )}
       </AppShell>
 
@@ -951,7 +1180,7 @@ export function App() {
         footer={
           qrModal ? (
             <div className="flex w-full items-center justify-between gap-2">
-              <span className="selectable truncate font-mono text-xs text-muted-foreground">
+              <span className="selectable truncate font-mono text-xs text-text-secondary">
                 {qrModal.url}
               </span>
               <div className="flex shrink-0 items-center gap-1.5">
@@ -967,40 +1196,14 @@ export function App() {
         {qrModal ? (
           <div className="flex justify-center py-4">
             <div
-              className="size-52 rounded-xl bg-white p-3"
+              className="size-52 rounded-2xl bg-white p-3.5 shadow-xs"
               dangerouslySetInnerHTML={{ __html: qrModal.svg }}
             />
           </div>
         ) : null}
       </Modal>
 
-      <ConfirmDialog
-        open={logoutConfirmOpen}
-        onOpenChange={setLogoutConfirmOpen}
-        variant="destructive"
-        title={`Sign out of ${edition === "cloud" ? "Telpora Cloud" : (activeSnapshot?.profile.name ?? "this server")}?`}
-        description={(() => {
-          const profileTunnels = tunnels.filter(
-            (t) => t.profile === activeSnapshot?.profile.name,
-          ).length;
-          return profileTunnels > 0
-            ? `${profileTunnels} active tunnel${profileTunnels === 1 ? "" : "s"} on this connection will be stopped and your session will be revoked.`
-            : "Your session token will be revoked on the server and cleared from this device.";
-        })()}
-        confirmLabel="Sign out"
-        onConfirm={async () => {
-          const name = activeSnapshot?.profile.name;
-          setLogoutConfirmOpen(false);
-          if (!name) return;
-          try {
-            await ipc.logoutProfile(name);
-            await hydrate();
-            toast.success("Signed out");
-          } catch (err) {
-            toast.error(err instanceof Error ? err.message : String(err));
-          }
-        }}
-      />
+      {sharedLogoutDialog}
 
       <Toaster position="bottom-right" />
     </TooltipProvider>

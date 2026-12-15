@@ -31,6 +31,7 @@ export function SecretInput({
   value,
   onChange,
   defaultRevealed = false,
+  variant = "filled",
   className,
   wrapperClassName,
   ...props
@@ -67,6 +68,7 @@ export function SecretInput({
         <Input
           id={fieldId}
           name={name}
+          variant={variant}
           type={revealed ? "text" : "password"}
           required={required}
           readOnly={readOnly ?? !onChange}
@@ -83,9 +85,9 @@ export function SecretInput({
             tabIndex={-1}
             onClick={() => setRevealed((v) => !v)}
             aria-label={revealed ? "Hide secret" : "Reveal secret"}
-            className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="flex size-6.5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
           >
-            {revealed ? <EyeSlashIcon size={15} /> : <EyeIcon size={15} />}
+            {revealed ? <EyeSlashIcon size={14} /> : <EyeIcon size={14} />}
           </button>
           <button
             type="button"
@@ -93,10 +95,10 @@ export function SecretInput({
             disabled={!value}
             onClick={handleCopy}
             aria-label={copied ? "Copied" : "Copy secret"}
-            className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+            className="flex size-6.5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground disabled:opacity-40"
           >
             {copied ? (
-              <CheckIcon size={15} className="text-success" />
+              <CheckIcon size={14} className="text-success" />
             ) : (
               <CopyIcon size={15} />
             )}

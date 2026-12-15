@@ -1,4 +1,5 @@
 import * as React from "react";
+import { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import { CaretUpDownIcon, CheckIcon, MagnifyingGlassIcon } from "@phosphor-icons/react";
 import { cn } from "../lib/cn";
 import { Input } from "../primitives/input";
@@ -52,18 +53,6 @@ export function ComboboxInput({
   const { processing } = useFormContext();
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
-  const containerRef = React.useRef<HTMLDivElement>(null);
-
-  React.useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (!containerRef.current?.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [open]);
 
   const selected = options.find((o) => o.value === value);
   const filtered = React.useMemo(() => {
@@ -87,72 +76,91 @@ export function ComboboxInput({
       optional={optional}
       className={wrapperClassName}
     >
-      <div ref={containerRef} className="relative">
-        <button
+      <PopoverPrimitive.Root
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next);
+          if (!next) setQuery("");
+        }}
+      >
+        <PopoverPrimitive.Trigger
           id={fieldId}
           type="button"
           disabled={disabled || processing}
-          onClick={() => setOpen((o) => !o)}
           className={cn(
-            "flex h-9 w-full items-center justify-between rounded-xl border border-input bg-input/60 px-3 text-left text-sm transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50",
+            "flex h-10 w-full items-center justify-between gap-2 rounded-xl border border-input-border bg-input px-3.5 text-left text-sm transition-[color,box-shadow,background-color,border-color] hover:border-input-border-hover hover:bg-input-hover focus-visible:border-ring focus-visible:bg-input-focus focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/25 disabled:opacity-50",
             resolvedError && "border-destructive",
           )}
         >
-          <span className={cn("truncate", !selected && "text-muted-foreground")}>
+          <span className={cn("truncate", !selected && "text-text-hint")}>
             {selected ? selected.label : placeholder}
           </span>
           <CaretUpDownIcon className="size-4 shrink-0 text-muted-foreground" />
-        </button>
+        </PopoverPrimitive.Trigger>
 
-        {open ? (
-          <div className="absolute left-0 right-0 z-50 mt-1.5 overflow-hidden rounded-xl border border-border bg-popover p-1.5 shadow-lg">
-            <div className="relative mb-1.5">
-              <MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                autoFocus
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={searchPlaceholder}
-                className="h-8 pl-8 text-xs"
-              />
-            </div>
-            <div className="max-h-56 overflow-y-auto">
-              {filtered.length === 0 ? (
-                <p className="px-2.5 py-3 text-center text-xs text-muted-foreground">{emptyText}</p>
-              ) : (
-                filtered.map((opt) => {
-                  const isActive = opt.value === value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => {
-                        onChange(opt.value);
-                        setOpen(false);
-                        setQuery("");
-                      }}
-                      className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent",
-                        isActive && "bg-accent/70 font-medium",
-                      )}
-                    >
-                      <span className="min-w-0">
-                        <span className="block truncate text-foreground">{opt.label}</span>
-                        {opt.description ? (
-                          <span className="block truncate text-[11px] text-muted-foreground">
-                            {opt.description}
+        <PopoverPrimitive.Portal>
+          <PopoverPrimitive.Positioner
+            side="bottom"
+            align="start"
+            sideOffset={6}
+            className="isolate z-[60]"
+          >
+            <PopoverPrimitive.Popup className="w-[var(--anchor-width)] min-w-52 overflow-hidden rounded-xl bg-popover p-1.5 text-popover-foreground shadow-[var(--popover-shadow)] ring-1 ring-border outline-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95">
+              <div className="relative mb-1.5">
+                <MagnifyingGlassIcon className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-text-hint" />
+                <Input
+                  autoFocus
+                  variant="filled"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={searchPlaceholder}
+                  className="h-8 rounded-lg pl-8 text-xs"
+                />
+              </div>
+              <div className="max-h-60 overflow-y-auto">
+                {filtered.length === 0 ? (
+                  <p className="px-3 py-4 text-center text-xs text-muted-foreground">
+                    {emptyText}
+                  </p>
+                ) : (
+                  filtered.map((opt) => {
+                    const isActive = opt.value === value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => {
+                          onChange(opt.value);
+                          setOpen(false);
+                          setQuery("");
+                        }}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-surface-hover",
+                          isActive && "bg-surface-active font-medium",
+                        )}
+                      >
+                        <span className="min-w-0">
+                          <span className="block truncate text-foreground">
+                            {opt.label}
                           </span>
+                          {opt.description ? (
+                            <span className="block truncate text-[11.5px] text-muted-foreground">
+                              {opt.description}
+                            </span>
+                          ) : null}
+                        </span>
+                        {isActive ? (
+                          <CheckIcon className="size-4 shrink-0 text-foreground dark:text-brand-accent" />
                         ) : null}
-                      </span>
-                      {isActive ? <CheckIcon className="size-3.5 shrink-0 text-primary" /> : null}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        ) : null}
-      </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </PopoverPrimitive.Popup>
+          </PopoverPrimitive.Positioner>
+        </PopoverPrimitive.Portal>
+      </PopoverPrimitive.Root>
     </Field>
   );
 }

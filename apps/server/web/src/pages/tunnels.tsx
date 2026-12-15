@@ -1,28 +1,43 @@
 import * as React from "react";
 import type { ActiveTunnel } from "@telpora/shared";
 import {
+  ActivityIcon,
   ArrowsClockwiseIcon,
   BroadcastIcon,
   PlugsConnectedIcon,
   PowerIcon,
+  TerminalWindowIcon,
 } from "@phosphor-icons/react";
 import {
+  Badge,
   Button,
+  CodeBlock,
   ConfirmDialog,
   CopyButton,
-  DataTable,
-  type DataTableColumn,
   EmptyState,
+  MetricRow,
+  OverviewCard,
   PageHeader,
-  StatCard,
-  StatusBadge,
+  ProtocolBadge,
+  ResourceList,
+  ResourceListSkeleton,
+  ResourceRow,
+  SearchInput,
+  SectionCard,
+  SplitLayout,
+  StatusDot,
   toast,
 } from "@telpora/ui";
 import { api, formatBytes, formatTimestamp, PanelApiError } from "../api";
 
-export function TunnelsPage() {
+export interface TunnelsPageProps {
+  baseDomain: string;
+}
+
+export function TunnelsPage({ baseDomain }: TunnelsPageProps) {
   const [tunnels, setTunnels] = React.useState<ActiveTunnel[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [search, setSearch] = React.useState("");
   const [disconnectTarget, setDisconnectTarget] = React.useState<ActiveTunnel | null>(null);
   const [busy, setBusy] = React.useState(false);
 
@@ -60,90 +75,26 @@ export function TunnelsPage() {
   const totalRequests = tunnels.reduce((sum, t) => sum + t.requests, 0);
   const totalBytes = tunnels.reduce((sum, t) => sum + t.bytes_in + t.bytes_out, 0);
 
-  const columns: DataTableColumn<ActiveTunnel, unknown>[] = [
-    {
-      accessorKey: "token_name",
-      header: "Session",
-      cell: ({ row }) => (
-        <div className="space-y-0.5">
-          <div className="flex items-center gap-2">
-            <StatusBadge status="active" label="Live" pulse />
-            <span className="font-medium">{row.original.token_name}</span>
-          </div>
-          <div className="font-mono text-xs text-muted-foreground">
-            {row.original.session_id.slice(0, 8)} · {row.original.client_ip} · v
-            {row.original.client_version}
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: "routes",
-      header: "Public Routes",
-      enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex flex-col gap-1">
-          {row.original.routes.map((route) => {
-            const addr =
-              route.kind === "tcp"
-                ? `tcp://:${route.port ?? "?"}`
-                : `https://${route.host ?? "?"}`;
-            return (
-              <div key={route.id} className="flex items-center gap-1.5 font-mono text-xs">
-                <span>{addr}</span>
-                <span className="text-muted-foreground">→ {route.target}</span>
-                <CopyButton value={addr} />
-              </div>
-            );
-          })}
-        </div>
-      ),
-    },
-    {
-      accessorKey: "requests",
-      header: "Traffic",
-      cell: ({ row }) => (
-        <div className="text-xs">
-          <div className="font-medium">{row.original.requests.toLocaleString()} req</div>
-          <div className="text-muted-foreground">
-            {formatBytes(row.original.bytes_in + row.original.bytes_out)}
-          </div>
-        </div>
-      ),
-    },
-    {
-      accessorKey: "connected_at",
-      header: "Connected",
-      cell: ({ row }) => (
-        <span className="text-xs text-muted-foreground">
-          {formatTimestamp(row.original.connected_at)}
-        </span>
-      ),
-    },
-    {
-      id: "actions",
-      header: "",
-      enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex justify-end">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setDisconnectTarget(row.original)}
-          >
-            <PowerIcon size={15} />
-            Disconnect
-          </Button>
-        </div>
-      ),
-    },
-  ];
+  const filtered = tunnels.filter((t) => {
+    if (!search.trim()) return true;
+    const q = search.toLowerCase();
+    return (
+      t.token_name.toLowerCase().includes(q) ||
+      t.client_ip.includes(q) ||
+      t.session_id.toLowerCase().includes(q) ||
+      t.routes.some(
+        (r) =>
+          (r.host ?? "").toLowerCase().includes(q) ||
+          r.target.toLowerCase().includes(q),
+      )
+    );
+  });
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Active Tunnels"
-        description="Live HTTP, WebSocket, SSE, and TCP sessions connected to this server."
+        description="Live HTTP, WebSocket, SSE, and TCP sessions connected to your personal server."
         actions={
           <Button variant="outline" size="sm" onClick={() => void load()}>
             <ArrowsClockwiseIcon size={15} />
@@ -152,39 +103,161 @@ export function TunnelsPage() {
         }
       />
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <StatCard
-          label="Connected Sessions"
-          value={tunnels.length}
-          icon={<PlugsConnectedIcon size={18} weight="duotone" />}
-        />
-        <StatCard
-          label="Active Routes"
-          value={totalRoutes}
-          icon={<BroadcastIcon size={18} weight="duotone" />}
-        />
-        <StatCard
-          label="Session Traffic"
-          value={formatBytes(totalBytes)}
-          hint={`${totalRequests.toLocaleString()} total requests`}
-        />
-      </div>
+      <SplitLayout
+        asideWidth="sm"
+        aside={
+          <>
+            <OverviewCard
+              icon={<ActivityIcon weight="duotone" />}
+              title="Server Telemetry"
+            >
+              <MetricRow
+                icon={<PlugsConnectedIcon />}
+                iconTone={tunnels.length > 0 ? "success" : "neutral"}
+                label="Live Sessions"
+                value={tunnels.length}
+              />
+              <MetricRow
+                icon={<BroadcastIcon />}
+                iconTone="accent"
+                label="Active Routes"
+                value={totalRoutes}
+              />
+              <MetricRow
+                icon={<ActivityIcon />}
+                label="Requests Served"
+                value={totalRequests.toLocaleString()}
+              />
+              <MetricRow
+                label="Transfer Volume"
+                value={formatBytes(totalBytes)}
+                mono
+              />
+            </OverviewCard>
 
-      <DataTable
-        data={tunnels}
-        columns={columns}
-        loading={loading}
-        searchable
-        searchPlaceholder="Filter tunnels..."
-        getRowId={(r) => r.session_id}
-        emptyState={
-          <EmptyState
-            icon={<PlugsConnectedIcon size={22} weight="duotone" />}
-            title="No active tunnels"
-            description="Start a tunnel from your CLI with `telpora http 3000` to see it live here."
-          />
+            <SectionCard
+              icon={<TerminalWindowIcon weight="duotone" />}
+              title="Quick Start"
+              description={`Expose a local port through ${baseDomain}.`}
+            >
+              <CodeBlock code="telpora http 3000" />
+            </SectionCard>
+          </>
         }
-      />
+      >
+        {tunnels.length > 0 ? (
+          <SearchInput
+            value={search}
+            onChange={setSearch}
+            placeholder="Filter sessions by token, route, or IP…"
+            wrapperClassName="w-full sm:w-80"
+          />
+        ) : null}
+
+        <SectionCard
+          flush
+          title="Live Sessions"
+          badge={
+            <Badge variant="secondary" className="font-mono text-[11px]">
+              {tunnels.length}
+            </Badge>
+          }
+        >
+          {loading ? (
+            <div className="p-4">
+              <ResourceListSkeleton rows={3} />
+            </div>
+          ) : (
+            <ResourceList
+              contained={false}
+              emptyState={
+                search.trim() ? (
+                  <EmptyState
+                    filtered
+                    title="No matching tunnels"
+                    description="Try clearing your search filter."
+                    action={
+                      <Button size="sm" variant="outline" onClick={() => setSearch("")}>
+                        Clear filter
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <EmptyState
+                    illustrationName="tunnels"
+                    title="No active tunnels"
+                    description={
+                      <>
+                        Start a tunnel from your CLI with{" "}
+                        <code className="font-mono text-text-heading">telpora http 3000</code> to
+                        see live routes and traffic here.
+                      </>
+                    }
+                  />
+                )
+              }
+            >
+              {filtered.map((session) => (
+                <ResourceRow
+                  key={session.session_id}
+                  leading={<StatusDot status="active" pulse />}
+                  title={<span>{session.token_name}</span>}
+                  subtitle={
+                    <div className="space-y-2 pt-0.5">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-text-muted">
+                        <span>{session.client_ip}</span>
+                        <span>·</span>
+                        <span>{formatTimestamp(session.connected_at)}</span>
+                      </div>
+                      {session.routes.length > 0 ? (
+                        <div className="flex flex-col gap-1.5">
+                          {session.routes.map((route) => {
+                            const addr =
+                              route.kind === "tcp"
+                                ? `tcp://${baseDomain}:${route.port ?? "?"}`
+                                : `https://${route.host ?? "?"}`;
+                            return (
+                              <div
+                                key={route.id}
+                                className="inline-flex w-fit max-w-full items-center gap-2 rounded-lg bg-card-nested px-2.5 py-1 font-mono text-xs"
+                              >
+                                <ProtocolBadge protocol={route.kind} />
+                                <span className="truncate text-text-heading">{addr}</span>
+                                <span className="text-text-muted">→ {route.target}</span>
+                                <CopyButton value={addr} />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                  }
+                  meta={
+                    <div className="text-right font-mono text-xs tabular-nums">
+                      <div className="font-medium text-text-heading">
+                        {session.requests.toLocaleString()} req
+                      </div>
+                      <div className="text-text-muted">
+                        {formatBytes(session.bytes_in + session.bytes_out)}
+                      </div>
+                    </div>
+                  }
+                  actions={
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setDisconnectTarget(session)}
+                    >
+                      <PowerIcon size={14} />
+                      Disconnect
+                    </Button>
+                  }
+                />
+              ))}
+            </ResourceList>
+          )}
+        </SectionCard>
+      </SplitLayout>
 
       <ConfirmDialog
         open={Boolean(disconnectTarget)}
@@ -194,7 +267,7 @@ export function TunnelsPage() {
         title="Disconnect tunnel session?"
         description={
           disconnectTarget
-            ? `This immediately closes session ${disconnectTarget.session_id.slice(0, 8)} (${disconnectTarget.token_name}).`
+            ? `This immediately disconnects ${disconnectTarget.token_name}.`
             : undefined
         }
         confirmLabel="Disconnect"

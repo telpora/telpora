@@ -29,6 +29,7 @@ export interface SelectInputProps {
   value: string;
   onChange: (value: string) => void;
   options: SelectOption[];
+  variant?: "default" | "filled";
   className?: string;
   wrapperClassName?: string;
 }
@@ -46,6 +47,7 @@ export function SelectInput({
   value,
   onChange,
   options,
+  variant = "filled",
   className,
   wrapperClassName,
 }: SelectInputProps) {
@@ -76,6 +78,7 @@ export function SelectInput({
       >
         <SelectTrigger
           id={fieldId}
+          variant={variant}
           aria-invalid={Boolean(resolvedError) || undefined}
           className={cn("w-full", className)}
         >

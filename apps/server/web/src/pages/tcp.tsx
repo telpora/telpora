@@ -1,18 +1,24 @@
 import * as React from "react";
 import type { TcpPort } from "@telpora/shared";
-import { NetworkIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
+import { NetworkIcon, PlusIcon, ShieldCheckIcon, TrashIcon } from "@phosphor-icons/react";
 import {
   Badge,
   Button,
   ConfirmDialog,
   CopyButton,
-  DataTable,
-  type DataTableColumn,
   EmptyState,
   Form,
+  MetricRow,
   Modal,
+  OverviewCard,
   PageHeader,
   PortInput,
+  ProtocolBadge,
+  ResourceList,
+  ResourceListSkeleton,
+  ResourceRow,
+  SectionCard,
+  SplitLayout,
   SubmitButton,
   toast,
 } from "@telpora/ui";
@@ -76,66 +82,13 @@ export function TcpPage({ baseDomain }: TcpPageProps) {
     }
   };
 
-  const columns: DataTableColumn<TcpPort, unknown>[] = [
-    {
-      accessorKey: "port",
-      header: "Public Endpoint",
-      cell: ({ row }) => {
-        const endpoint = `${baseDomain}:${row.original.port}`;
-        return (
-          <div className="flex items-center gap-1.5 font-mono text-xs">
-            <span className="font-medium">{endpoint}</span>
-            <CopyButton value={endpoint} />
-          </div>
-        );
-      },
-    },
-    {
-      id: "policy",
-      header: "IP Allowlist",
-      enableSorting: false,
-      cell: ({ row }) => {
-        const cidrs = row.original.policy?.ip_allow ?? [];
-        return cidrs.length > 0 ? (
-          <Badge variant="secondary">{cidrs.length} CIDRs</Badge>
-        ) : (
-          <span className="text-xs text-muted-foreground">Open</span>
-        );
-      },
-    },
-    {
-      accessorKey: "created_at",
-      header: "Reserved",
-      cell: ({ row }) => (
-        <span className="text-xs text-muted-foreground">
-          {formatTimestamp(row.original.created_at)}
-        </span>
-      ),
-    },
-    {
-      id: "actions",
-      header: "",
-      enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex justify-end">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={`Delete port ${row.original.port}`}
-            onClick={() => setDeleteTarget(row.original)}
-          >
-            <TrashIcon size={15} />
-          </Button>
-        </div>
-      ),
-    },
-  ];
+  const restrictedCount = ports.filter((p) => (p.policy?.ip_allow?.length ?? 0) > 0).length;
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="TCP Ports"
-        description="Static raw TCP forwarding ports for databases, SSH, Redis, and custom protocols."
+        description="Static raw TCP forwarding ports for databases, SSH, Redis, and custom binary protocols."
         actions={
           <Button size="sm" onClick={() => setCreateOpen(true)}>
             <PlusIcon size={15} />
@@ -144,25 +97,93 @@ export function TcpPage({ baseDomain }: TcpPageProps) {
         }
       />
 
-      <DataTable
-        data={ports}
-        columns={columns}
-        loading={loading}
-        getRowId={(r) => r.id}
-        emptyState={
-          <EmptyState
-            icon={<NetworkIcon size={22} weight="duotone" />}
-            title="No static TCP ports"
-            description="Reserve a static port (SMTP ports 25/465/587 are blocked) for `telpora tcp`."
-            action={
-              <Button size="sm" onClick={() => setCreateOpen(true)}>
-                <PlusIcon size={15} />
-                Reserve Port
-              </Button>
-            }
-          />
+      <SplitLayout
+        asideWidth="sm"
+        collapseAside={!loading && ports.length === 0}
+        aside={
+          <OverviewCard icon={<NetworkIcon weight="duotone" />} title="TCP Forwarding">
+            <MetricRow
+              icon={<NetworkIcon />}
+              iconTone="accent"
+              label="Reserved Ports"
+              value={ports.length}
+            />
+            <MetricRow
+              icon={<ShieldCheckIcon />}
+              iconTone={restrictedCount > 0 ? "success" : "neutral"}
+              label="IP Allowlisted"
+              value={restrictedCount}
+            />
+            <MetricRow label="Server Host" value={baseDomain} mono />
+          </OverviewCard>
         }
-      />
+      >
+        <SectionCard flush>
+          {loading ? (
+            <div className="p-4">
+              <ResourceListSkeleton rows={3} />
+            </div>
+          ) : (
+            <ResourceList
+              contained={false}
+              emptyState={
+                <EmptyState
+                  illustrationName="tcp"
+                  title="No static TCP ports"
+                  description={
+                    <>
+                      Reserve a static port (SMTP ports 25, 465, and 587 are blocked) for{" "}
+                      <code className="font-mono text-text-heading">telpora tcp</code>.
+                    </>
+                  }
+                  action={
+                    <Button size="sm" onClick={() => setCreateOpen(true)}>
+                      <PlusIcon size={15} />
+                      Reserve Port
+                    </Button>
+                  }
+                />
+              }
+            >
+              {ports.map((item) => {
+                const endpoint = `${baseDomain}:${item.port}`;
+                const cidrs = item.policy?.ip_allow ?? [];
+                return (
+                  <ResourceRow
+                    key={item.id}
+                    leading={<NetworkIcon />}
+                    title={
+                      <>
+                        <span className="font-mono text-[13.5px]">{endpoint}</span>
+                        <ProtocolBadge protocol="TCP" />
+                        {cidrs.length > 0 ? (
+                          <Badge variant="secondary" className="text-[11px]">
+                            {cidrs.length} CIDRs
+                          </Badge>
+                        ) : null}
+                      </>
+                    }
+                    subtitle={`Reserved ${formatTimestamp(item.created_at)}`}
+                    actions={
+                      <div className="flex items-center gap-1">
+                        <CopyButton value={endpoint} />
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Delete port ${item.port}`}
+                          onClick={() => setDeleteTarget(item)}
+                        >
+                          <TrashIcon size={15} />
+                        </Button>
+                      </div>
+                    }
+                  />
+                );
+              })}
+            </ResourceList>
+          )}
+        </SectionCard>
+      </SplitLayout>
 
       <Modal
         open={createOpen}
@@ -181,7 +202,7 @@ export function TcpPage({ baseDomain }: TcpPageProps) {
             onChange={setPort}
             required
           />
-          <div className="flex justify-end gap-2">
+          <div className="flex justify-end gap-2 pt-2">
             <Button
               type="button"
               variant="outline"
@@ -189,7 +210,7 @@ export function TcpPage({ baseDomain }: TcpPageProps) {
             >
               Cancel
             </Button>
-            <SubmitButton loadingLabel="Reserving...">Reserve Port</SubmitButton>
+            <SubmitButton loadingLabel="Reserving…">Reserve Port</SubmitButton>
           </div>
         </Form>
       </Modal>

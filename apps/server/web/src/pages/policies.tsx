@@ -1,16 +1,26 @@
 import * as React from "react";
 import type { Policy, PolicyTargetKind } from "@telpora/shared";
-import { ShieldCheckIcon, SlidersHorizontalIcon } from "@phosphor-icons/react";
+import {
+  GlobeIcon,
+  GlobeSimpleIcon,
+  NetworkIcon,
+  ShieldCheckIcon,
+  SlidersHorizontalIcon,
+} from "@phosphor-icons/react";
 import {
   Badge,
   Button,
   CidrInput,
-  DataTable,
-  type DataTableColumn,
   EmptyState,
+  FilterGroup,
   Form,
   PageHeader,
   PasswordInput,
+  ResourceList,
+  ResourceListSkeleton,
+  ResourceRow,
+  SearchInput,
+  SectionCard,
   Sheet,
   SubmitButton,
   SwitchInput,
@@ -31,13 +41,20 @@ export interface PoliciesPageProps {
   baseDomain: string;
 }
 
+function kindIcon(kind: PolicyTargetKind) {
+  if (kind === "domain") return <GlobeIcon />;
+  if (kind === "tcp") return <NetworkIcon />;
+  return <GlobeSimpleIcon />;
+}
+
 export function PoliciesPage({ baseDomain }: PoliciesPageProps) {
   const [rows, setRows] = React.useState<PolicyRow[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [kindFilter, setKindFilter] = React.useState<"all" | PolicyTargetKind>("all");
+  const [search, setSearch] = React.useState("");
   const [editing, setEditing] = React.useState<PolicyRow | null>(null);
   const [saving, setSaving] = React.useState(false);
 
-  // Policy editor fields
   const [ipAllow, setIpAllow] = React.useState<string[]>([]);
   const [basicEnabled, setBasicEnabled] = React.useState(false);
   const [basicUser, setBasicUser] = React.useState("");
@@ -107,9 +124,7 @@ export function PoliciesPage({ baseDomain }: PoliciesPageProps) {
     try {
       let basicAuth: Policy["basic_auth"] = null;
       if (basicEnabled && editing.kind !== "tcp") {
-        const hash = basicPass
-          ? await sha256Hex(basicPass)
-          : existingPassHash;
+        const hash = basicPass ? await sha256Hex(basicPass) : existingPassHash;
         if (!basicUser.trim() || !hash) {
           toast.error("Basic Auth requires both a username and password.");
           setSaving(false);
@@ -149,79 +164,139 @@ export function PoliciesPage({ baseDomain }: PoliciesPageProps) {
     }
   };
 
-  const columns: DataTableColumn<PolicyRow, unknown>[] = [
-    {
-      accessorKey: "label",
-      header: "Route Target",
-      cell: ({ row }) => (
-        <div className="flex items-center gap-2">
-          <Badge variant="outline" className="uppercase text-[10px]">
-            {row.original.kind}
-          </Badge>
-          <span className="font-mono text-xs font-medium">{row.original.label}</span>
-        </div>
-      ),
-    },
-    {
-      id: "rules",
-      header: "Active Protections",
-      enableSorting: false,
-      cell: ({ row }) => {
-        const p = row.original.policy;
-        const active: string[] = [];
-        if (p?.basic_auth) active.push(`Basic Auth (${p.basic_auth.username})`);
-        if (p?.ip_allow?.length) active.push(`IP Allow (${p.ip_allow.length})`);
-        if (p?.hmac) active.push(`HMAC (${p.hmac.header})`);
-        return active.length > 0 ? (
-          <div className="flex flex-wrap gap-1.5">
-            {active.map((tag) => (
-              <Badge key={tag} variant="secondary">
-                {tag}
-              </Badge>
-            ))}
-          </div>
-        ) : (
-          <span className="text-xs text-muted-foreground">Public (no edge rules)</span>
-        );
-      },
-    },
-    {
-      id: "actions",
-      header: "",
-      enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex justify-end">
-          <Button variant="outline" size="sm" onClick={() => openEditor(row.original)}>
-            <SlidersHorizontalIcon size={15} />
-            Configure
-          </Button>
-        </div>
-      ),
-    },
-  ];
+  const filtered = rows.filter((row) => {
+    if (kindFilter !== "all" && row.kind !== kindFilter) return false;
+    if (search.trim()) {
+      return row.label.toLowerCase().includes(search.toLowerCase());
+    }
+    return true;
+  });
+
+  const isFiltered = kindFilter !== "all" || Boolean(search.trim());
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Edge Policies"
-        description="Attach Basic Auth, IP/CIDR allowlists, and webhook HMAC signature checks at the edge."
+        title="Access Policies"
+        description="Attach HTTP Basic Auth, IP/CIDR allowlists, and webhook HMAC signature checks at the edge."
       />
 
-      <DataTable
-        data={rows}
-        columns={columns}
-        loading={loading}
-        searchable
-        searchPlaceholder="Filter targets..."
-        getRowId={(r) => r.key}
-        emptyState={
-          <EmptyState
-            icon={<ShieldCheckIcon size={22} weight="duotone" />}
-            title="No routes to protect yet"
-            description="Reserve a subdomain, custom domain, or TCP port first to configure edge policies."
+      {rows.length > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <FilterGroup
+            value={kindFilter}
+            onValueChange={(v) => setKindFilter(v as "all" | PolicyTargetKind)}
+            items={[
+              { id: "all", label: "All", count: rows.length },
+              {
+                id: "subdomain",
+                label: "Subdomains",
+                count: rows.filter((r) => r.kind === "subdomain").length,
+              },
+              {
+                id: "domain",
+                label: "Domains",
+                count: rows.filter((r) => r.kind === "domain").length,
+              },
+              {
+                id: "tcp",
+                label: "TCP",
+                count: rows.filter((r) => r.kind === "tcp").length,
+              },
+            ]}
           />
-        }
-      />
+          <SearchInput
+            value={search}
+            onChange={setSearch}
+            placeholder="Filter targets…"
+            wrapperClassName="w-full sm:w-64"
+          />
+        </div>
+      ) : null}
+
+      <SectionCard flush>
+        {loading ? (
+          <div className="p-4">
+            <ResourceListSkeleton rows={4} />
+          </div>
+        ) : (
+          <ResourceList
+            contained={false}
+            emptyState={
+              isFiltered ? (
+                <EmptyState
+                  filtered
+                  title="No matching targets"
+                  description="Clear the filter or search query to see all routes."
+                  action={
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setKindFilter("all");
+                        setSearch("");
+                      }}
+                    >
+                      Clear filters
+                    </Button>
+                  }
+                />
+              ) : (
+                <EmptyState
+                  illustrationName="policies"
+                  title="No routes to protect yet"
+                  description="Reserve a subdomain, custom domain, or TCP port first to attach edge policies."
+                />
+              )
+            }
+          >
+            {filtered.map((row) => {
+              const p = row.policy;
+              const guards: string[] = [];
+              if (p?.basic_auth) guards.push(`Basic Auth (${p.basic_auth.username})`);
+              if (p?.ip_allow?.length) guards.push(`IP Allow (${p.ip_allow.length})`);
+              if (p?.hmac) guards.push(`HMAC (${p.hmac.header})`);
+
+              return (
+                <ResourceRow
+                  key={row.key}
+                  onClick={() => openEditor(row)}
+                  leading={kindIcon(row.kind)}
+                  title={
+                    <>
+                      <span className="font-mono text-[13.5px]">{row.label}</span>
+                      <Badge variant="outline" className="text-[10.5px] uppercase">
+                        {row.kind}
+                      </Badge>
+                    </>
+                  }
+                  subtitle={
+                    guards.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {guards.map((g) => (
+                          <Badge key={g} variant="secondary" className="text-[11px]">
+                            {g}
+                          </Badge>
+                        ))}
+                      </div>
+                    ) : undefined
+                  }
+                  actions={
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => openEditor(row)}
+                    >
+                      <SlidersHorizontalIcon size={14} />
+                      Configure
+                    </Button>
+                  }
+                />
+              );
+            })}
+          </ResourceList>
+        )}
+      </SectionCard>
 
       <Sheet
         open={Boolean(editing)}
@@ -229,22 +304,24 @@ export function PoliciesPage({ baseDomain }: PoliciesPageProps) {
           if (!open) setEditing(null);
         }}
         title={editing ? `Policy · ${editing.label}` : "Edit Policy"}
-        description="Protect this route before traffic reaches your local machine."
+        description="Protect this route at the edge before traffic reaches your local machine."
         size="md"
       >
-        <Form onSubmit={handleSave} processing={saving} className="pb-6">
-          <CidrInput
-            name="ip_allow"
-            label="IP / CIDR allowlist"
-            hint="Leave empty to allow all source IPs."
-            value={ipAllow}
-            onChange={setIpAllow}
-            optional
-          />
+        <Form onSubmit={handleSave} processing={saving} className="space-y-4">
+          <div className="rounded-2xl bg-card-nested p-4">
+            <CidrInput
+              name="ip_allow"
+              label="IP / CIDR allowlist"
+              hint="Leave empty to allow all source IPs."
+              value={ipAllow}
+              onChange={setIpAllow}
+              optional
+            />
+          </div>
 
           {editing?.kind !== "tcp" ? (
             <>
-              <div className="space-y-3 rounded-2xl border border-border p-4">
+              <div className="space-y-3 rounded-2xl bg-card-nested p-4">
                 <SwitchInput
                   label="HTTP Basic Auth"
                   hint="Require username and password on incoming HTTP requests."
@@ -275,9 +352,9 @@ export function PoliciesPage({ baseDomain }: PoliciesPageProps) {
                 ) : null}
               </div>
 
-              <div className="space-y-3 rounded-2xl border border-border p-4">
+              <div className="space-y-3 rounded-2xl bg-card-nested p-4">
                 <SwitchInput
-                  label="Webhook HMAC-SHA256"
+                  label="Webhook Signature Verification"
                   hint="Verify signed webhook payloads at the edge."
                   checked={hmacEnabled}
                   onChange={setHmacEnabled}
@@ -321,7 +398,10 @@ export function PoliciesPage({ baseDomain }: PoliciesPageProps) {
             >
               Cancel
             </Button>
-            <SubmitButton loadingLabel="Saving...">Save Policy</SubmitButton>
+            <SubmitButton loadingLabel="Saving…">
+              <ShieldCheckIcon size={15} />
+              Save Policy
+            </SubmitButton>
           </div>
         </Form>
       </Sheet>

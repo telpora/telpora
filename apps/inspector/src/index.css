@@ -3,36 +3,52 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /*
- * Telpora Design Tokens (aligned with packages/ui/src/styles/tokens.css)
+ * Telpora Design Tokens — 100% aligned with selfhosted/packages/ui/src/styles/tokens.css
  */
 :root {
   --brand-accent: hsl(82 64% 72%);
   --brand-accent-foreground: #101010;
-  --brand-accent-soft: hsl(82 64% 72% / 0.16);
+  --brand-accent-soft: hsl(82 64% 72% / 0.22);
 
   --background: #f9f9f9;
   --foreground: #141414;
   --card: #ffffff;
   --card-foreground: #141414;
+  --card-nested: #f4f4f4;
   --popover: #ffffff;
   --popover-foreground: #141414;
+  --surface-recessed: #efefef;
+  --surface-hover: #f3f3f3;
+  --surface-active: #ececec;
 
   --primary: #141414;
   --primary-foreground: #f9f9f9;
   --secondary: #f2f2f2;
   --secondary-foreground: #141414;
   --muted: #f2f2f2;
-  --muted-foreground: #666666;
-  --accent: #eeeeee;
+  --muted-foreground: #6b6b6b;
+  --accent: #ededed;
   --accent-foreground: #141414;
 
-  --destructive: #dc2626;
-  --success: #16a34a;
-  --warning: #d97706;
-  --info: #2563eb;
+  --text-heading: rgba(20, 20, 20, 0.94);
+  --text-title: rgba(20, 20, 20, 0.84);
+  --text-body: rgba(20, 20, 20, 0.72);
+  --text-secondary: rgba(20, 20, 20, 0.58);
+  --text-muted: rgba(20, 20, 20, 0.48);
+  --text-hint: rgba(20, 20, 20, 0.36);
+
+  --destructive: #d92d20;
+  --destructive-soft: rgba(217, 45, 32, 0.11);
+  --success: #15803d;
+  --success-soft: rgba(21, 128, 61, 0.11);
+  --warning: #b45309;
+  --warning-soft: rgba(180, 83, 9, 0.12);
+  --info: #1d4ed8;
+  --info-soft: rgba(29, 78, 216, 0.10);
 
   --border: rgba(0, 0, 0, 0.08);
-  --input: #f2f2f2;
+  --border-subtle: rgba(0, 0, 0, 0.05);
+  --input: #f3f3f3;
   --ring: rgba(20, 20, 20, 0.22);
 
   --radius: 0.75rem;
@@ -43,31 +59,47 @@
 .dark {
   --brand-accent: hsl(82 64% 72%);
   --brand-accent-foreground: #101010;
-  --brand-accent-soft: hsl(82 64% 72% / 0.14);
+  --brand-accent-soft: hsl(82 64% 72% / 0.15);
 
   --background: #101010;
-  --foreground: #f4f4f2;
-  --card: #181818;
-  --card-foreground: #f4f4f2;
-  --popover: #222222;
-  --popover-foreground: #f4f4f2;
+  --foreground: #f2f2f2;
+  --card: #171717;
+  --card-foreground: #f2f2f2;
+  --card-nested: #1f1f1f;
+  --popover: #202020;
+  --popover-foreground: #f2f2f2;
+  --surface-recessed: #121212;
+  --surface-hover: #212121;
+  --surface-active: #272727;
 
   --primary: var(--brand-accent);
   --primary-foreground: var(--brand-accent-foreground);
   --secondary: #222222;
-  --secondary-foreground: #f4f4f2;
+  --secondary-foreground: #f2f2f2;
   --muted: #1e1e1e;
-  --muted-foreground: #9a9a98;
+  --muted-foreground: #9a9a9a;
   --accent: #242424;
-  --accent-foreground: #f4f4f2;
+  --accent-foreground: #f2f2f2;
 
-  --destructive: #ef4444;
-  --success: #22c55e;
-  --warning: #f59e0b;
+  --text-heading: rgba(255, 255, 255, 0.94);
+  --text-title: rgba(255, 255, 255, 0.84);
+  --text-body: rgba(255, 255, 255, 0.72);
+  --text-secondary: rgba(255, 255, 255, 0.58);
+  --text-muted: rgba(255, 255, 255, 0.46);
+  --text-hint: rgba(255, 255, 255, 0.34);
+
+  --destructive: #f87171;
+  --destructive-soft: rgba(248, 113, 113, 0.14);
+  --success: #4ade80;
+  --success-soft: rgba(74, 222, 128, 0.14);
+  --warning: #fbbf24;
+  --warning-soft: rgba(251, 191, 36, 0.14);
   --info: #60a5fa;
+  --info-soft: rgba(96, 165, 250, 0.14);
 
-  --border: rgba(255, 255, 255, 0.075);
-  --input: #101010;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --input: #121212;
   --ring: hsl(82 64% 72% / 0.35);
 }
 
@@ -76,8 +108,12 @@
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
+  --color-card-nested: var(--card-nested);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
+  --color-surface-recessed: var(--surface-recessed);
+  --color-surface-hover: var(--surface-hover);
+  --color-surface-active: var(--surface-active);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
@@ -86,15 +122,27 @@
   --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
+  --color-text-heading: var(--text-heading);
+  --color-text-title: var(--text-title);
+  --color-text-body: var(--text-body);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-text-hint: var(--text-hint);
   --color-destructive: var(--destructive);
+  --color-destructive-soft: var(--destructive-soft);
   --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
   --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
   --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
   --color-border: var(--border);
+  --color-border-subtle: var(--border-subtle);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --color-brand: var(--brand-accent);
-  --color-brand-foreground: var(--brand-accent-foreground);
+  --color-brand-accent: var(--brand-accent);
+  --color-brand-accent-foreground: var(--brand-accent-foreground);
+  --color-brand-accent-soft: var(--brand-accent-soft);
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
 }
@@ -106,18 +154,18 @@ body,
   margin: 0;
   font-family: var(--font-sans);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
 }
 
 @layer base {
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]),
   [role="tab"]:not([aria-disabled="true"]),
+  [role="switch"]:not([aria-disabled="true"]),
   a[href],
   summary,
   select:not(:disabled),
-  label[for],
-  input[type="checkbox"]:not(:disabled),
-  input[type="radio"]:not(:disabled) {
+  label[for] {
     cursor: pointer;
   }
 
@@ -129,7 +177,6 @@ body,
   }
 }
 
-/* Subtle calm scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -145,5 +192,5 @@ body,
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--muted-foreground);
+  background: var(--text-hint);
 }

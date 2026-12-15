@@ -50,6 +50,8 @@ export interface CapturedExchange {
   response_body: number[];
   decoded_webhook?: DecodedWebhook | null;
   mocked: boolean;
+  intercepted?: boolean;
+  breakpoint_rule?: string | null;
   ws_frames: WsFrameRecord[];
   sse_events: SseEventRecord[];
 }
@@ -125,26 +127,99 @@ export interface ProfileSnapshot {
   mcp_configured?: boolean;
 }
 
+export type BreakpointPhase = "request" | "response" | "both" | "websocket";
+export type WsDirectionFilter = "both" | "client_to_server" | "server_to_client";
+export type PathMatchMode = "glob" | "regex" | "exact" | "prefix";
+export type TimeoutAction = "continue" | "abort";
+export type ConditionTarget =
+  | "host"
+  | "header"
+  | "query_param"
+  | "body"
+  | "json_path"
+  | "status_code";
+export type ConditionOperator =
+  | "exists"
+  | "not_exists"
+  | "equals"
+  | "not_equals"
+  | "contains"
+  | "not_contains"
+  | "regex";
+
+export interface BreakpointCondition {
+  target: ConditionTarget;
+  name?: string | null;
+  operator: ConditionOperator;
+  value?: string | null;
+  case_sensitive?: boolean;
+}
+
 export interface BreakpointRule {
   id: string;
   name: string;
   enabled: boolean;
+  phase?: BreakpointPhase;
+  ws_direction?: WsDirectionFilter;
   scope_key?: string | null;
   method?: string | null;
   path_pattern: string;
+  path_match_mode?: PathMatchMode;
+  conditions?: BreakpointCondition[];
+  skip_binary_assets?: boolean;
+  max_hits?: number | null;
+  hit_count?: number;
+  timeout_secs?: number | null;
+  timeout_action?: TimeoutAction;
+}
+
+export interface BreakpointsGlobalStatus {
+  enabled: boolean;
+}
+
+export interface RuleMatchSample {
+  id: string;
+  method: string;
+  path: string;
+  status: number;
+  host?: string | null;
+}
+
+export interface RuleMatchPreview {
+  matched_count: number;
+  total_count: number;
+  samples: RuleMatchSample[];
 }
 
 export interface PausedRequest {
   id: string;
   rule_id: string;
   rule_name: string;
+  phase?: BreakpointPhase;
   scope_key: string;
   route_id: string;
+  host?: string | null;
+  tunnel_name?: string | null;
   method: string;
   path: string;
   headers: Array<[string, string]>;
   body: number[];
+  body_size_bytes?: number;
+  body_truncated?: boolean;
+  body_is_binary?: boolean;
   paused_at_unix_ms: number;
+  expires_at_unix_ms?: number;
+  response_status?: number | null;
+  response_headers?: Array<[string, string]>;
+  response_body?: number[];
+  response_body_size_bytes?: number;
+  response_body_truncated?: boolean;
+  response_body_is_binary?: boolean;
+  response_decoded_from?: string | null;
+  ws_direction?: WsDirection | null;
+  ws_opcode?: string | null;
+  ws_seq?: number | null;
+  ws_entry_id?: string | null;
 }
 
 export type BreakpointResolution =
@@ -154,16 +229,36 @@ export type BreakpointResolution =
       path?: string | null;
       headers?: Array<[string, string]> | null;
       body?: number[] | null;
+      break_on_response?: boolean;
+      delay_ms?: number | null;
+    }
+  | {
+      action: "continue_response";
+      status?: number | null;
+      headers?: Array<[string, string]> | null;
+      body?: number[] | null;
+      delay_ms?: number | null;
     }
   | {
       action: "respond";
       status: number;
       headers: Array<[string, string]>;
       body: number[];
+      delay_ms?: number | null;
+    }
+  | {
+      action: "continue_ws_frame";
+      payload?: number[] | null;
+      is_binary?: boolean | null;
+      delay_ms?: number | null;
+    }
+  | {
+      action: "drop_ws_frame";
     }
   | {
       action: "abort";
       reason?: string | null;
+      status?: number | null;
     };
 
 export interface MockRule {
@@ -221,6 +316,7 @@ export interface TrafficStats {
   mocked_entries: number;
   avg_duration_ms: number;
   paused_breakpoints: number;
+  breakpoints_global_enabled?: boolean;
 }
 
 export interface DecoderSummary {
