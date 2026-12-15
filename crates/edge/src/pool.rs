@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -38,6 +39,7 @@ pub struct SessionHandle {
     pub grant: Arc<Grant>,
     pub meter: Arc<Meter>,
     pub cancel: CancellationToken,
+    pub force_close: Arc<AtomicBool>,
     pub expires_at: Option<tokio::time::Instant>,
     open_tx: mpsc::Sender<oneshot::Sender<Result<yamux::Stream, Error>>>,
 }
@@ -251,6 +253,7 @@ impl<S: Store> Pool<S> {
                 held.expiry_cancel.cancel();
                 (held.meter, held.expires_at)
             } else if let Some(existing) = inner.sessions.remove(&session_id) {
+                existing.force_close.store(true, Ordering::Release);
                 existing.cancel.cancel();
                 (existing.meter, existing.expires_at)
             } else {
@@ -262,11 +265,13 @@ impl<S: Store> Pool<S> {
                 (Arc::new(Meter::new()), exp)
             };
 
+            let force_close = Arc::new(AtomicBool::new(false));
             let handle = SessionHandle {
                 conn_id,
                 grant: Arc::clone(&grant),
                 meter,
                 cancel: cancel.clone(),
+                force_close,
                 expires_at,
                 open_tx,
             };
@@ -298,6 +303,7 @@ impl<S: Store> Pool<S> {
         let heartbeat_pool = self.clone();
         let heartbeat_grant = Arc::clone(&grant);
         let heartbeat_cancel = cancel;
+        let heartbeat_force_close = Arc::clone(&handle.force_close);
         tokio::spawn(async move {
             let interval = (ROUTE_LOCK_TTL / 3).max(Duration::from_secs(5));
             let mut ticker = tokio::time::interval(interval);
@@ -310,6 +316,7 @@ impl<S: Store> Pool<S> {
                     _ = ticker.tick() => {
                         if !heartbeat_pool.refresh_store_locks(&heartbeat_grant).await {
                             warn!(%session_id, "route lock ownership lost during heartbeat; cancelling session");
+                            heartbeat_force_close.store(true, Ordering::Release);
                             heartbeat_cancel.cancel();
                             break;
                         }
@@ -560,6 +567,7 @@ impl<S: Store> Pool<S> {
                 .or_else(|| held.map(|h| h.grant));
 
             if let Some(s) = active {
+                s.force_close.store(true, Ordering::Release);
                 s.cancel.cancel();
             }
 

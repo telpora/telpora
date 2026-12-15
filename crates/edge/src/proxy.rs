@@ -528,10 +528,12 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
     // Enforce immutable session deadline (`handle.expires_at`) across reconnects (`POST-H32`).
     if let Some(deadline) = handle.expires_at {
         let timer_cancel = handle.cancel.clone();
+        let timer_force_close = Arc::clone(&handle.force_close);
         tokio::spawn(async move {
             tokio::select! {
                 () = timer_cancel.cancelled() => {}
                 () = tokio::time::sleep_until(deadline) => {
+                    timer_force_close.store(true, std::sync::atomic::Ordering::Release);
                     timer_cancel.cancel();
                 }
             }
@@ -542,16 +544,19 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
     loop {
         tokio::select! {
             () = handle.cancel.cancelled() => {
-                // Server-initiated cancellation (max_session_seconds, lost lock, force_disconnect)
-                // MUST NOT enter grace-hold (`POST-H32`).
-                skip_grace = true;
-                let _ = write_control(
-                    &mut control_io,
-                    &ControlFrame::Shutdown { reason: "disconnected_by_server".into() },
-                )
-                .await;
-                let _ = control_io.flush().await;
-                let _ = control_io.shutdown().await;
+                // Only skip grace-hold on server-initiated cancellation (max_session_seconds,
+                // lost lock, force_disconnect). Abrupt client transport EOF also cancels the
+                // Yamux driver token and MUST still enter grace-hold (`POST-H32`).
+                if handle.force_close.load(std::sync::atomic::Ordering::Acquire) {
+                    skip_grace = true;
+                    let _ = write_control(
+                        &mut control_io,
+                        &ControlFrame::Shutdown { reason: "disconnected_by_server".into() },
+                    )
+                    .await;
+                    let _ = control_io.flush().await;
+                    let _ = control_io.shutdown().await;
+                }
                 break;
             }
             frame = read_control(&mut control_io) => {
