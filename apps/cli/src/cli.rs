@@ -1385,6 +1385,7 @@ async fn run_logout(
             if let Some(ref d) = daemon
                 && d.profiles_logout(&name).await.is_ok()
             {
+                store.remove(&name);
                 continue;
             }
             if let Some(p) = store.get(&name).cloned() {

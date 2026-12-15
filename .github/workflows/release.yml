@@ -170,6 +170,7 @@ jobs:
       - name: Build telpora CLI
         env:
           TELPORA_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          TELPORA_UPDATE_PUBKEY: ${{ secrets.TELPORA_UPDATE_PUBKEY }}
         run: |
           if [ "${{ matrix.use_zigbuild }}" = "true" ]; then
             cargo zigbuild --release --locked --target ${{ matrix.target }} --bin telpora
@@ -458,12 +459,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          TELPORA_UPDATE_SIGNING_KEY: ${{ secrets.TELPORA_UPDATE_SIGNING_KEY }}
+          TELPORA_UPDATE_PUBKEY: ${{ secrets.TELPORA_UPDATE_PUBKEY }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/release-assets
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" --dir /tmp/release-assets
           cd /tmp/release-assets
-          rm -f SHA256SUMS.txt latest.json
+          rm -f SHA256SUMS.txt SHA256SUMS.txt.sig latest.json
 
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -516,6 +519,27 @@ jobs:
 
           sha256sum * > SHA256SUMS.txt
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" SHA256SUMS.txt --clobber
+
+          if [ -n "${TELPORA_UPDATE_SIGNING_KEY:-}" ]; then
+            python3 - <<'PY'
+import base64, os
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+raw_priv = os.environ["TELPORA_UPDATE_SIGNING_KEY"].strip()
+priv_bytes = bytes.fromhex(raw_priv) if len(raw_priv) == 64 else base64.b64decode(raw_priv)
+key = Ed25519PrivateKey.from_private_bytes(priv_bytes)
+data = open("SHA256SUMS.txt", "rb").read()
+sig = key.sign(data)
+if os.environ.get("TELPORA_UPDATE_PUBKEY", "").strip():
+    raw_pub = os.environ["TELPORA_UPDATE_PUBKEY"].strip()
+    pub_bytes = bytes.fromhex(raw_pub) if len(raw_pub) == 64 else base64.b64decode(raw_pub)
+    Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig, data)
+open("SHA256SUMS.txt.sig", "w").write(sig.hex() + "\n")
+PY
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" SHA256SUMS.txt.sig --clobber
+          else
+            echo "::warning::TELPORA_UPDATE_SIGNING_KEY is not set; SHA256SUMS.txt.sig was not generated."
+          fi
 
       - name: Update telpora/homebrew-tap (CLI Formula + Desktop Cask)
         env:

@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use telpora_client::daemon::client::DaemonClient;
 use telpora_client::daemon::daemon_dir;
+use telpora_client::daemon::refresh::TokenRefreshCoordinator;
 use telpora_client::keychain::Keychain;
 use telpora_client::oauth::CancellationToken;
 use telpora_client::profile::ProfileStore;
@@ -115,6 +116,7 @@ pub struct AppState {
     prefs: Arc<RwLock<DesktopPrefs>>,
     bundled_cli_path: Arc<RwLock<Option<PathBuf>>>,
     oauth_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    refresh: Arc<TokenRefreshCoordinator>,
 }
 
 impl Default for AppState {
@@ -132,7 +134,14 @@ impl AppState {
             prefs: Arc::new(RwLock::new(DesktopPrefs::load())),
             bundled_cli_path: Arc::new(RwLock::new(None)),
             oauth_cancel: Arc::new(Mutex::new(None)),
+            refresh: Arc::new(TokenRefreshCoordinator::new()),
         }
+    }
+
+    /// Returns the shared process-wide OAuth token refresh coordinator (`POST-H35`).
+    #[must_use]
+    pub fn refresh_coordinator(&self) -> &TokenRefreshCoordinator {
+        &self.refresh
     }
 
     pub fn mark_daemon_stopped(&self, stopped: bool) {

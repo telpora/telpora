@@ -4,7 +4,6 @@
 use serde_json::Value;
 use tauri::State;
 use telpora_client::api_client::ControlPlaneApi;
-use telpora_client::daemon::refresh::TokenRefreshCoordinator;
 use telpora_client::discovery::{DiscoveryClient, RegionInfo};
 use telpora_client::keychain::TokenSlot;
 
@@ -26,8 +25,8 @@ async fn build_api(
             .clone(),
     };
     let kc = state.open_keychain()?;
-    let coordinator = TokenRefreshCoordinator::new();
-    let token = coordinator
+    let token = state
+        .refresh_coordinator()
         .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
         .await
         .map_err(|e| format!("no active session for '{}': {e}", profile.name))?;
@@ -51,8 +50,8 @@ pub async fn list_regions(
             .clone(),
     };
     let kc = state.open_keychain()?;
-    let coordinator = TokenRefreshCoordinator::new();
-    let tok = coordinator
+    let tok = state
+        .refresh_coordinator()
         .resolve_fresh_token(&profile, &kc, TokenSlot::Interactive)
         .await
         .ok();
