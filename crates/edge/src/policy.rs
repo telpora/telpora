@@ -213,7 +213,7 @@ fn check_stripe_hmac(sig_str: &str, body: &[u8], secret: &str) -> bool {
     let Ok(ts) = ts_str.parse::<i64>() else {
         return false;
     };
-    if (current_unix_secs() - ts).abs() > WEBHOOK_TIMESTAMP_TOLERANCE_SECS {
+    if current_unix_secs().abs_diff(ts) > WEBHOOK_TIMESTAMP_TOLERANCE_SECS.unsigned_abs() {
         return false;
     }
     if v1_sigs.is_empty() {
@@ -246,7 +246,7 @@ fn check_slack_hmac(headers: &HeaderMap, sig_str: &str, body: &[u8], secret: &st
     let Ok(ts) = ts_str.parse::<i64>() else {
         return false;
     };
-    if (current_unix_secs() - ts).abs() > WEBHOOK_TIMESTAMP_TOLERANCE_SECS {
+    if current_unix_secs().abs_diff(ts) > WEBHOOK_TIMESTAMP_TOLERANCE_SECS.unsigned_abs() {
         return false;
     }
     let hex_part = sig_str.strip_prefix("v0=").unwrap_or(sig_str);
@@ -280,7 +280,7 @@ fn check_standard_webhooks_hmac(
     let Ok(ts) = ts_str.parse::<i64>() else {
         return Some(false);
     };
-    if (current_unix_secs() - ts).abs() > WEBHOOK_TIMESTAMP_TOLERANCE_SECS {
+    if current_unix_secs().abs_diff(ts) > WEBHOOK_TIMESTAMP_TOLERANCE_SECS.unsigned_abs() {
         return Some(false);
     }
 
@@ -610,5 +610,21 @@ mod tests {
         );
         assert!(check_hmac(&shopify_headers, body, &shopify_pol).is_ok());
         assert!(check_hmac(&shopify_headers, b"tampered", &shopify_pol).is_err());
+    }
+
+    #[test]
+    fn post_m22_hmac_timestamp_handles_i64_min_without_overflow_panic() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "stripe-signature",
+            HeaderValue::from_static("t=-9223372036854775808,v1=deadbeef"),
+        );
+        let pol = HmacPolicy {
+            header: "stripe-signature".into(),
+            secret: "whsec_test".into(),
+            algorithm: HmacAlgorithm::Sha256,
+            prefix: None,
+        };
+        assert!(check_hmac(&headers, b"{}", &pol).is_err());
     }
 }

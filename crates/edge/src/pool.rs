@@ -485,21 +485,22 @@ impl<S: Store> Pool<S> {
         }
 
         let ttl = Duration::from_secs(u64::from(removed.grant.grace_hold_secs));
-        for route in &removed.grant.routes {
-            if route.kind == RouteKind::Http
-                && let Some(host) = &route.host
+        {
+            // Hold the pool read lock while transitioning store locks to GraceHold so a concurrent
+            // fast reconnect (which acquires the write lock in register) cannot race ahead and get
+            // its 60s Active lock overwritten by a 15s GraceHold lock (`POST-M23`).
+            let inner = self.inner.read().await;
+            if inner
+                .held
+                .get(&session_id)
+                .is_some_and(|h| h.hold_id == hold_id)
             {
-                // Only transition store lock to GraceHold if this hold is still active
-                // (a fast reconnect may already have reclaimed the session).
-                let still_held = self
-                    .inner
-                    .read()
-                    .await
-                    .held
-                    .get(&session_id)
-                    .is_some_and(|h| h.hold_id == hold_id);
-                if still_held {
-                    let _ = self.store.hold_http(host, session_id, ttl).await;
+                for route in &removed.grant.routes {
+                    if route.kind == RouteKind::Http
+                        && let Some(host) = &route.host
+                    {
+                        let _ = self.store.hold_http(host, session_id, ttl).await;
+                    }
                 }
             }
         }

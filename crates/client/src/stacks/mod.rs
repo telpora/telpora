@@ -573,25 +573,26 @@ pub fn format_stack_env_exports(config: &ProjectConfig, public_urls: &[String]) 
         let Some(url) = public_urls.get(idx) else {
             continue;
         };
-        let env_name = entry
+        let raw_env_name = entry
             .env_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| {
-                let sanitized: String = key
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() {
-                            c.to_ascii_uppercase()
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                format!("{sanitized}_URL")
-            });
+            .unwrap_or_else(|| format!("{key}_URL"));
+        let mut env_name: String = raw_env_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if env_name.is_empty() || env_name.as_bytes()[0].is_ascii_digit() {
+            env_name.insert(0, '_');
+        }
         let clean_url = url.trim().replace(['\r', '\n', '\0'], "");
         let formatted_val = if clean_url
             .chars()

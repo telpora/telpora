@@ -1920,7 +1920,7 @@ async fn proxy_upgraded_ws_with_breakpoints<D, U>(
                 WsMessage::Pong(_) => {}
                 WsMessage::Close(frame) => {
                     let _ = c2s_tx.send(WsMessage::Close(frame)).await;
-                    break;
+                    return;
                 }
                 other => {
                     let send_res = tokio::select! {
@@ -1958,7 +1958,7 @@ async fn proxy_upgraded_ws_with_breakpoints<D, U>(
                 WsMessage::Pong(_) => {}
                 WsMessage::Close(frame) => {
                     let _ = s2c_tx.send(WsMessage::Close(frame)).await;
-                    break;
+                    return;
                 }
                 other => {
                     let send_res = tokio::select! {

@@ -1226,19 +1226,28 @@ fn validate_edge_url_override(profile: &Profile, edge_url: &str) -> Result<(), S
     if profile_host.is_empty() {
         return Err("cannot verify edge_url against profile server_url".to_owned());
     }
-    let base_domain = {
-        let parts: Vec<&str> = profile_host.split('.').collect();
-        if parts.len() >= 2 {
-            format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
-        } else {
-            profile_host.clone()
+    let clean_profile_host = profile_host.trim_matches(|c| c == '[' || c == ']');
+    // For IP literals, require exact host match (never split IPv4 octets on '.').
+    if clean_profile_host.parse::<std::net::IpAddr>().is_ok() {
+        if clean_host == clean_profile_host {
+            return Ok(());
         }
-    };
-    if host == profile_host || host == base_domain || host.ends_with(&format!(".{base_domain}")) {
+        return Err(format!(
+            "refusing to send profile '{}' credentials to untrusted edge_url host '{host}' (expected '{profile_host}')",
+            profile.name
+        ));
+    }
+    // Allow exact host, subdomain of profile_host, or canonical *.edge.telpora.com / *.telpora.com
+    // when profile_host is a telpora.com host (never naive 2-label split on .co.uk / .fly.dev).
+    if host == profile_host
+        || host.ends_with(&format!(".{profile_host}"))
+        || ((profile_host == "telpora.com" || profile_host.ends_with(".telpora.com"))
+            && (host == "telpora.com" || host.ends_with(".telpora.com")))
+    {
         return Ok(());
     }
     Err(format!(
-        "refusing to send profile '{}' credentials to untrusted edge_url host '{host}' (expected '{profile_host}' or '*.{base_domain}')",
+        "refusing to send profile '{}' credentials to untrusted edge_url host '{host}' (expected '{profile_host}')",
         profile.name
     ))
 }
