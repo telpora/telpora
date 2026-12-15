@@ -38,6 +38,7 @@ pub struct SessionHandle {
     pub grant: Arc<Grant>,
     pub meter: Arc<Meter>,
     pub cancel: CancellationToken,
+    pub expires_at: Option<tokio::time::Instant>,
     open_tx: mpsc::Sender<oneshot::Sender<Result<yamux::Stream, Error>>>,
 }
 
@@ -80,6 +81,7 @@ struct HeldSession {
     hold_id: Uuid,
     grant: Arc<Grant>,
     meter: Arc<Meter>,
+    expires_at: Option<tokio::time::Instant>,
     expiry_cancel: CancellationToken,
 }
 
@@ -245,14 +247,19 @@ impl<S: Store> Pool<S> {
 
         let handle = {
             let mut inner = self.inner.write().await;
-            let meter = if let Some(held) = inner.held.remove(&session_id) {
+            let (meter, expires_at) = if let Some(held) = inner.held.remove(&session_id) {
                 held.expiry_cancel.cancel();
-                held.meter
+                (held.meter, held.expires_at)
             } else if let Some(existing) = inner.sessions.remove(&session_id) {
                 existing.cancel.cancel();
-                existing.meter
+                (existing.meter, existing.expires_at)
             } else {
-                Arc::new(Meter::new())
+                let exp = grant
+                    .limits
+                    .max_session_seconds
+                    .filter(|&s| s > 0)
+                    .map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
+                (Arc::new(Meter::new()), exp)
             };
 
             let handle = SessionHandle {
@@ -260,6 +267,7 @@ impl<S: Store> Pool<S> {
                 grant: Arc::clone(&grant),
                 meter,
                 cancel: cancel.clone(),
+                expires_at,
                 open_tx,
             };
 
@@ -321,6 +329,12 @@ impl<S: Store> Pool<S> {
     ) -> Option<Grant> {
         let inner = self.inner.read().await;
         let held = inner.held.get(&session_id)?;
+        if held
+            .expires_at
+            .is_some_and(|exp| tokio::time::Instant::now() >= exp)
+        {
+            return None;
+        }
         let token_ok: bool = held
             .grant
             .reconnect_token
@@ -430,7 +444,10 @@ impl<S: Store> Pool<S> {
             }
 
             let hold_secs = handle.grant.grace_hold_secs;
-            let enter_grace = !graceful_shutdown && hold_secs > 0;
+            let session_expired = handle
+                .expires_at
+                .is_some_and(|exp| tokio::time::Instant::now() >= exp);
+            let enter_grace = !graceful_shutdown && !session_expired && hold_secs > 0;
             if enter_grace
                 && let Some(prev) = inner.held.insert(
                     session_id,
@@ -438,6 +455,7 @@ impl<S: Store> Pool<S> {
                         hold_id,
                         grant: Arc::clone(&handle.grant),
                         meter: Arc::clone(&handle.meter),
+                        expires_at: handle.expires_at,
                         expiry_cancel: expiry_cancel.clone(),
                     },
                 )

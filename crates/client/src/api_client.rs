@@ -55,6 +55,65 @@ pub struct ControlPlaneApi {
     http: reqwest::Client,
 }
 
+fn extract_json_error_message(val: &Value) -> Option<String> {
+    if let Some(obj) = val.as_object() {
+        // Laravel validation shape: { "message": "...", "errors": { "field": ["First error"] } }
+        if let Some(errors) = obj.get("errors").and_then(|v| v.as_object()) {
+            for field_errs in errors.values() {
+                if let Some(first) = field_errs
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(first.to_owned());
+                }
+                if let Some(msg) = field_errs.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(msg.to_owned());
+                }
+            }
+        }
+        for key in ["message", "error_description", "detail", "error"] {
+            if let Some(msg) = obj
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(msg.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn format_http_error(status: reqwest::StatusCode, text: &str) -> String {
+    let trimmed = text.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(msg) = extract_json_error_message(&val)
+    {
+        return format!("HTTP {}: {msg}", status.as_u16());
+    }
+    if trimmed.is_empty() {
+        return format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("request failed")
+        );
+    }
+    if trimmed.starts_with("<!DOCTYPE") || trimmed.starts_with("<html") {
+        return format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            status
+                .canonical_reason()
+                .unwrap_or("server returned an HTML error")
+        );
+    }
+    format!("HTTP {}: {trimmed}", status.as_u16())
+}
+
 impl ControlPlaneApi {
     /// Constructs a new REST client for `base_url` authenticated with Bearer `token`.
     #[must_use]
@@ -116,7 +175,7 @@ impl ControlPlaneApi {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+            return Err(format_http_error(status, &text));
         }
         serde_json::from_str(&text).map_err(|e| format!("invalid JSON from {url}: {e}"))
     }
@@ -132,7 +191,7 @@ impl ControlPlaneApi {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+            return Err(format_http_error(status, &text));
         }
         if text.trim().is_empty() {
             return Ok(serde_json::json!({ "ok": true }));
@@ -150,7 +209,7 @@ impl ControlPlaneApi {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+            return Err(format_http_error(status, &text));
         }
         if text.trim().is_empty() {
             return Ok(serde_json::json!({ "ok": true }));
@@ -239,6 +298,16 @@ impl ControlPlaneApi {
     }
 
     pub async fn replay_inbox(&self, delivery_id: &str) -> Result<Value, String> {
+        if delivery_id.is_empty()
+            || delivery_id.len() > 128
+            || !delivery_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(
+                "invalid delivery_id: must contain only ASCII letters, digits, '-' or '_'".into(),
+            );
+        }
         self.post_json(
             &format!("/api/v1/inbox/{delivery_id}/replay"),
             &serde_json::json!({}),
@@ -268,7 +337,7 @@ impl ControlPlaneApi {
             .map(str::to_owned);
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+            return Err(format_http_error(status, &text));
         }
         let catalog: PresetCatalogPayload =
             serde_json::from_str(&text).map_err(|e| format!("invalid preset catalog JSON: {e}"))?;
@@ -307,7 +376,7 @@ impl ControlPlaneApi {
             .map(str::to_owned);
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+            return Err(format_http_error(status, &text));
         }
         let catalog: PresetCatalogPayload =
             serde_json::from_str(&text).map_err(|e| format!("invalid preset catalog JSON: {e}"))?;
@@ -340,7 +409,7 @@ impl ControlPlaneApi {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(format!("HTTP {}: {}", status.as_u16(), text));
+            return Err(format_http_error(status, &text));
         }
         let val: Value =
             serde_json::from_str(&text).map_err(|e| format!("invalid JSON from {url}: {e}"))?;
@@ -351,5 +420,35 @@ impl ControlPlaneApi {
     /// Deletes a team-shared Workspace preset on Telpora Cloud (`DELETE /api/v1/presets/{id}`).
     pub async fn delete_workspace_preset(&self, id: &str) -> Result<Value, String> {
         self.delete_json(&format!("/api/v1/presets/{id}")).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_http_error;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn formats_json_api_errors_into_clean_messages() {
+        let msg = format_http_error(
+            StatusCode::FORBIDDEN,
+            r#"{"message":"Custom domains require a Pro or higher plan."}"#,
+        );
+        assert_eq!(
+            msg,
+            "HTTP 403: Custom domains require a Pro or higher plan."
+        );
+
+        let validation = format_http_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"message":"The given data was invalid.","errors":{"host":["The host has already been taken."]}}"#,
+        );
+        assert_eq!(validation, "HTTP 422: The host has already been taken.");
+
+        let oauth = format_http_error(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid_grant","error_description":"Device code expired."}"#,
+        );
+        assert_eq!(oauth, "HTTP 400: Device code expired.");
     }
 }

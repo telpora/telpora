@@ -215,3 +215,75 @@ async fn grace_hold_expiry_releases_route_and_reports_close() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn post_h32_max_session_seconds_expiry_skips_grace_hold_and_rejects_reconnect() {
+    let upstream =
+        common::spawn_router(Router::new().route("/ping", get(|| async { "pong" }))).await;
+    let session_id = Uuid::new_v4();
+    let grant = Grant {
+        session_id,
+        edition: Edition::Server,
+        workspace_id: None,
+        reconnect_token: "rt_max_ttl".into(),
+        grace_hold_secs: 15,
+        routes: vec![Route {
+            id: "rt_ttl".into(),
+            kind: RouteKind::Http,
+            host: Some("maxttl.example.test".into()),
+            region: None,
+            port: None,
+            target: upstream.to_string(),
+            policy: None,
+            extra: None,
+        }],
+        limits: Limits {
+            max_session_seconds: Some(1),
+            ..Limits::default()
+        },
+        update_notice: None,
+        extra: None,
+    };
+
+    let client = common::MockClient::new("tlp_srv_ttl", grant);
+    let (edge_addr, pool, _proxy) = common::spawn_edge(client.clone()).await;
+
+    let (_g, _cancel) = common::connect_client(
+        edge_addr,
+        "tlp_srv_ttl",
+        upstream,
+        vec![RouteRequest {
+            id: "rt_ttl".into(),
+            kind: RouteKind::Http,
+            subdomain: Some("maxttl".into()),
+            domain: None,
+            port: None,
+            target: upstream.to_string(),
+            policy: None,
+            extra: None,
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Wait slightly over 1s for max_session_seconds to fire; it must skip 15s grace-hold immediately.
+    for _ in 0..80 {
+        if !client.closed_reports.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(client.closed_reports.lock().await.len(), 1);
+    assert!(
+        !pool.is_http_grace_hold("maxttl.example.test").await,
+        "max_session_seconds expiry must skip grace-hold"
+    );
+    assert!(
+        pool.validate_reconnect(session_id, "rt_max_ttl")
+            .await
+            .is_none(),
+        "expired session must never be resumable via reconnect_token"
+    );
+}

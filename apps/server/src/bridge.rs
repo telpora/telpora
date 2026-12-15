@@ -383,11 +383,23 @@ fn merge_route_policy(
     if merged.hmac.is_none() {
         merged.hmac = client.hmac.clone();
     }
-    // Never widen a server-configured ip_allow allowlist with client-supplied CIDRs.
-    if merged.ip_allow.is_empty() {
-        for cidr in &client.ip_allow {
-            if !merged.ip_allow.contains(cidr) {
-                merged.ip_allow.push(cidr.clone());
+    // Pairwise CIDR intersection when both server and client specify ip_allow:
+    // never widen server's allowlist, while honoring narrower client subsets (`POST-H36a`).
+    if !client.ip_allow.is_empty() {
+        if merged.ip_allow.is_empty() {
+            for cidr in &client.ip_allow {
+                if !merged.ip_allow.contains(cidr) {
+                    merged.ip_allow.push(cidr.clone());
+                }
+            }
+        } else {
+            let intersected = intersect_cidr_lists(&merged.ip_allow, &client.ip_allow);
+            if intersected.is_empty() {
+                // Disjoint allowlists -> fail-closed by denying all traffic.
+                merged.ip_deny.push("0.0.0.0/0".to_owned());
+                merged.ip_deny.push("::/0".to_owned());
+            } else {
+                merged.ip_allow = intersected;
             }
         }
     }
@@ -400,6 +412,62 @@ fn merge_route_policy(
         None
     } else {
         Some(merged)
+    }
+}
+
+fn intersect_cidr_lists(server: &[String], client: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in server {
+        let Ok(s_net) = parse_cidr_or_ip(s) else {
+            continue;
+        };
+        for c in client {
+            let Ok(c_net) = parse_cidr_or_ip(c) else {
+                continue;
+            };
+            if let Some(narrower) = intersect_two_cidrs(s_net, c_net) {
+                let formatted = narrower.to_string();
+                if !out.contains(&formatted) {
+                    out.push(formatted);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_cidr_or_ip(raw: &str) -> Result<ipnet::IpNet, ()> {
+    let trimmed = raw.trim();
+    if let Ok(net) = trimmed.parse::<ipnet::IpNet>() {
+        return Ok(net.trunc());
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(ipnet::IpNet::from(ip));
+    }
+    Err(())
+}
+
+fn intersect_two_cidrs(a: ipnet::IpNet, b: ipnet::IpNet) -> Option<ipnet::IpNet> {
+    match (a, b) {
+        (ipnet::IpNet::V4(a4), ipnet::IpNet::V4(b4)) => {
+            if a4.contains(&b4) {
+                Some(ipnet::IpNet::V4(b4))
+            } else if b4.contains(&a4) {
+                Some(ipnet::IpNet::V4(a4))
+            } else {
+                None
+            }
+        }
+        (ipnet::IpNet::V6(a6), ipnet::IpNet::V6(b6)) => {
+            if a6.contains(&b6) {
+                Some(ipnet::IpNet::V6(b6))
+            } else if b6.contains(&a6) {
+                Some(ipnet::IpNet::V6(a6))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -430,5 +498,29 @@ mod tests {
         let merged = merge_route_policy(Some(server), Some(&client)).expect("merged policy");
         assert_eq!(merged.ip_allow, vec!["203.0.113.0/24".to_string()]);
         assert_eq!(merged.ip_deny, vec!["198.51.100.5/32".to_string()]);
+    }
+
+    #[test]
+    fn post_h36a_client_ip_allow_narrows_server_ip_allow_and_disjoint_fails_closed() {
+        let server = Policy {
+            ip_allow: vec!["203.0.113.0/24".to_string()],
+            ..Policy::default()
+        };
+        let narrower_client = Policy {
+            ip_allow: vec!["203.0.113.42/32".to_string()],
+            ..Policy::default()
+        };
+        let merged = merge_route_policy(Some(server.clone()), Some(&narrower_client))
+            .expect("merged policy");
+        assert_eq!(merged.ip_allow, vec!["203.0.113.42/32".to_string()]);
+
+        let disjoint_client = Policy {
+            ip_allow: vec!["198.51.100.0/24".to_string()],
+            ..Policy::default()
+        };
+        let closed = merge_route_policy(Some(server), Some(&disjoint_client))
+            .expect("merged fail-closed policy");
+        assert!(closed.ip_deny.contains(&"0.0.0.0/0".to_string()));
+        assert!(closed.ip_deny.contains(&"::/0".to_string()));
     }
 }

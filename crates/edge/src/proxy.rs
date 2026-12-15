@@ -492,7 +492,6 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
         .await?
     };
 
-    let max_session_seconds = grant.limits.max_session_seconds;
     let grant_frame = ControlFrame::from_grant(&grant)?;
     let (inbound_tx, _inbound_rx) = mpsc::channel::<TunnelStream>(8);
 
@@ -515,29 +514,37 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
         Err((err, _conn)) => return Err(err),
     };
 
-    // Now that Yamux driver is running in background, we can safely write Grant and service control frames.
-    write_control(&mut control_io, &grant_frame).await?;
+    // Now that Yamux driver is running in background, write Grant. If writing fails,
+    // immediately clean up the registered handle and Store locks so nothing leaks (`POST-H33`).
+    if let Err(err) = write_control(&mut control_io, &grant_frame).await {
+        proxy
+            .pool
+            .disconnect_handle_with_grace(&handle, true, Arc::clone(&proxy.client))
+            .await;
+        return Err(err);
+    }
     let _ = control_io.flush().await;
 
-    // Enforce max_session_seconds if configured on the grant.
-    if let Some(max_secs) = max_session_seconds
-        && max_secs > 0
-    {
+    // Enforce immutable session deadline (`handle.expires_at`) across reconnects (`POST-H32`).
+    if let Some(deadline) = handle.expires_at {
         let timer_cancel = handle.cancel.clone();
         tokio::spawn(async move {
             tokio::select! {
                 () = timer_cancel.cancelled() => {}
-                () = tokio::time::sleep(Duration::from_secs(max_secs)) => {
+                () = tokio::time::sleep_until(deadline) => {
                     timer_cancel.cancel();
                 }
             }
         });
     }
 
-    let mut graceful_shutdown = false;
+    let mut skip_grace = false;
     loop {
         tokio::select! {
             () = handle.cancel.cancelled() => {
+                // Server-initiated cancellation (max_session_seconds, lost lock, force_disconnect)
+                // MUST NOT enter grace-hold (`POST-H32`).
+                skip_grace = true;
                 let _ = write_control(
                     &mut control_io,
                     &ControlFrame::Shutdown { reason: "disconnected_by_server".into() },
@@ -555,7 +562,7 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
                         }
                     }
                     Ok(ControlFrame::Shutdown { .. }) => {
-                        graceful_shutdown = true;
+                        skip_grace = true;
                         break;
                     }
                     Ok(_) => {}
@@ -567,7 +574,7 @@ async fn run_tunnel_session<S: Store, C: Client, F: Fallback>(
 
     proxy
         .pool
-        .disconnect_handle_with_grace(&handle, graceful_shutdown, Arc::clone(&proxy.client))
+        .disconnect_handle_with_grace(&handle, skip_grace, Arc::clone(&proxy.client))
         .await;
     Ok(())
 }

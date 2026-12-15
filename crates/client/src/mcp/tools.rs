@@ -716,7 +716,17 @@ pub async fn call_tool(
         "inbox_replay" => {
             let api = mcp_cloud_api(opt_str(args, "profile").as_deref())?;
             let delivery_id = req_str(args, "delivery_id")?;
-            api.replay_inbox(&delivery_id).await?
+            if delivery_id.len() > 128
+                || !delivery_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(
+                    "invalid delivery_id: must contain only ASCII letters, digits, '-' or '_'"
+                        .into(),
+                );
+            }
+            redact_ai_json(api.replay_inbox(&delivery_id).await?)
         }
         other => return Err(format!("unknown MCP tool '{other}'")),
     };

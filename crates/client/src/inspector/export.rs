@@ -54,8 +54,15 @@ pub fn redact_body_secrets(body: &str) -> String {
         "sk-ant-",
         "sk-proj-",
         "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
         "github_pat_",
         "whsec_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
         "eyJhbGci",
     ];
     let mut out = body.to_owned();
@@ -71,6 +78,25 @@ pub fn redact_body_secrets(body: &str) -> String {
                 .map_or(out.len(), |offset| start + offset);
             out.replace_range(start..end, "[REDACTED]");
             search_from = start + "[REDACTED]".len();
+        }
+    }
+    // Also redact inline "Bearer <token>" and "Basic <b64>" values case-insensitively.
+    for scheme in ["Bearer ", "bearer ", "Basic ", "basic "] {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(scheme) {
+            let val_start = search_from + rel + scheme.len();
+            let val_end = out[val_start..]
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | ',' | '}' | ']' | '&' | ';' | '<' | '>')
+                })
+                .map_or(out.len(), |offset| val_start + offset);
+            if val_end > val_start && &out[val_start..val_end] != "[REDACTED]" {
+                out.replace_range(val_start..val_end, "[REDACTED]");
+                search_from = val_start + "[REDACTED]".len();
+            } else {
+                search_from = val_end;
+            }
         }
     }
     out
@@ -393,4 +419,21 @@ pub fn to_ai_markdown(entry: &CapturedExchange) -> String {
     }
 
     md
+}
+
+#[cfg(test)]
+mod batch_b6_tests {
+    use super::*;
+
+    #[test]
+    fn post_h34_redact_body_secrets_covers_bearer_basic_aws_slack_and_google_keys() {
+        let raw = "Authorization: Bearer super-secret-jwt-12345 Basic dXNlcjpwYXNz aws=AKIAIOSFODNN7EXAMPLE slack=xoxb-1234-5678 google=AIzaSyDummyKey123";
+        let clean = redact_body_secrets(raw);
+        assert!(!clean.contains("super-secret-jwt-12345"));
+        assert!(!clean.contains("dXNlcjpwYXNz"));
+        assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!clean.contains("xoxb-1234-5678"));
+        assert!(!clean.contains("AIzaSyDummyKey123"));
+        assert!(clean.contains("[REDACTED]"));
+    }
 }
