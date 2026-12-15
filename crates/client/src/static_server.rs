@@ -187,11 +187,46 @@ fn sanitize_url_path(raw_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Defense-in-depth sensitive path check (`POST-C5`): refuses dotfiles (except `.well-known`)
+/// and credential/key files at any depth under the static root.
+fn is_sensitive_relative_path(root: &Path, canon: &Path) -> bool {
+    let Ok(rel) = canon.strip_prefix(root) else {
+        return true;
+    };
+    for comp in rel.components() {
+        if let Component::Normal(os_name) = comp {
+            let name = os_name.to_string_lossy();
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with('.') && lower != ".well-known" {
+                return true;
+            }
+            if matches!(
+                lower.as_str(),
+                "credentials.toml"
+                    | "mcp-oob.secret"
+                    | "profiles.toml"
+                    | "mcp-allowlist.toml"
+                    | "id_rsa"
+                    | "id_ed25519"
+                    | "id_ecdsa"
+                    | "id_dsa"
+            ) || lower.ends_with(".pem")
+                || lower.ends_with(".key")
+                || lower.ends_with(".p12")
+                || lower.ends_with(".pfx")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn serve_file(root: &Path, path: &Path) -> Response {
     let Ok(canon) = fs::canonicalize(path).await else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    if !canon.starts_with(root) {
+    if !canon.starts_with(root) || is_sensitive_relative_path(root, &canon) {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
     let Ok(file) = fs::File::open(&canon).await else {

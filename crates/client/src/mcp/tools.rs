@@ -783,6 +783,11 @@ async fn validate_mcp_replay_url(
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| "MCP replay target is missing port".to_owned())?;
+    if crate::mcp::is_never_overridable_internal_port(port) {
+        return Err(format!(
+            "port {port} is an internal Telpora control port and cannot be targeted via MCP"
+        ));
+    }
     let host_check = if host == "[::1]" { "127.0.0.1" } else { host };
     let host_port = format!("{host_check}:{port}");
     crate::mcp::validate_mcp_target(&host_port).map_err(|e| e.to_string())?;
@@ -818,6 +823,7 @@ pub fn validate_mcp_static_folder(folder_path: &str) -> Result<std::path::PathBu
 
     let blocked_system_roots = [
         "/etc",
+        "/private",
         "/private/etc",
         "/var",
         "/private/var",
@@ -830,20 +836,34 @@ pub fn validate_mcp_static_folder(folder_path: &str) -> Result<std::path::PathBu
         "/sbin",
         "/System",
         "/Library",
+        "/Users",
+        "/home",
+        "C:\\Windows",
+        "C:\\Users",
+        "C:\\ProgramData",
     ];
     for sys_root in blocked_system_roots {
         let p = std::path::Path::new(sys_root);
-        if canon == p || canon.starts_with(p) {
+        let p_canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if canon == p
+            || canon.starts_with(p)
+            || p.starts_with(&canon)
+            || canon == p_canon
+            || canon.starts_with(&p_canon)
+            || p_canon.starts_with(&canon)
+        {
             return Err(format!(
-                "refusing to expose protected system directory '{}' via MCP",
+                "refusing to expose protected system directory or ancestor '{}' via MCP",
                 canon.display()
             ));
         }
     }
 
     if let Some(home) = dirs::home_dir().and_then(|h| std::fs::canonicalize(h).ok()) {
-        if canon == home {
-            return Err("refusing to expose user home directory via MCP".to_owned());
+        if canon == home || home.starts_with(&canon) {
+            return Err(
+                "refusing to expose user home directory or its ancestor via MCP".to_owned(),
+            );
         }
         let sensitive_home_subdirs = [
             ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config", ".telpora", ".npm", ".cargo",
@@ -851,13 +871,20 @@ pub fn validate_mcp_static_folder(folder_path: &str) -> Result<std::path::PathBu
         ];
         for sub in sensitive_home_subdirs {
             let blocked = home.join(sub);
-            if canon == blocked || canon.starts_with(&blocked) {
+            if canon == blocked || canon.starts_with(&blocked) || blocked.starts_with(&canon) {
                 return Err(format!(
                     "refusing to expose sensitive directory '{}' via MCP",
                     canon.display()
                 ));
             }
         }
+    }
+
+    if let Ok(raw_cfg) = crate::resolve_config_dir()
+        && let Ok(cfg_dir) = std::fs::canonicalize(raw_cfg)
+        && (canon == cfg_dir || canon.starts_with(&cfg_dir) || cfg_dir.starts_with(&canon))
+    {
+        return Err("refusing to expose Telpora configuration directory via MCP".to_owned());
     }
 
     let forbidden_files = [

@@ -430,6 +430,12 @@ impl TunnelManager {
 
     fn enforce_mcp_target_guardrails(&self, target: &str) -> Result<String, String> {
         let addr = validate_mcp_target(target).map_err(|e| e.to_string())?;
+        if crate::mcp::is_never_overridable_internal_port(addr.port()) {
+            return Err(format!(
+                "port {} is an internal Telpora control port and cannot be exposed via MCP",
+                addr.port()
+            ));
+        }
         let policy = McpPortPolicy::load(&self.paths.allowlist_path).map_err(|e| e.to_string())?;
         policy
             .check_port(addr.port(), &self.paths.oob_secret)

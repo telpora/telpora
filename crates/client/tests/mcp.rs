@@ -203,3 +203,27 @@ fn mcp_hardening_blocks_sensitive_static_folders_readonly_mutations_tmp_chmod_an
     let scrubbed = redact_secrets_for_sentry("Authorization: Bearer tlp_usr_abc-DEF_123-xyz done");
     assert_eq!(scrubbed, "Authorization: Bearer [REDACTED_TOKEN] done");
 }
+
+#[test]
+fn post_c5_c6_mcp_blocks_home_ancestors_and_internal_inspector_mcp_ports() {
+    use telpora_client::mcp::is_hard_blocked_port;
+    use telpora_client::mcp::tools::validate_mcp_static_folder;
+
+    // POST-C5: Any ancestor of $HOME (e.g. /Users on macOS, /home on Linux, /private) MUST be rejected.
+    if let Some(home) = dirs::home_dir().and_then(|h| std::fs::canonicalize(h).ok())
+        && let Some(parent) = home.parent()
+    {
+        assert!(
+            validate_mcp_static_folder(&parent.to_string_lossy()).is_err(),
+            "ancestor of $HOME ({}) must be blocked for MCP static folder",
+            parent.display()
+        );
+    }
+    if std::path::Path::new("/private").is_dir() {
+        assert!(validate_mcp_static_folder("/private").is_err());
+    }
+
+    // POST-C6: Telpora's own local Inspector (4040) and MCP HTTP (4041) ports MUST be hard-blocked.
+    assert!(is_hard_blocked_port(4040));
+    assert!(is_hard_blocked_port(4041));
+}

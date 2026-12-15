@@ -990,6 +990,13 @@ fn validate_loopback_replay_base(raw: &str) -> Result<String> {
             "replay target host '{host}' blocked: Inspector replay is restricted to loopback addresses"
         )));
     }
+    if let Some(port) = parsed.port_or_known_default()
+        && crate::mcp::is_hard_blocked_port(port)
+    {
+        return Err(Error::Inspector(format!(
+            "replay target port {port} blocked: Inspector replay refuses sensitive local infrastructure ports"
+        )));
+    }
     let port_suffix = parsed.port().map_or_else(String::new, |p| format!(":{p}"));
     let formatted_host = if clean_host.contains(':') {
         format!("[{clean_host}]")
@@ -1014,59 +1021,87 @@ fn is_loopback_host_header(raw: &str) -> bool {
     host == "127.0.0.1" || host == "localhost" || host == "::1" || host.ends_with(".localhost")
 }
 
-fn is_loopback_origin(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+fn origin_matches_host(origin_raw: &str, host_header: Option<&str>) -> bool {
+    let Ok(parsed) = url::Url::parse(origin_raw.trim()) else {
         return false;
     };
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
-    parsed.host_str().is_some_and(is_loopback_host_header)
+    let Some(origin_host) = parsed.host_str() else {
+        return false;
+    };
+    if !is_loopback_host_header(origin_host) {
+        return false;
+    }
+    // Enforce exact host:port match against the Host header so cross-port localhost pages
+    // (e.g. http://127.0.0.1:3000 -> ws://127.0.0.1:4040) cannot hijack Inspector (POST-C6).
+    let Some(host_hdr) = host_header else {
+        return false;
+    };
+    let origin_authority = match parsed.port() {
+        Some(p) => format!("{origin_host}:{p}"),
+        None => origin_host.to_owned(),
+    };
+    origin_authority.eq_ignore_ascii_case(host_hdr.trim())
 }
 
-/// Blocks cross-site WebSocket hijacking (CSWSH), DNS rebinding, and cross-site browser requests
-/// against `/_inspector/api/*` (`RUST-C4`).
+/// Blocks cross-site & cross-port WebSocket hijacking (CSWSH), DNS rebinding, and cross-site
+/// browser requests against `/_inspector/api/*` (`RUST-C4`, `POST-C6`).
 async fn enforce_local_inspector_origin(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if let Some(host) = req
-        .headers()
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        && !is_loopback_host_header(host)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "non-loopback Host header rejected" })),
-        )
-            .into_response();
+    let host_str = match req.headers().get(axum::http::header::HOST) {
+        Some(raw) => match raw.to_str() {
+            Ok(s) if is_loopback_host_header(s) => Some(s),
+            _ => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "non-loopback Host header rejected" })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+
+    if let Some(raw_origin) = req.headers().get(axum::http::header::ORIGIN) {
+        let ok = raw_origin
+            .to_str()
+            .is_ok_and(|o| origin_matches_host(o, host_str));
+        if !ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "cross-origin Inspector access rejected" })),
+            )
+                .into_response();
+        }
     }
 
-    if let Some(origin) = req
-        .headers()
-        .get(axum::http::header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        && !is_loopback_origin(origin)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "cross-origin Inspector access rejected" })),
-        )
-            .into_response();
-    }
-
-    if let Some(fetch_site) = req
-        .headers()
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        && fetch_site.eq_ignore_ascii_case("cross-site")
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "cross-site Inspector request rejected" })),
-        )
-            .into_response();
+    if let Some(fetch_site) = req.headers().get("sec-fetch-site") {
+        let bad_site = match fetch_site.to_str() {
+            Ok(s) => {
+                let is_ws = req
+                    .headers()
+                    .get(axum::http::header::UPGRADE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+                if is_ws {
+                    !s.eq_ignore_ascii_case("same-origin") && !s.eq_ignore_ascii_case("none")
+                } else {
+                    s.eq_ignore_ascii_case("cross-site")
+                }
+            }
+            Err(_) => true,
+        };
+        if bad_site {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "cross-site Inspector request rejected" })),
+            )
+                .into_response();
+        }
     }
 
     next.run(req).await

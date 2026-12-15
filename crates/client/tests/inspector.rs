@@ -376,3 +376,83 @@ async fn inspector_blocks_cswsh_dns_rebinding_and_ssrf_replay() {
     let pest = telpora_client::inspector::export::to_pest_test(&ex);
     assert!(pest.contains("\\'inject\\'"));
 }
+
+#[tokio::test]
+async fn post_c5_c6_static_server_blocks_nested_dotfiles_and_inspector_blocks_cross_port_cswsh_and_hard_blocked_replay()
+ {
+    // POST-C5 defense-in-depth: static_server blocks nested dotfiles (.env, .git, .ssh) & secret files.
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("app");
+    std::fs::create_dir_all(sub.join(".ssh")).unwrap();
+    std::fs::write(sub.join(".env"), "SECRET=1").unwrap();
+    std::fs::write(sub.join(".ssh/id_ed25519"), "PRIVATE KEY").unwrap();
+    std::fs::write(sub.join("credentials.toml"), "token = 'tlp_usr_x'").unwrap();
+    std::fs::write(sub.join("index.html"), "<h1>ok</h1>").unwrap();
+
+    let server = telpora_client::static_server::start_static_server(
+        telpora_client::static_server::StaticServerOptions {
+            root: tmp.path().to_path_buf(),
+            spa: false,
+            dir_listing: false,
+        },
+    )
+    .await
+    .unwrap();
+    let http = reqwest::Client::new();
+    for secret_path in ["/app/.env", "/app/.ssh/id_ed25519", "/app/credentials.toml"] {
+        let resp = http
+            .get(format!("http://{}{secret_path}", server.addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::FORBIDDEN,
+            "static_server must block {secret_path}"
+        );
+    }
+    let ok_resp = http
+        .get(format!("http://{}/app/index.html", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), axum::http::StatusCode::OK);
+    server.shutdown();
+
+    // POST-C6: Inspector blocks cross-port localhost Origin (CSWSH from http://127.0.0.1:3000)
+    // AND blocks replaying to hard-blocked local service ports (Docker 2375, Redis 6379).
+    let inspector = Inspector::new(8);
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let router = inspector.router(None);
+    tokio::spawn(async move {
+        let _ = axum::serve(api_listener, router).await;
+    });
+
+    let cross_port = http
+        .get(format!("http://{api_addr}/_inspector/api/requests"))
+        .header("Origin", "http://127.0.0.1:3000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cross_port.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "cross-port localhost Origin must be rejected to prevent CSWSH"
+    );
+
+    let docker_replay = inspector
+        .replay_modified(telpora_client::inspector::ReplayModifiedPayload {
+            parent_entry_id: None,
+            target_base_url: "http://127.0.0.1:2375".into(),
+            method: "GET".into(),
+            path: "/containers/json".into(),
+            headers: vec![],
+            body: vec![],
+        })
+        .await;
+    assert!(
+        docker_replay.is_err(),
+        "Inspector replay_modified must reject hard-blocked Docker port 2375"
+    );
+}

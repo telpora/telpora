@@ -41,11 +41,18 @@ pub const HARD_BLOCKED_PORTS: &[u16] = &[
     2375,  // Docker daemon (unencrypted)
     2376,  // Docker daemon (TLS)
     3306,  // MySQL / MariaDB
+    4040,  // Telpora Local Inspector (POST-C6)
+    4041,  // Telpora Local MCP HTTP (POST-C6)
     5432,  // PostgreSQL
     6379,  // Redis
     9200,  // Elasticsearch
     27017, // MongoDB
 ];
+
+/// Internal Telpora control ports that can NEVER be overridden via MCP port allowlist (`POST-C6`).
+pub fn is_never_overridable_internal_port(port: u16) -> bool {
+    matches!(port, 4040 | 4041)
+}
 
 /// Maximum local privilege ceiling allowed for `telpora mcp` sessions across both `cloud` and
 /// self-hosted `server` profiles.
