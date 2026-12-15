@@ -162,6 +162,24 @@ pub struct ResolveBreakpointRequest {
     pub resolution: BreakpointResolution,
 }
 
+/// Payload for `GET/PUT /v1/breakpoints/status`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BreakpointsGlobalStatus {
+    pub enabled: bool,
+}
+
+/// Request payload for `POST /v1/breakpoints/paused/resolve-all`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveAllBreakpointsRequest {
+    pub action: String,
+}
+
+/// Response payload for `POST /v1/breakpoints/paused/resolve-all`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ResolveAllBreakpointsResponse {
+    pub resolved_count: usize,
+}
+
 /// Response from `GET /v1/inspector/entries/{id}/export`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportResponse {

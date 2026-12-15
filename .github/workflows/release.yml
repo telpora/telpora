@@ -521,21 +521,19 @@ jobs:
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" SHA256SUMS.txt --clobber
 
           if [ -n "${TELPORA_UPDATE_SIGNING_KEY:-}" ]; then
-            python3 - <<'PY'
-import base64, os
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-
-raw_priv = os.environ["TELPORA_UPDATE_SIGNING_KEY"].strip()
-priv_bytes = bytes.fromhex(raw_priv) if len(raw_priv) == 64 else base64.b64decode(raw_priv)
-key = Ed25519PrivateKey.from_private_bytes(priv_bytes)
-data = open("SHA256SUMS.txt", "rb").read()
-sig = key.sign(data)
-if os.environ.get("TELPORA_UPDATE_PUBKEY", "").strip():
-    raw_pub = os.environ["TELPORA_UPDATE_PUBKEY"].strip()
-    pub_bytes = bytes.fromhex(raw_pub) if len(raw_pub) == 64 else base64.b64decode(raw_pub)
-    Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig, data)
-open("SHA256SUMS.txt.sig", "w").write(sig.hex() + "\n")
-PY
+            python3 -c "import base64, os, textwrap; exec(textwrap.dedent('''
+              from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+              raw_priv = os.environ['TELPORA_UPDATE_SIGNING_KEY'].strip()
+              priv_bytes = bytes.fromhex(raw_priv) if len(raw_priv) == 64 else base64.b64decode(raw_priv)
+              key = Ed25519PrivateKey.from_private_bytes(priv_bytes)
+              data = open('SHA256SUMS.txt', 'rb').read()
+              sig = key.sign(data)
+              if os.environ.get('TELPORA_UPDATE_PUBKEY', '').strip():
+                  raw_pub = os.environ['TELPORA_UPDATE_PUBKEY'].strip()
+                  pub_bytes = bytes.fromhex(raw_pub) if len(raw_pub) == 64 else base64.b64decode(raw_pub)
+                  Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig, data)
+              open('SHA256SUMS.txt.sig', 'w').write(sig.hex() + '\n')
+            '''))"
             gh release upload "$TAG" -R "$GITHUB_REPOSITORY" SHA256SUMS.txt.sig --clobber
           else
             echo "::warning::TELPORA_UPDATE_SIGNING_KEY is not set; SHA256SUMS.txt.sig was not generated."

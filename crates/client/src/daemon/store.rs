@@ -20,10 +20,12 @@ use crate::stacks::{CachedPresetCatalog, SavedStack, StackPresetRecord};
 const MAX_PERSISTED_ENTRIES: usize = 200;
 
 /// Serialized daemon state snapshot stored in `state.json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedDaemonState {
     #[serde(default)]
     pub breakpoints: Vec<BreakpointRule>,
+    #[serde(default = "default_true_store")]
+    pub breakpoints_global_enabled: bool,
     #[serde(default)]
     pub mocks: Vec<MockRule>,
     #[serde(default)]
@@ -32,6 +34,23 @@ pub struct PersistedDaemonState {
     pub saved_stacks: Vec<SavedStack>,
     #[serde(default)]
     pub local_presets: Vec<StackPresetRecord>,
+}
+
+fn default_true_store() -> bool {
+    true
+}
+
+impl Default for PersistedDaemonState {
+    fn default() -> Self {
+        Self {
+            breakpoints: Vec::new(),
+            breakpoints_global_enabled: true,
+            mocks: Vec::new(),
+            recent_entries: Vec::new(),
+            saved_stacks: Vec::new(),
+            local_presets: Vec::new(),
+        }
+    }
 }
 
 /// Thread-safe persistent store backing `telporad`.
@@ -105,6 +124,9 @@ impl DaemonStateStore {
     pub fn hydrate_inspector(&self, inspector: &Inspector) {
         let snapshot = self.state.lock().map(|g| g.clone()).unwrap_or_default();
         inspector.breakpoints().set_rules(snapshot.breakpoints);
+        inspector
+            .breakpoints()
+            .set_global_enabled(snapshot.breakpoints_global_enabled);
         inspector.mocks().set_rules(snapshot.mocks);
         inspector.hydrate_entries(snapshot.recent_entries);
     }
@@ -116,6 +138,7 @@ impl DaemonStateStore {
             .lock()
             .map_err(|_| "daemon state lock poisoned".to_owned())?;
         guard.breakpoints = inspector.breakpoints().list_rules();
+        guard.breakpoints_global_enabled = inspector.breakpoints().is_global_enabled();
         guard.mocks = inspector.mocks().list();
         self.flush_locked(&guard)
     }
@@ -127,6 +150,7 @@ impl DaemonStateStore {
             .lock()
             .map_err(|_| "daemon state lock poisoned".to_owned())?;
         guard.breakpoints = inspector.breakpoints().list_rules();
+        guard.breakpoints_global_enabled = inspector.breakpoints().is_global_enabled();
         guard.mocks = inspector.mocks().list();
         guard.recent_entries = inspector.export_recent_entries(MAX_PERSISTED_ENTRIES);
         self.flush_locked(&guard)
