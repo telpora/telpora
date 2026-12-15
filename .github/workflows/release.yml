@@ -350,7 +350,6 @@ jobs:
           args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
 
       - name: Upload Sentry sourcemaps & debug symbols (optional)
-        if: ${{ secrets.SENTRY_AUTH_TOKEN != '' }}
         shell: bash
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
@@ -359,6 +358,10 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           TARGET_TRIPLE: ${{ matrix.target }}
         run: |
+          if [ -z "${SENTRY_AUTH_TOKEN:-}" ]; then
+            echo "SENTRY_AUTH_TOKEN not set; skipping Sentry upload."
+            exit 0
+          fi
           pnpm --dir apps/desktop dlx @sentry/cli sourcemaps upload \
             --release "telpora-desktop@${RELEASE_VERSION}" \
             apps/desktop/dist || true

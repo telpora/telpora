@@ -138,6 +138,7 @@ async fn daemon_ipc_auth_zero_polling_ws_push_state_persistence_and_vite_recover
             scope_key: None,
             method: Some("POST".into()),
             path_pattern: "/webhooks/*".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -292,4 +293,187 @@ fn default_daemon_dir_matches_profile_and_credentials_dir() {
     let creds = telpora_client::keychain::FileFallback::default_path().unwrap();
     assert_eq!(daemon, profiles.parent().unwrap());
     assert_eq!(daemon, creds.parent().unwrap());
+}
+
+#[tokio::test]
+async fn mcp_breakpoints_v2_quick_filter_global_mute_delete_and_secret_redaction() {
+    use telpora_client::inspector::breakpoints::{BreakpointPhase, PausedRequest};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon_dir = tmp.path().join("daemon");
+    let profiles_path = tmp.path().join("profiles.toml");
+    let credentials_path = tmp.path().join("credentials.toml");
+    let allowlist_path = tmp.path().join("mcp-allowlist.toml");
+    let decoders_dir = tmp.path().join("decoders");
+
+    let handle = DaemonServerHandle::start(DaemonStartOptions {
+        daemon_dir: Some(daemon_dir.clone()),
+        profiles_path: Some(profiles_path.clone()),
+        credentials_path: Some(credentials_path.clone()),
+        allowlist_path: Some(allowlist_path.clone()),
+        custom_decoders_dir: Some(decoders_dir.clone()),
+        enable_inspector: true,
+        inspector_port: 0,
+        inspector_spa_router: None,
+    })
+    .await
+    .unwrap();
+
+    let client = DaemonClient::try_connect_in(&daemon_dir)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. MCP `breakpoint_upsert` using Quick Filter DSL
+    let upsert_reply = handle_jsonrpc_message(
+        &client,
+        false,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "breakpoint_upsert",
+                "arguments": {
+                    "name": "Stripe Fail Once",
+                    "quick_filter": "POST /webhooks/* status:5xx json:$.type=invoice.failed oneshot:true"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(upsert_reply.get("error").is_none(), "reply: {upsert_reply}");
+    let rules = client.breakpoints_list().await.unwrap();
+    assert_eq!(rules.len(), 1);
+    let rule = &rules[0];
+    assert_eq!(rule.method.as_deref(), Some("POST"));
+    assert_eq!(rule.path_pattern, "/webhooks/*");
+    assert_eq!(rule.max_hits, Some(1));
+    assert_eq!(rule.phase, BreakpointPhase::Response);
+    assert_eq!(rule.conditions.len(), 2);
+
+    // 2. MCP `breakpoint_set_global` + persistence across restart
+    let mute_reply = handle_jsonrpc_message(
+        &client,
+        false,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "breakpoint_set_global",
+                "arguments": { "enabled": false }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(mute_reply.get("error").is_none());
+    assert!(!client.breakpoints_global_status().await.unwrap().enabled);
+
+    // Verify `breakpoints_list` reports global_enabled = false
+    let list_reply = handle_jsonrpc_message(
+        &client,
+        false,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "breakpoints_list", "arguments": {} }
+        }),
+    )
+    .await
+    .unwrap();
+    let list_text = list_reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(list_text.contains(r#""global_enabled": false"#));
+
+    // Restart daemon and verify global mute persisted!
+    let rule_id = rule.id.clone();
+    handle.shutdown().await;
+    let handle2 = DaemonServerHandle::start(DaemonStartOptions {
+        daemon_dir: Some(daemon_dir.clone()),
+        profiles_path: Some(profiles_path),
+        credentials_path: Some(credentials_path),
+        allowlist_path: Some(allowlist_path),
+        custom_decoders_dir: Some(decoders_dir),
+        enable_inspector: true,
+        inspector_port: 0,
+        inspector_spa_router: None,
+    })
+    .await
+    .unwrap();
+    let client2 = DaemonClient::try_connect_in(&daemon_dir)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!client2.breakpoints_global_status().await.unwrap().enabled);
+
+    // 3. MCP `breakpoint_delete` removes the rule cleanly
+    let del_reply = handle_jsonrpc_message(
+        &client2,
+        false,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "breakpoint_delete",
+                "arguments": { "id": rule_id }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(del_reply.get("error").is_none());
+    assert!(client2.breakpoints_list().await.unwrap().is_empty());
+
+    // 4. Verify `PausedRequest::for_ai()` scrubs sensitive headers and body tokens
+    let raw_paused = PausedRequest {
+        id: "p_secret".into(),
+        rule_id: "r1".into(),
+        rule_name: "Secret Check".into(),
+        scope_key: "local:app".into(),
+        route_id: "rt_1".into(),
+        host: Some("app.local.test".into()),
+        tunnel_name: Some("app".into()),
+        phase: BreakpointPhase::Response,
+        method: "POST".into(),
+        path: "/api/auth".into(),
+        headers: vec![
+            ("authorization".into(), "Bearer tlp_usr_secret123".into()),
+            ("cookie".into(), "session=supersecret".into()),
+            ("x-safe".into(), "visible".into()),
+        ],
+        body: b"token=sk_live_abcdefgh1234567890".to_vec(),
+        body_truncated: false,
+        body_is_binary: false,
+        body_size_bytes: 32,
+        response_status: Some(200),
+        response_headers: vec![
+            ("set-cookie".into(), "sid=topsecret".into()),
+            ("content-type".into(), "application/json".into()),
+        ],
+        response_body: br#"{"key":"ghp_1234567890abcdefghij1234567890"}"#.to_vec(),
+        response_body_truncated: false,
+        response_body_is_binary: false,
+        response_body_size_bytes: 44,
+        response_decoded_from: None,
+        ws_direction: None,
+        ws_opcode: None,
+        ws_seq: None,
+        ws_entry_id: None,
+        paused_at_unix_ms: 1_700_000_000_000,
+        expires_at_unix_ms: 1_700_000_300_000,
+    };
+    let redacted = raw_paused.for_ai();
+    let dumped = serde_json::to_string(&redacted).unwrap();
+    assert!(!dumped.contains("tlp_usr_secret123"));
+    assert!(!dumped.contains("supersecret"));
+    assert!(!dumped.contains("topsecret"));
+    assert!(!dumped.contains("sk_live_abcdefgh1234567890"));
+    assert!(!dumped.contains("ghp_1234567890"));
+    assert!(dumped.contains("visible"));
+
+    handle2.shutdown().await;
 }

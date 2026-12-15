@@ -17,7 +17,10 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use telpora_client::decoder::DecoderRegistry;
-use telpora_client::inspector::breakpoints::{BreakpointResolution, BreakpointRule};
+use telpora_client::inspector::breakpoints::{
+    BreakpointCondition, BreakpointPhase, BreakpointResolution, BreakpointRule, ConditionOperator,
+    ConditionTarget, TimeoutAction, WsDirectionFilter,
+};
 use telpora_client::inspector::export::export_entry;
 use telpora_client::inspector::mocks::MockRule;
 use telpora_client::inspector::{Inspector, InspectorEvent};
@@ -237,6 +240,7 @@ async fn forwarder_enforces_path_routes_mocks_breakpoints_diff_and_7_exporters()
         scope_key: Some("local:intercept".into()),
         method: Some("POST".into()),
         path_pattern: "/api/*".into(),
+        ..Default::default()
     });
     let mut evt_rx = inspector.subscribe_events();
 
@@ -273,6 +277,8 @@ async fn forwarder_enforces_path_routes_mocks_breakpoints_diff_and_7_exporters()
             path: None,
             headers: Some(mutated_headers),
             body: Some(b"mutated-body".to_vec()),
+            break_on_response: false,
+            delay_ms: None,
         },
     ));
 
@@ -609,6 +615,781 @@ async fn proxy_forwards_forwarded_headers_rewrites_local_redirects_cookies_and_w
         .into_text()
         .unwrap();
     assert_eq!(reply, "xfh=app.example.test;echo=hello");
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn advanced_breakpoints_response_gzip_stepthrough_oneshot_timeout_binary_and_ws() {
+    use axum::body::Body;
+    use axum::http::{Response, StatusCode, header};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+    use telpora_client::inspector::WsDirection;
+    use tokio::io::AsyncWriteExt as _;
+
+    // 300 KiB deterministic binary payload (> 256 KiB inline preview cap).
+    let binary_payload: Vec<u8> = (0..(300 * 1024))
+        .map(|i| {
+            if i % 7 == 0 {
+                0u8
+            } else {
+                ((i * 31) % 251) as u8
+            }
+        })
+        .collect();
+    let binary_payload_server = binary_payload.clone();
+
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_app = Router::new()
+        .route(
+            "/gzip-json",
+            get(|| async {
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(br#"{"ok":true,"nested":{"id":42}}"#).unwrap();
+                let gz = enc.finish().unwrap();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_ENCODING, "gzip")
+                    .body(Body::from(gz))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/step",
+            post(|body: String| async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"echo":"{body}"}}"#)))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/binary",
+            get(move || {
+                let bytes = binary_payload_server.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .body(Body::from(bytes))
+                        .unwrap()
+                }
+            }),
+        )
+        .route("/oneshot", get(|| async { "oneshot-ok" }))
+        .route("/timeout-check", get(|| async { "timeout-ok" }))
+        .route("/batch", get(|| async { "batch-ok" }))
+        .route(
+            "/ws-echo",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(msg)) = socket.next().await {
+                        match msg {
+                            axum::extract::ws::Message::Text(txt) => {
+                                if socket
+                                    .send(axum::extract::ws::Message::Text(txt))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            axum::extract::ws::Message::Binary(bin) => {
+                                if socket
+                                    .send(axum::extract::ws::Message::Binary(bin))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            axum::extract::ws::Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                })
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, up_app).await;
+    });
+
+    // Real telpora-edge proxy.
+    let grant = Grant {
+        session_id: Uuid::new_v4(),
+        edition: Edition::Server,
+        workspace_id: None,
+        reconnect_token: "rc_bp_v2".into(),
+        grace_hold_secs: 0,
+        routes: vec![Route {
+            id: "rt_v2".into(),
+            kind: RouteKind::Http,
+            host: Some("bpv2.local.test".into()),
+            region: None,
+            port: None,
+            target: up_addr.to_string(),
+            policy: None,
+            extra: None,
+        }],
+        limits: Limits::default(),
+        update_notice: None,
+        extra: None,
+    };
+    let pool = Pool::new("edge-bp-v2", Arc::new(Memory::new()));
+    let proxy = Proxy::new(
+        pool,
+        Arc::new(MockControl {
+            grant: grant.clone(),
+        }),
+        Arc::new(DefaultFallback),
+    );
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            edge_listener,
+            proxy
+                .into_router()
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let inspector = Inspector::new(128);
+    let mut routing = HashMap::new();
+    routing.insert(
+        "rt_v2".into(),
+        TunnelRouteTable::single(
+            "local:bpv2",
+            Arc::new(LocalTarget::parse(&up_addr.to_string(), false).unwrap()),
+        ),
+    );
+    let handle = connect_with_routing(
+        TunnelConfig {
+            edge_ws_url: format!("ws://{edge_addr}{CONNECT_PATH}"),
+            token: "tlp_srv_bpv2".into(),
+            token_provider: None,
+            workspace_id: None,
+            client_version: "0.1.0".into(),
+            requested_region: None,
+            routes: vec![RouteRequest {
+                id: "rt_v2".into(),
+                kind: RouteKind::Http,
+                subdomain: Some("bpv2".into()),
+                domain: None,
+                port: None,
+                target: up_addr.to_string(),
+                policy: None,
+                extra: None,
+            }],
+            reconnect: ReconnectPolicy {
+                enabled: false,
+                ..ReconnectPolicy::default()
+            },
+            inspector: Some(inspector.clone()),
+        },
+        routing,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let http = reqwest::Client::new();
+    let mut evt_rx = inspector.subscribe_events();
+
+    // Helper: wait for next BreakpointHit event.
+    async fn next_hit(
+        rx: &mut tokio::sync::broadcast::Receiver<InspectorEvent>,
+    ) -> telpora_client::inspector::breakpoints::PausedRequest {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match rx.recv().await {
+                    Ok(InspectorEvent::BreakpointHit { paused }) => return *paused,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event channel error waiting for BreakpointHit: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for BreakpointHit")
+    }
+
+    // ------------------------------------------------------------------
+    // 1. Response Breakpoint + Gzip upstream + JsonPath condition + Content-Length recalc
+    // ------------------------------------------------------------------
+    inspector
+        .breakpoints()
+        .upsert_rule_validated(BreakpointRule {
+            id: "bp_gzip".into(),
+            name: "Gzip Res".into(),
+            enabled: true,
+            scope_key: Some("local:bpv2".into()),
+            method: Some("GET".into()),
+            path_pattern: "/gzip-json".into(),
+            phase: BreakpointPhase::Response,
+            conditions: vec![BreakpointCondition {
+                target: ConditionTarget::JsonPath,
+                name: Some("$.nested.id".into()),
+                operator: ConditionOperator::Equals,
+                value: Some("42".into()),
+                case_sensitive: false,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let http_gz = http.clone();
+    let gz_task = tokio::spawn(async move {
+        http_gz
+            .get(format!("http://{edge_addr}/gzip-json"))
+            .header("host", "bpv2.local.test")
+            .header("accept-encoding", "gzip")
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let paused_gz = next_hit(&mut evt_rx).await;
+    assert_eq!(paused_gz.phase, BreakpointPhase::Response);
+    assert_eq!(paused_gz.response_status, Some(200));
+    let decompressed = String::from_utf8(paused_gz.response_body.clone()).unwrap();
+    assert_eq!(decompressed, r#"{"ok":true,"nested":{"id":42}}"#);
+
+    let mutated_res_body = br#"{"error":"validation"}"#.to_vec();
+    assert!(inspector.breakpoints().resolve(
+        &paused_gz.id,
+        BreakpointResolution::ContinueResponse {
+            status: Some(422),
+            headers: Some(paused_gz.response_headers.clone()),
+            body: Some(mutated_res_body.clone()),
+            delay_ms: None,
+        },
+    ));
+
+    let gz_resp = gz_task.await.unwrap();
+    assert_eq!(gz_resp.status(), 422);
+    assert!(gz_resp.headers().get("content-encoding").is_none());
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some(mutated_res_body.len().to_string().as_str())
+    );
+    assert_eq!(
+        gz_resp.bytes().await.unwrap().as_ref(),
+        mutated_res_body.as_slice()
+    );
+    let gz_entry = inspector
+        .list()
+        .into_iter()
+        .find(|e| e.path == "/gzip-json")
+        .unwrap();
+    assert!(gz_entry.intercepted);
+    assert_eq!(gz_entry.breakpoint_rule.as_deref(), Some("Gzip Res"));
+    inspector.breakpoints().delete_rule("bp_gzip");
+
+    // ------------------------------------------------------------------
+    // 2. Two-Phase Step-Through (`break_on_response: true`)
+    // ------------------------------------------------------------------
+    inspector
+        .breakpoints()
+        .upsert_rule_validated(BreakpointRule {
+            id: "bp_step".into(),
+            name: "Step Req".into(),
+            enabled: true,
+            scope_key: Some("local:bpv2".into()),
+            method: Some("POST".into()),
+            path_pattern: "/step".into(),
+            phase: BreakpointPhase::Request,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let http_step = http.clone();
+    let step_task = tokio::spawn(async move {
+        http_step
+            .post(format!("http://{edge_addr}/step"))
+            .header("host", "bpv2.local.test")
+            .body("initial")
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let paused_req = next_hit(&mut evt_rx).await;
+    assert_eq!(paused_req.phase, BreakpointPhase::Request);
+    assert!(inspector.breakpoints().resolve(
+        &paused_req.id,
+        BreakpointResolution::Continue {
+            method: None,
+            path: None,
+            headers: None,
+            body: Some(b"step1".to_vec()),
+            break_on_response: true,
+            delay_ms: None,
+        },
+    ));
+
+    let paused_step_res = next_hit(&mut evt_rx).await;
+    assert_eq!(paused_step_res.phase, BreakpointPhase::Response);
+    assert_eq!(
+        String::from_utf8(paused_step_res.response_body.clone()).unwrap(),
+        r#"{"echo":"step1"}"#
+    );
+    assert!(inspector.breakpoints().resolve(
+        &paused_step_res.id,
+        BreakpointResolution::ContinueResponse {
+            status: Some(201),
+            headers: None,
+            body: Some(br#"{"echo":"step2"}"#.to_vec()),
+            delay_ms: None,
+        },
+    ));
+
+    let step_resp = step_task.await.unwrap();
+    assert_eq!(step_resp.status(), 201);
+    assert_eq!(step_resp.text().await.unwrap(), r#"{"echo":"step2"}"#);
+    inspector.breakpoints().delete_rule("bp_step");
+
+    // ------------------------------------------------------------------
+    // 3. Large / Binary Body Preservation (> 256 KiB untouched)
+    // ------------------------------------------------------------------
+    inspector
+        .breakpoints()
+        .upsert_rule_validated(BreakpointRule {
+            id: "bp_bin".into(),
+            name: "Binary Res".into(),
+            enabled: true,
+            scope_key: Some("local:bpv2".into()),
+            method: Some("GET".into()),
+            path_pattern: "/binary".into(),
+            phase: BreakpointPhase::Response,
+            skip_binary_assets: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let http_bin = http.clone();
+    let bin_task = tokio::spawn(async move {
+        http_bin
+            .get(format!("http://{edge_addr}/binary"))
+            .header("host", "bpv2.local.test")
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let paused_bin = next_hit(&mut evt_rx).await;
+    assert_eq!(paused_bin.phase, BreakpointPhase::Response);
+    assert!(paused_bin.response_body_truncated);
+    assert!(paused_bin.response_body_is_binary);
+    assert_eq!(paused_bin.response_body_size_bytes, binary_payload.len());
+
+    let mut bin_headers = paused_bin.response_headers.clone();
+    bin_headers.push(("x-tag".into(), "kept-binary".into()));
+    assert!(inspector.breakpoints().resolve(
+        &paused_bin.id,
+        BreakpointResolution::ContinueResponse {
+            status: None,
+            headers: Some(bin_headers),
+            body: None,
+            delay_ms: None,
+        },
+    ));
+
+    let bin_resp = bin_task.await.unwrap();
+    assert_eq!(bin_resp.status(), 200);
+    assert_eq!(
+        bin_resp
+            .headers()
+            .get("x-tag")
+            .and_then(|v| v.to_str().ok()),
+        Some("kept-binary")
+    );
+    let received_bin = bin_resp.bytes().await.unwrap();
+    assert_eq!(received_bin.len(), binary_payload.len());
+    assert_eq!(received_bin.as_ref(), binary_payload.as_slice());
+    inspector.breakpoints().delete_rule("bp_bin");
+
+    // ------------------------------------------------------------------
+    // 4. One-Shot (`max_hits: Some(1)`) Auto-Disable + RulesChanged Event
+    // ------------------------------------------------------------------
+    inspector
+        .breakpoints()
+        .upsert_rule_validated(BreakpointRule {
+            id: "bp_once".into(),
+            name: "One Shot".into(),
+            enabled: true,
+            scope_key: Some("local:bpv2".into()),
+            method: Some("GET".into()),
+            path_pattern: "/oneshot".into(),
+            phase: BreakpointPhase::Request,
+            max_hits: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let http_once = http.clone();
+    let once_task = tokio::spawn(async move {
+        http_once
+            .get(format!("http://{edge_addr}/oneshot"))
+            .header("host", "bpv2.local.test")
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let mut saw_rules_changed = false;
+    let paused_once = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match evt_rx.recv().await {
+                Ok(InspectorEvent::RulesChanged) => saw_rules_changed = true,
+                Ok(InspectorEvent::BreakpointHit { paused }) => return *paused,
+                Ok(_) => continue,
+                Err(e) => panic!("event channel error: {e}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    if !saw_rules_changed {
+        // RulesChanged may arrive immediately after BreakpointHit.
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+            while let Ok(evt) = evt_rx.recv().await {
+                if matches!(evt, InspectorEvent::RulesChanged) {
+                    saw_rules_changed = true;
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+    assert!(
+        saw_rules_changed,
+        "one-shot auto-disable must emit RulesChanged"
+    );
+
+    let rules_after = inspector.breakpoints().list_rules();
+    let once_rule = rules_after.iter().find(|r| r.id == "bp_once").unwrap();
+    assert!(!once_rule.enabled);
+    assert_eq!(once_rule.hit_count, 1);
+
+    assert!(inspector.breakpoints().resolve(
+        &paused_once.id,
+        BreakpointResolution::Continue {
+            method: None,
+            path: None,
+            headers: None,
+            body: None,
+            break_on_response: false,
+            delay_ms: None,
+        },
+    ));
+    assert_eq!(once_task.await.unwrap().text().await.unwrap(), "oneshot-ok");
+
+    // Second request passes straight through without pausing!
+    let pass_resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        http.get(format!("http://{edge_addr}/oneshot"))
+            .header("host", "bpv2.local.test")
+            .send(),
+    )
+    .await
+    .expect("auto-disabled one-shot rule must not pause second request")
+    .unwrap();
+    assert_eq!(pass_resp.text().await.unwrap(), "oneshot-ok");
+
+    // ------------------------------------------------------------------
+    // 5. RAII Future-Drop Zombie Cleanup (disconnect visitor mid-pause)
+    // ------------------------------------------------------------------
+    assert!(inspector.breakpoints().reset_rule_hits("bp_once").is_some());
+    {
+        let mut raw = tokio::net::TcpStream::connect(edge_addr).await.unwrap();
+        raw.write_all(
+            b"GET /oneshot HTTP/1.1\r\nHost: bpv2.local.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let paused_zombie = next_hit(&mut evt_rx).await;
+        assert_eq!(inspector.breakpoints().list_paused().len(), 1);
+        // Abruptly disconnect visitor TCP socket!
+        drop(raw);
+        // Wait for BreakpointResolved emitted by PauseCleanupGuard::drop
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match evt_rx.recv().await {
+                    Ok(InspectorEvent::BreakpointResolved { pause_id })
+                        if pause_id == paused_zombie.id =>
+                    {
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("event error waiting for RAII cleanup: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("RAII PauseCleanupGuard must clean up paused entry on visitor disconnect");
+        assert!(inspector.breakpoints().list_paused().is_empty());
+    }
+    inspector.breakpoints().delete_rule("bp_once");
+
+    // ------------------------------------------------------------------
+    // 6. Per-Rule Timeout with `TimeoutAction::Abort`
+    // ------------------------------------------------------------------
+    inspector
+        .breakpoints()
+        .upsert_rule_validated(BreakpointRule {
+            id: "bp_timeout".into(),
+            name: "Short Abort Timeout".into(),
+            enabled: true,
+            scope_key: Some("local:bpv2".into()),
+            method: Some("GET".into()),
+            path_pattern: "/timeout-check".into(),
+            phase: BreakpointPhase::Request,
+            timeout_secs: Some(1),
+            timeout_action: TimeoutAction::Abort,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let to_resp = tokio::time::timeout(
+        Duration::from_secs(4),
+        http.get(format!("http://{edge_addr}/timeout-check"))
+            .header("host", "bpv2.local.test")
+            .send(),
+    )
+    .await
+    .expect("timeout rule should resolve within ~1s")
+    .unwrap();
+    assert_eq!(to_resp.status(), 504);
+    assert!(inspector.breakpoints().list_paused().is_empty());
+    inspector.breakpoints().delete_rule("bp_timeout");
+
+    // ------------------------------------------------------------------
+    // 7. Batch `resolve_all` & Global Mute Toggle
+    // ------------------------------------------------------------------
+    inspector
+        .breakpoints()
+        .upsert_rule_validated(BreakpointRule {
+            id: "bp_batch".into(),
+            name: "Batch Rule".into(),
+            enabled: true,
+            scope_key: Some("local:bpv2".into()),
+            method: Some("GET".into()),
+            path_pattern: "/batch".into(),
+            phase: BreakpointPhase::Request,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let http_b1 = http.clone();
+    let b1 = tokio::spawn(async move {
+        http_b1
+            .get(format!("http://{edge_addr}/batch"))
+            .header("host", "bpv2.local.test")
+            .send()
+            .await
+            .unwrap()
+    });
+    let http_b2 = http.clone();
+    let b2 = tokio::spawn(async move {
+        http_b2
+            .get(format!("http://{edge_addr}/batch"))
+            .header("host", "bpv2.local.test")
+            .send()
+            .await
+            .unwrap()
+    });
+
+    // Wait until both are paused.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while inspector.breakpoints().list_paused().len() < 2 {
+            let _ = evt_rx.recv().await;
+        }
+    })
+    .await
+    .expect("both batch requests should pause");
+
+    let resolved_ids = inspector.breakpoints().resolve_all(false);
+    assert_eq!(resolved_ids.len(), 2);
+    assert_eq!(b1.await.unwrap().status(), 200);
+    assert_eq!(b2.await.unwrap().status(), 200);
+
+    // Global Mute bypasses active rules!
+    inspector.breakpoints().set_global_enabled(false);
+    let muted_resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        http.get(format!("http://{edge_addr}/batch"))
+            .header("host", "bpv2.local.test")
+            .send(),
+    )
+    .await
+    .expect("globally muted breakpoints must pass traffic through")
+    .unwrap();
+    assert_eq!(muted_resp.status(), 200);
+    inspector.breakpoints().set_global_enabled(true);
+    inspector.breakpoints().delete_rule("bp_batch");
+    while evt_rx.try_recv().is_ok() {}
+
+    // ------------------------------------------------------------------
+    // 8. WebSocket Bidirectional Interception + Ping/Pong Keepalive + DropWsFrame
+    // ------------------------------------------------------------------
+    inspector
+        .breakpoints()
+        .upsert_rule_validated(BreakpointRule {
+            id: "bp_ws".into(),
+            name: "WS Intercept".into(),
+            enabled: true,
+            scope_key: Some("local:bpv2".into()),
+            method: None,
+            path_pattern: "/ws-echo".into(),
+            phase: BreakpointPhase::WebSocket,
+            ws_direction: WsDirectionFilter::Both,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{edge_addr}/ws-echo"))
+        .header("Host", "bpv2.local.test")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(
+            "Sec-WebSocket-Extensions",
+            "permessage-deflate; client_max_window_bits",
+        )
+        .body(())
+        .unwrap();
+    let (mut ws_stream, ws_http_resp) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    // Forwarder MUST strip `sec-websocket-extensions` so frames arrive uncompressed.
+    assert!(
+        ws_http_resp
+            .headers()
+            .get("sec-websocket-extensions")
+            .is_none()
+    );
+
+    // Send C2S text frame -> pauses in WebSocket phase.
+    ws_stream
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "ping-msg".into(),
+        ))
+        .await
+        .unwrap();
+    let paused_c2s = next_hit(&mut evt_rx).await;
+    assert_eq!(paused_c2s.phase, BreakpointPhase::WebSocket);
+    assert_eq!(paused_c2s.ws_direction, Some(WsDirection::ClientToServer));
+    assert_eq!(paused_c2s.body.as_slice(), b"ping-msg");
+
+    // WHILE data frame is paused, send WS Ping -> MUST receive Pong immediately!
+    ws_stream
+        .send(tokio_tungstenite::tungstenite::Message::Ping(
+            b"alive".to_vec().into(),
+        ))
+        .await
+        .unwrap();
+    let pong_msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("WS Ping must receive Pong even while data frame is paused")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        pong_msg,
+        tokio_tungstenite::tungstenite::Message::Pong(ref p) if p.as_ref() == b"alive"
+    ));
+
+    // Mutate C2S frame -> upstream echoes mutated text -> pauses S2C -> mutate again!
+    assert!(inspector.breakpoints().resolve(
+        &paused_c2s.id,
+        BreakpointResolution::ContinueWsFrame {
+            payload: Some(b"mutated-msg".to_vec()),
+            is_binary: Some(false),
+            delay_ms: None,
+        },
+    ));
+    let paused_s2c = next_hit(&mut evt_rx).await;
+    assert_eq!(paused_s2c.phase, BreakpointPhase::WebSocket);
+    assert_eq!(paused_s2c.ws_direction, Some(WsDirection::ServerToClient));
+    assert_eq!(paused_s2c.body.as_slice(), b"mutated-msg");
+    assert!(inspector.breakpoints().resolve(
+        &paused_s2c.id,
+        BreakpointResolution::ContinueWsFrame {
+            payload: Some(b"final-echo".to_vec()),
+            is_binary: Some(false),
+            delay_ms: None,
+        },
+    ));
+    let echo_msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo_msg.into_text().unwrap(), "final-echo");
+
+    // Verify DropWsFrame drops a frame silently without closing the WebSocket!
+    ws_stream
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "drop-me".into(),
+        ))
+        .await
+        .unwrap();
+    let p_drop_c2s = next_hit(&mut evt_rx).await;
+    assert!(inspector.breakpoints().resolve(
+        &p_drop_c2s.id,
+        BreakpointResolution::ContinueWsFrame {
+            payload: None,
+            is_binary: Some(false),
+            delay_ms: None,
+        },
+    ));
+    let p_drop_s2c = next_hit(&mut evt_rx).await;
+    assert_eq!(p_drop_s2c.ws_direction, Some(WsDirection::ServerToClient));
+    assert!(
+        inspector
+            .breakpoints()
+            .resolve(&p_drop_s2c.id, BreakpointResolution::DropWsFrame,)
+    );
+
+    // Send another frame right after the drop -> verify socket is still healthy!
+    ws_stream
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "after-drop".into(),
+        ))
+        .await
+        .unwrap();
+    let p_after_c2s = next_hit(&mut evt_rx).await;
+    assert!(inspector.breakpoints().resolve(
+        &p_after_c2s.id,
+        BreakpointResolution::ContinueWsFrame {
+            payload: None,
+            is_binary: Some(false),
+            delay_ms: None,
+        },
+    ));
+    let p_after_s2c = next_hit(&mut evt_rx).await;
+    assert!(inspector.breakpoints().resolve(
+        &p_after_s2c.id,
+        BreakpointResolution::ContinueWsFrame {
+            payload: None,
+            is_binary: Some(false),
+            delay_ms: None,
+        },
+    ));
+    let after_msg = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_msg.into_text().unwrap(), "after-drop");
 
     handle.shutdown();
 }
