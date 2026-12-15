@@ -833,7 +833,6 @@ pub fn validate_mcp_static_folder(folder_path: &str) -> Result<std::path::PathBu
 
     let blocked_system_roots = [
         "/etc",
-        "/private",
         "/private/etc",
         "/var",
         "/private/var",
@@ -846,10 +845,7 @@ pub fn validate_mcp_static_folder(folder_path: &str) -> Result<std::path::PathBu
         "/sbin",
         "/System",
         "/Library",
-        "/Users",
-        "/home",
         "C:\\Windows",
-        "C:\\Users",
         "C:\\ProgramData",
     ];
     for sys_root in blocked_system_roots {
@@ -864,6 +860,19 @@ pub fn validate_mcp_static_folder(folder_path: &str) -> Result<std::path::PathBu
         {
             return Err(format!(
                 "refusing to expose protected system directory or ancestor '{}' via MCP",
+                canon.display()
+            ));
+        }
+    }
+
+    // Block exact user-root directories (e.g., `/Users`, `/home`, `C:\Users`) without
+    // blocking normal project subdirectories under them (`AUDIT-P1-1`).
+    for user_root in ["/Users", "/home", "C:\\Users"] {
+        let p = std::path::Path::new(user_root);
+        let p_canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if canon == p || canon == p_canon {
+            return Err(format!(
+                "refusing to expose user root directory '{}' via MCP",
                 canon.display()
             ));
         }
@@ -985,4 +994,42 @@ fn redact_ai_json(val: Value) -> Value {
 
 fn parse_uuid(raw: String) -> Result<Uuid, String> {
     Uuid::parse_str(&raw).map_err(|_| format!("invalid UUID '{raw}'"))
+}
+
+#[cfg(test)]
+mod audit_p1_tests {
+    use super::validate_mcp_static_folder;
+
+    #[test]
+    fn audit_p1_1_validate_mcp_static_folder_allows_normal_project_dir_and_blocks_roots() {
+        // Test under `$HOME` (macOS `/Users/<user>/...`, Linux `/home/<user>/...`, Windows `C:\Users\...`)
+        // to prove normal user project folders are allowed while roots/home/system dirs remain blocked.
+        let base = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let tmp = tempfile::Builder::new()
+            .prefix(".telpora-test-mcp-")
+            .tempdir_in(&base)
+            .expect("tempdir in home");
+        let project = tmp.path().join("my-static-site");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::write(project.join("index.html"), "<h1>ok</h1>").expect("write index.html");
+
+        // Positive case: normal user project subdirectory MUST be allowed
+        let ok = validate_mcp_static_folder(&project.to_string_lossy());
+        assert!(
+            ok.is_ok(),
+            "Expected clean user project dir to be allowed, got: {ok:?}"
+        );
+
+        // Negative cases: filesystem root, user root, home dir, and system dirs MUST stay blocked
+        assert!(validate_mcp_static_folder("/").is_err());
+        if let Some(home) = dirs::home_dir() {
+            assert!(validate_mcp_static_folder(&home.to_string_lossy()).is_err());
+            if let Some(parent) = home.parent() {
+                assert!(validate_mcp_static_folder(&parent.to_string_lossy()).is_err());
+            }
+        }
+        if std::path::Path::new("/etc").exists() {
+            assert!(validate_mcp_static_folder("/etc").is_err());
+        }
+    }
 }
