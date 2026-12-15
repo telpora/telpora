@@ -1304,3 +1304,53 @@ pub fn render_qr_terminal(url: &str) -> Result<String, String> {
         .light_color(unicode::Dense1x2::Dark)
         .build())
 }
+
+#[cfg(test)]
+mod batch_c4_tests {
+    use super::*;
+
+    #[test]
+    fn post_m21_validate_edge_url_override_rejects_public_suffix_and_cross_ipv4_exfil() {
+        let fly_profile =
+            Profile::new("fly", "https://my-app.fly.dev", Edition::Server, None, None).unwrap();
+        assert!(
+            validate_edge_url_override(&fly_profile, "wss://evil-app.fly.dev/_telpora/connect")
+                .is_err(),
+            "Must reject sibling .fly.dev host"
+        );
+        assert!(
+            validate_edge_url_override(&fly_profile, "wss://my-app.fly.dev/_telpora/connect")
+                .is_ok()
+        );
+
+        let ip_profile =
+            Profile::new("ip", "https://203.0.113.10", Edition::Server, None, None).unwrap();
+        assert!(
+            validate_edge_url_override(&ip_profile, "wss://198.51.113.10/_telpora/connect")
+                .is_err(),
+            "Must reject different IPv4 sharing last 2 octets"
+        );
+        assert!(
+            validate_edge_url_override(&ip_profile, "wss://203.0.113.10/_telpora/connect").is_ok()
+        );
+
+        let cloud_profile = Profile::new(
+            "cloud",
+            "https://app.telpora.com",
+            Edition::Cloud,
+            None,
+            Some("auto".into()),
+        )
+        .unwrap();
+        assert!(
+            validate_edge_url_override(
+                &cloud_profile,
+                "wss://us-east.edge.telpora.com/_telpora/connect"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_edge_url_override(&cloud_profile, "wss://evil.com/_telpora/connect").is_err()
+        );
+    }
+}

@@ -123,12 +123,17 @@ pub async fn login_with_browser(
         &name,
         &normalized_url,
         edition,
-        existing_same_url.and_then(|p| p.workspace_id),
-        if edition == Edition::Cloud {
-            Some("auto".to_owned())
-        } else {
-            None
-        },
+        existing_same_url.as_ref().and_then(|p| p.workspace_id),
+        existing_same_url
+            .as_ref()
+            .and_then(|p| p.default_region.clone())
+            .or_else(|| {
+                if edition == Edition::Cloud {
+                    Some("auto".to_owned())
+                } else {
+                    None
+                }
+            }),
     )
     .map_err(|e| e.to_string())?;
 
@@ -188,12 +193,17 @@ pub async fn connect_with_token(
         &name,
         &normalized_url,
         edition,
-        existing_same_url.and_then(|p| p.workspace_id),
-        if edition == Edition::Cloud {
-            Some("auto".to_owned())
-        } else {
-            None
-        },
+        existing_same_url.as_ref().and_then(|p| p.workspace_id),
+        existing_same_url
+            .as_ref()
+            .and_then(|p| p.default_region.clone())
+            .or_else(|| {
+                if edition == Edition::Cloud {
+                    Some("auto".to_owned())
+                } else {
+                    None
+                }
+            }),
     )
     .map_err(|e| e.to_string())?;
 

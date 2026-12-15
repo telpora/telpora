@@ -42,3 +42,36 @@ fn post_h35_desktop_cloud_commands_use_shared_refresh_coordinator() {
         "Desktop cloud commands must share AppState::refresh_coordinator()"
     );
 }
+
+#[test]
+fn post_m28_l1_l12_l13_desktop_cli_inspector_hardening_guards() {
+    let stacks_rs =
+        std::fs::read_to_string(repo_root().join("apps/desktop/src-tauri/src/commands/stacks.rs"))
+            .expect("read stacks.rs");
+    assert!(
+        stacks_rs.contains("fs::canonicalize") && stacks_rs.contains("resolve_config_dir"),
+        "POST-M28: validate_stack_toml_path must canonicalize symlinks and block Telpora config dir"
+    );
+
+    let drawer =
+        std::fs::read_to_string(repo_root().join("apps/desktop/src/components/tunnel-drawer.tsx"))
+            .expect("read tunnel-drawer.tsx");
+    assert!(
+        !drawer.contains("setSpa(false);"),
+        "POST-L1: TunnelDrawer must preserve spa=true default on open"
+    );
+
+    let api_ts = std::fs::read_to_string(repo_root().join("apps/inspector/src/api.ts"))
+        .expect("read inspector api.ts");
+    assert!(
+        api_ts.contains("let parsedError"),
+        "POST-L12: Inspector readJson must not catch its own parsed.error throw"
+    );
+
+    let cli_rs =
+        std::fs::read_to_string(repo_root().join("apps/cli/src/cli.rs")).expect("read cli.rs");
+    assert!(
+        cli_rs.contains("existing_same_server"),
+        "POST-L13: cli.rs run_login must only preserve workspace_id/default_region for same server_url"
+    );
+}

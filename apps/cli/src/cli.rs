@@ -1156,13 +1156,17 @@ async fn run_login(
         args.token
     };
 
-    let existing_profile = store.get(&profile_name);
+    let normalized_target = telpora_client::profile::normalize_server_url(&server_url)
+        .unwrap_or_else(|_| server_url.clone());
+    let existing_same_server = store
+        .get(&profile_name)
+        .filter(|p| p.server_url == normalized_target);
     let profile = Profile::new(
         &profile_name,
         &server_url,
         edition,
-        existing_profile.and_then(|p| p.workspace_id),
-        existing_profile
+        existing_same_server.and_then(|p| p.workspace_id),
+        existing_same_server
             .and_then(|p| p.default_region.clone())
             .or_else(|| {
                 if edition == Edition::Cloud {
