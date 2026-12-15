@@ -45,23 +45,46 @@ fn validate_stack_toml_path(raw: &str) -> Result<PathBuf, String> {
     if !is_toml {
         return Err("Stack file path must have a .toml extension.".to_owned());
     }
-    let lower = trimmed.to_ascii_lowercase();
+
+    // Canonicalize existing file or parent directory to defeat symlink & mixed-separator bypasses (`POST-M28`).
+    let resolved = if path.exists() {
+        fs::canonicalize(&path).map_err(|e| format!("Invalid stack file path: {e}"))?
+    } else if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && parent.exists()
+    {
+        let canon_parent =
+            fs::canonicalize(parent).map_err(|e| format!("Invalid stack parent path: {e}"))?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| "Stack file path must include a filename.".to_owned())?;
+        canon_parent.join(file_name)
+    } else {
+        path.clone()
+    };
+
+    // Block access to Telpora's own config directory (profiles.toml, credentials.toml, desktop.toml, mcp.toml).
+    if let Ok(cfg_dir) = telpora_client::resolve_config_dir() {
+        let canon_cfg = fs::canonicalize(&cfg_dir).unwrap_or(cfg_dir);
+        if resolved.starts_with(&canon_cfg) {
+            return Err("Refusing to access Telpora internal configuration files.".to_owned());
+        }
+    }
+
+    let normalized = resolved.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
     for blocked in [
         "/.ssh/",
-        "\\.ssh\\",
         "/.gnupg/",
-        "\\.gnupg\\",
         "/.aws/",
-        "\\.aws\\",
         "credentials.toml",
         "/etc/",
         "/private/etc/",
     ] {
-        if lower.contains(blocked) {
+        if normalized.contains(blocked) {
             return Err("Refusing to access sensitive file path.".to_owned());
         }
     }
-    Ok(path)
+    Ok(resolved)
 }
 
 #[tauri::command]

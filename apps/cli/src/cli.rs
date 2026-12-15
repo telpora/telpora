@@ -1037,10 +1037,11 @@ async fn run_standalone_tcp(
     let store = load_store(config_dir)?;
     let profile = resolve_profile(&store, profile_override)?;
     let kc = open_keychain(config_dir);
-    let token = kc
-        .resolve_token(profile, TokenSlot::Interactive, &profile.server_url)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no interactive token stored for profile '{}'", profile.name))?;
+    let coordinator = telpora_client::daemon::refresh::TokenRefreshCoordinator::new();
+    let token = coordinator
+        .resolve_fresh_token(profile, &kc, TokenSlot::Interactive)
+        .await
+        .map_err(|e| format!("no active session for '{}': {e}", profile.name))?;
 
     let edge_ws_url = profile.websocket_connect_url().map_err(|e| e.to_string())?;
     let local_target = std::sync::Arc::new(LocalTarget::parse(&args.target, false)?);
@@ -1452,10 +1453,11 @@ async fn run_whoami(
     let store = load_store(config_dir)?;
     let profile = resolve_profile(&store, profile_override)?;
     let kc = open_keychain(config_dir);
-    let token = kc
-        .resolve_token(profile, TokenSlot::Interactive, &profile.server_url)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no interactive token stored for profile '{}'", profile.name))?;
+    let coordinator = telpora_client::daemon::refresh::TokenRefreshCoordinator::new();
+    let token = coordinator
+        .resolve_fresh_token(profile, &kc, TokenSlot::Interactive)
+        .await
+        .map_err(|e| format!("no active session for '{}': {e}", profile.name))?;
 
     let client = DiscoveryClient::new().map_err(|e| e.to_string())?;
     let whoami = client

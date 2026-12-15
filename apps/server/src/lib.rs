@@ -129,12 +129,19 @@ impl App {
             },
         };
 
+        let ephemeral_slots = storage
+            .get_setting("ephemeral_slots")
+            .await?
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(config.ephemeral_slots);
+
         let auth = Auth::new(pepper);
         let bridge = Arc::new(Bridge::new(
             storage.clone(),
             auth.clone(),
             base_domain,
-            config.ephemeral_slots,
+            ephemeral_slots,
         ));
         let store = Arc::new(Memory::new());
         let pool = Pool::new("personal-server", store);

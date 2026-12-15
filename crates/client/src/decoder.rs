@@ -343,10 +343,26 @@ impl DecoderRegistry {
         let target = dir.join(format!("{safe}.toml"));
         if target.exists() {
             fs::remove_file(&target)?;
-            Ok(true)
-        } else {
-            Ok(false)
+            return Ok(true);
         }
+        // Fallback (`POST-M30`): if the file was saved under a filename differing from its TOML `name`,
+        // locate and delete the matching `.toml` spec in `dir`.
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("toml") {
+                    continue;
+                }
+                if let Ok(raw) = fs::read_to_string(&p)
+                    && let Ok(spec) = toml::from_str::<WebhookDecoderSpec>(&raw)
+                    && spec.name.eq_ignore_ascii_case(name.trim())
+                {
+                    fs::remove_file(&p)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Returns all loaded specs.

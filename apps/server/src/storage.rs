@@ -543,8 +543,14 @@ impl Storage {
         let (plaintext, token_hash) = auth.mint_server_token();
         let token_name = format!("{client_name} (device)");
 
-        // Atomically transition pending -> approved first so concurrent approvals can never
-        // mint duplicate live tokens (`RUST-H13`).
+        // Atomically transition pending -> approved AND insert the minted token in ONE SQLite
+        // transaction so a polling client can never observe 'approved' before the token exists (`POST-M26`).
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Error::Storage(e.to_string()))?;
+
         let updated = sqlx::query(
             "UPDATE device_codes SET status = 'approved', minted_token = ?, approved_at = ? WHERE device_code_hash = ? AND status = 'pending' AND expires_at > ?",
         )
@@ -552,7 +558,7 @@ impl Storage {
         .bind(now)
         .bind(&device_code_hash)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| Error::Storage(e.to_string()))?;
 
@@ -562,18 +568,39 @@ impl Storage {
             ));
         }
 
-        let token_record = self
-            .create_token_with_kind(
-                &token_name,
-                "device",
-                Some(&client_name),
-                &token_hash,
-                &scopes,
-                None,
-            )
-            .await?;
+        let token_id = Uuid::new_v4().to_string();
+        let scopes_encoded = serde_json::to_string(&scopes).unwrap_or_else(|_| "[]".into());
+        let clean_device = Some(client_name.trim().to_owned()).filter(|s| !s.is_empty());
+        sqlx::query(
+            "INSERT INTO tokens (id, name, kind, device_name, prefix, token_hash, scopes_json, expires_at, created_at) VALUES (?, ?, 'device', ?, ?, ?, ?, NULL, ?)",
+        )
+        .bind(&token_id)
+        .bind(&token_name)
+        .bind(&clean_device)
+        .bind(SERVER_TOKEN_PREFIX)
+        .bind(&token_hash)
+        .bind(&scopes_encoded)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Storage(e.to_string()))?;
 
-        Ok(token_record)
+        tx.commit()
+            .await
+            .map_err(|e| Error::Storage(e.to_string()))?;
+
+        Ok(TokenRecord {
+            id: token_id,
+            name: token_name,
+            kind: "device".into(),
+            device_name: clean_device,
+            prefix: SERVER_TOKEN_PREFIX.to_owned(),
+            scopes,
+            created_at: now,
+            last_used_at: None,
+            expires_at: None,
+            revoked_at: None,
+        })
     }
 
     /// Denies a pending device code.
