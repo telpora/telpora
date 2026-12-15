@@ -34,13 +34,16 @@ export interface ReplayModifiedInput {
 async function readJson<T>(res: Response, fallbackMsg: string): Promise<T> {
   if (!res.ok) {
     const text = await res.text().catch(() => "");
+    let parsedError: string | null = null;
     try {
       const parsed = JSON.parse(text) as { error?: string };
-      if (parsed.error) throw new Error(parsed.error);
+      if (typeof parsed.error === "string" && parsed.error.length > 0) {
+        parsedError = parsed.error;
+      }
     } catch {
       // use raw text
     }
-    throw new Error(text || `${fallbackMsg} (${res.status})`);
+    throw new Error(parsedError || text || `${fallbackMsg} (${res.status})`);
   }
   return (await res.json()) as T;
 }

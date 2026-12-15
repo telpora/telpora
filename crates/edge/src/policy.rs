@@ -30,13 +30,17 @@ fn normalize_ip(client_ip: IpAddr) -> IpAddr {
 }
 
 fn ip_matches_any(normalized: IpAddr, entries: &[String]) -> bool {
+    let mapped_v6 = match normalized {
+        IpAddr::V4(v4) => Some(IpAddr::V6(v4.to_ipv6_mapped())),
+        IpAddr::V6(_) => None,
+    };
     for entry in entries {
         if let Ok(net) = entry.parse::<IpNet>() {
-            if net.contains(&normalized) {
+            if net.contains(&normalized) || mapped_v6.is_some_and(|v6| net.contains(&v6)) {
                 return true;
             }
         } else if let Ok(exact) = entry.parse::<IpAddr>()
-            && exact == normalized
+            && normalize_ip(exact) == normalized
         {
             return true;
         }
