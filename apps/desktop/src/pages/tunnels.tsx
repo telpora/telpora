@@ -306,19 +306,19 @@ export function TunnelsPage({
           items={[
             {
               id: "active",
-              label: "Active Tunnels",
+              label: "Active",
               icon: <PlugsConnectedIcon weight={mainTab === "active" ? "duotone" : "regular"} />,
               count: tunnels.length,
             },
             {
               id: "detected",
-              label: "Detected Services",
+              label: "Detected",
               icon: <CpuIcon weight={mainTab === "detected" ? "duotone" : "regular"} />,
               count: services.length,
             },
             {
               id: "folders",
-              label: "Static Folders",
+              label: "Static",
               icon: <FolderOpenIcon weight={mainTab === "folders" ? "duotone" : "regular"} />,
               count: recentFolders.length,
             },
@@ -369,7 +369,7 @@ export function TunnelsPage({
                       variant="outline"
                       onClick={() => setMainTab("detected")}
                     >
-                      Detected Services ({services.length})
+                      Detected ({services.length})
                     </Button>
                   ) : null}
                   {recentFolders.length > 0 ? (
@@ -378,7 +378,7 @@ export function TunnelsPage({
                       variant="outline"
                       onClick={() => setMainTab("folders")}
                     >
-                      Static Folders ({recentFolders.length})
+                      Static ({recentFolders.length})
                     </Button>
                   ) : null}
                 </div>
@@ -828,7 +828,7 @@ export function TunnelsPage({
                                 <Button
                                   size="icon-xs"
                                   variant="ghost"
-                                  title="Configure advanced tunnel options"
+                                  title="Configure tunnel options"
                                   onClick={() =>
                                     onNewTunnel(
                                       "http",

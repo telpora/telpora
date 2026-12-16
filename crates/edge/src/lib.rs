@@ -9,6 +9,7 @@ pub mod pool;
 pub mod proxy;
 pub mod store;
 pub mod tcp;
+pub mod throttle;
 pub mod transport;
 
 pub use client::Client;
@@ -22,6 +23,7 @@ pub use proxy::{ClientIp, Proxy};
 pub use store::{Memory, Store};
 pub use tcp::{BLOCKED_SMTP_PORTS, DefaultTcpGuard, Tcp, TcpGuard};
 pub use telpora_protocol as protocol;
+pub use throttle::{BandwidthLimiter, MeteredIo, THROTTLE_CHUNK_BYTES};
 pub use transport::{WsIo, read_control, write_control};
 
 /// Version of the wire protocol supported by this edge library.

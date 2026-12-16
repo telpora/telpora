@@ -25,6 +25,7 @@ use crate::Error;
 use crate::client::Client;
 use crate::meter::Meter;
 use crate::store::Store;
+use crate::throttle::BandwidthLimiter;
 
 /// Default route lock heartbeat TTL in [`Store`].
 pub const ROUTE_LOCK_TTL: Duration = Duration::from_secs(60);
@@ -38,6 +39,7 @@ pub struct SessionHandle {
     pub conn_id: Uuid,
     pub grant: Arc<Grant>,
     pub meter: Arc<Meter>,
+    pub limiter: Arc<BandwidthLimiter>,
     pub cancel: CancellationToken,
     pub force_close: Arc<AtomicBool>,
     pub expires_at: Option<tokio::time::Instant>,
@@ -83,6 +85,7 @@ struct HeldSession {
     hold_id: Uuid,
     grant: Arc<Grant>,
     meter: Arc<Meter>,
+    limiter: Arc<BandwidthLimiter>,
     expires_at: Option<tokio::time::Instant>,
     expiry_cancel: CancellationToken,
 }
@@ -93,6 +96,7 @@ struct PoolInner {
     http_routes: HashMap<String, (Uuid, Route)>,
     tcp_routes: HashMap<u16, (Uuid, Route)>,
     held: HashMap<Uuid, HeldSession>,
+    workspace_throttles: HashMap<Uuid, u64>,
 }
 
 /// Composable Yamux session pool shared by [`crate::Proxy`], [`crate::Tcp`], and private cloud layers.
@@ -249,27 +253,35 @@ impl<S: Store> Pool<S> {
 
         let handle = {
             let mut inner = self.inner.write().await;
-            let (meter, expires_at) = if let Some(held) = inner.held.remove(&session_id) {
+            let (meter, limiter, expires_at) = if let Some(held) = inner.held.remove(&session_id) {
                 held.expiry_cancel.cancel();
-                (held.meter, held.expires_at)
+                (held.meter, held.limiter, held.expires_at)
             } else if let Some(existing) = inner.sessions.remove(&session_id) {
                 existing.force_close.store(true, Ordering::Release);
                 existing.cancel.cancel();
-                (existing.meter, existing.expires_at)
+                (existing.meter, existing.limiter, existing.expires_at)
             } else {
                 let exp = grant
                     .limits
                     .max_session_seconds
                     .filter(|&s| s > 0)
                     .map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
-                (Arc::new(Meter::new()), exp)
+                let limiter = Arc::new(BandwidthLimiter::new(grant.limits.max_bytes_per_sec));
+                (Arc::new(Meter::new()), limiter, exp)
             };
+
+            if let Some(ws_id) = grant.workspace_id
+                && let Some(&ws_rate) = inner.workspace_throttles.get(&ws_id)
+            {
+                limiter.set_override(Some(ws_rate));
+            }
 
             let force_close = Arc::new(AtomicBool::new(false));
             let handle = SessionHandle {
                 conn_id,
                 grant: Arc::clone(&grant),
                 meter,
+                limiter,
                 cancel: cancel.clone(),
                 force_close,
                 expires_at,
@@ -462,6 +474,7 @@ impl<S: Store> Pool<S> {
                         hold_id,
                         grant: Arc::clone(&handle.grant),
                         meter: Arc::clone(&handle.meter),
+                        limiter: Arc::clone(&handle.limiter),
                         expires_at: handle.expires_at,
                         expiry_cancel: expiry_cancel.clone(),
                     },
@@ -612,6 +625,76 @@ impl<S: Store> Pool<S> {
     pub async fn disconnect_workspace(&self, workspace_id: Uuid) -> usize {
         self.disconnect_matching(|grant| grant.workspace_id == Some(workspace_id))
             .await
+    }
+
+    /// Applies or clears a runtime bandwidth throttle override (`bytes/sec`) for every active
+    /// and grace-held session belonging to `workspace_id`, and records it for newly connecting
+    /// sessions until cleared.
+    ///
+    /// Passing `None` or `Some(0)` clears the override and restores each session's base grant rate.
+    pub async fn throttle_workspace(
+        &self,
+        workspace_id: Uuid,
+        max_bytes_per_sec: Option<u64>,
+    ) -> usize {
+        let normalized = max_bytes_per_sec.filter(|&r| r > 0);
+        let mut inner = self.inner.write().await;
+        match normalized {
+            Some(rate) => {
+                inner.workspace_throttles.insert(workspace_id, rate);
+            }
+            None => {
+                inner.workspace_throttles.remove(&workspace_id);
+            }
+        }
+        let mut updated = 0usize;
+        for handle in inner.sessions.values() {
+            if handle.grant.workspace_id == Some(workspace_id) {
+                handle.limiter.set_override(normalized);
+                updated += 1;
+            }
+        }
+        for held in inner.held.values() {
+            if held.grant.workspace_id == Some(workspace_id) {
+                held.limiter.set_override(normalized);
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// Returns the currently active workspace throttle override (bytes/sec), if any.
+    pub async fn workspace_throttle(&self, workspace_id: Uuid) -> Option<u64> {
+        self.inner
+            .read()
+            .await
+            .workspace_throttles
+            .get(&workspace_id)
+            .copied()
+    }
+
+    /// Updates the base rate on every active and held session belonging to `workspace_id`
+    /// using `resolver` (used by cloud edge when `ReloadWorkspace` restores a session that
+    /// originally connected during grace throttling).
+    pub async fn restore_workspace_base_rates<F>(&self, workspace_id: Uuid, resolver: F)
+    where
+        F: Fn(&Grant) -> Option<u64>,
+    {
+        let inner = self.inner.read().await;
+        for handle in inner.sessions.values() {
+            if handle.grant.workspace_id == Some(workspace_id)
+                && let Some(rate) = resolver(&handle.grant)
+            {
+                handle.limiter.set_base_rate(Some(rate));
+            }
+        }
+        for held in inner.held.values() {
+            if held.grant.workspace_id == Some(workspace_id)
+                && let Some(rate) = resolver(&held.grant)
+            {
+                held.limiter.set_base_rate(Some(rate));
+            }
+        }
     }
 
     /// Force-disconnects every active or grace-held session whose [`Grant`] matches `predicate`.

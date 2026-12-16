@@ -11,9 +11,9 @@ import {
   PauseCircleIcon,
   PlayIcon,
   PlugsConnectedIcon,
+  PlusIcon,
   QrCodeIcon,
   ShieldIcon,
-  SlidersHorizontalIcon,
   StackIcon,
   StopCircleIcon,
   WarningCircleIcon,
@@ -267,8 +267,8 @@ export function HomePage({
         </div>
 
         <Button size="sm" variant="outline" onClick={() => onOpenDrawer(mode, target)}>
-          <SlidersHorizontalIcon size={14} />
-          Advanced Tunnel…
+          <PlusIcon size={14} />
+          New Tunnel
         </Button>
       </div>
 

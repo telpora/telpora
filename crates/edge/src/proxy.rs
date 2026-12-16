@@ -33,6 +33,7 @@ use crate::fallback::{Fallback, OfflineReason};
 use crate::policy;
 use crate::pool::{Pool, TunnelStream, server_yamux};
 use crate::store::Store;
+use crate::throttle::{BandwidthLimiter, MeteredIo, THROTTLE_CHUNK_BYTES};
 use crate::transport::{WsIo, read_control, write_control};
 
 /// Request extension allowing outer `tower::Layer`s (such as trusted proxy/WireGuard layers)
@@ -176,7 +177,17 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
                             return policy_denied_response(denied);
                         }
                         let len = bytes.len() as u64;
-                        (Body::from(bytes), len)
+                        let throttled = MeteredRequestBody {
+                            inner: Body::from(bytes),
+                            meter: Arc::clone(&binding.session.meter),
+                            limiter: Arc::clone(&binding.session.limiter),
+                            seen: 0,
+                            limit: None,
+                            meter_bytes: false,
+                            pending_data: None,
+                            sleep: None,
+                        };
+                        (Body::new(throttled), len)
                     }
                     Err(_) => {
                         return plain_response(
@@ -189,8 +200,12 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
                 let metered_in = MeteredRequestBody {
                     inner: body,
                     meter: Arc::clone(&binding.session.meter),
+                    limiter: Arc::clone(&binding.session.limiter),
                     seen: 0,
                     limit: max_payload_bytes,
+                    meter_bytes: true,
+                    pending_data: None,
+                    sleep: None,
                 };
                 (Body::new(metered_in), 0)
             };
@@ -270,6 +285,7 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
         if is_ws && upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
             let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
             let meter = Arc::clone(&binding.session.meter);
+            let limiter = Arc::clone(&binding.session.limiter);
             let cancel = binding.session.cancel.clone();
             if let Some(visitor_upgrade) = visitor_upgrade {
                 tokio::spawn(async move {
@@ -279,16 +295,11 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
                     let Ok(upstream_io) = upstream_upgrade.await else {
                         return;
                     };
-                    let mut v = TokioIo::new(visitor_io);
+                    let mut v = MeteredIo::new(TokioIo::new(visitor_io), meter, limiter, None);
                     let mut u = TokioIo::new(upstream_io);
                     tokio::select! {
                         () = cancel.cancelled() => {}
-                        res = tokio::io::copy_bidirectional(&mut v, &mut u) => {
-                            if let Ok((to_up, to_down)) = res {
-                                meter.add_in(to_up);
-                                meter.add_out(to_down);
-                            }
-                        }
+                        _ = tokio::io::copy_bidirectional(&mut v, &mut u) => {}
                     }
                 });
             }
@@ -300,6 +311,9 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
         let metered_body = MeteredBody {
             inner: incoming,
             meter: Arc::clone(&binding.session.meter),
+            limiter: Arc::clone(&binding.session.limiter),
+            pending_data: None,
+            sleep: None,
         };
         Response::from_parts(resp_parts, Body::new(metered_body))
     }
@@ -663,13 +677,17 @@ where
     }
 }
 
-/// Streams visitor request body chunks while enforcing optional `max_payload_bytes`
-/// and accounting exact `bytes_in`.
+/// Streams visitor request body chunks while enforcing optional `max_payload_bytes`,
+/// accounting exact `bytes_in`, and pacing via the session's [`BandwidthLimiter`].
 struct MeteredRequestBody {
     inner: Body,
     meter: Arc<crate::meter::Meter>,
+    limiter: Arc<BandwidthLimiter>,
     seen: u64,
     limit: Option<u64>,
+    meter_bytes: bool,
+    pending_data: Option<bytes::Bytes>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl hyper::body::Body for MeteredRequestBody {
@@ -680,11 +698,41 @@ impl hyper::body::Body for MeteredRequestBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(sleep) = self.sleep.as_mut() {
+            match sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => self.sleep = None,
+            }
+        }
+
+        if let Some(mut data) = self.pending_data.take() {
+            let chunk = if self.limiter.is_limited() && data.len() > THROTTLE_CHUNK_BYTES {
+                let c = data.split_to(THROTTLE_CHUNK_BYTES);
+                self.pending_data = Some(data);
+                c
+            } else {
+                data
+            };
+            let len = chunk.len() as u64;
+            if self.meter_bytes {
+                self.meter.add_in(len);
+            }
+            let wait = self.limiter.reserve(len);
+            if !wait.is_zero() {
+                self.sleep = Some(Box::pin(tokio::time::sleep(wait)));
+            }
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))));
+        }
+
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    let len = data.len() as u64;
-                    self.seen = self.seen.saturating_add(len);
+                if frame.is_data() {
+                    let mut data = match frame.into_data() {
+                        Ok(d) => d,
+                        Err(orig) => return Poll::Ready(Some(Ok(orig))),
+                    };
+                    let total_len = data.len() as u64;
+                    self.seen = self.seen.saturating_add(total_len);
                     if let Some(limit) = self.limit
                         && self.seen > limit
                     {
@@ -693,19 +741,42 @@ impl hyper::body::Body for MeteredRequestBody {
                             "request body exceeds limit",
                         )))));
                     }
-                    self.meter.add_in(len);
+                    if data.is_empty() {
+                        return Poll::Ready(Some(Ok(hyper::body::Frame::data(data))));
+                    }
+                    let chunk = if self.limiter.is_limited() && data.len() > THROTTLE_CHUNK_BYTES {
+                        let c = data.split_to(THROTTLE_CHUNK_BYTES);
+                        self.pending_data = Some(data);
+                        c
+                    } else {
+                        data
+                    };
+                    let len = chunk.len() as u64;
+                    if self.meter_bytes {
+                        self.meter.add_in(len);
+                    }
+                    let wait = self.limiter.reserve(len);
+                    if !wait.is_zero() {
+                        self.sleep = Some(Box::pin(tokio::time::sleep(wait)));
+                    }
+                    Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+                } else {
+                    Poll::Ready(Some(Ok(frame)))
                 }
-                Poll::Ready(Some(Ok(frame)))
             }
             other => other,
         }
     }
 }
 
-/// Streams Hyper response chunks zero-buffered while accounting exact `bytes_out`.
+/// Streams Hyper response chunks zero-buffered while accounting exact `bytes_out`
+/// and pacing via the session's [`BandwidthLimiter`].
 struct MeteredBody {
     inner: hyper::body::Incoming,
     meter: Arc<crate::meter::Meter>,
+    limiter: Arc<BandwidthLimiter>,
+    pending_data: Option<bytes::Bytes>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl hyper::body::Body for MeteredBody {
@@ -716,12 +787,57 @@ impl hyper::body::Body for MeteredBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(sleep) = self.sleep.as_mut() {
+            match sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => self.sleep = None,
+            }
+        }
+
+        if let Some(mut data) = self.pending_data.take() {
+            let chunk = if self.limiter.is_limited() && data.len() > THROTTLE_CHUNK_BYTES {
+                let c = data.split_to(THROTTLE_CHUNK_BYTES);
+                self.pending_data = Some(data);
+                c
+            } else {
+                data
+            };
+            let len = chunk.len() as u64;
+            self.meter.add_out(len);
+            let wait = self.limiter.reserve(len);
+            if !wait.is_zero() {
+                self.sleep = Some(Box::pin(tokio::time::sleep(wait)));
+            }
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))));
+        }
+
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    self.meter.add_out(data.len() as u64);
+                if frame.is_data() {
+                    let mut data = match frame.into_data() {
+                        Ok(d) => d,
+                        Err(orig) => return Poll::Ready(Some(Ok(orig))),
+                    };
+                    if data.is_empty() {
+                        return Poll::Ready(Some(Ok(hyper::body::Frame::data(data))));
+                    }
+                    let chunk = if self.limiter.is_limited() && data.len() > THROTTLE_CHUNK_BYTES {
+                        let c = data.split_to(THROTTLE_CHUNK_BYTES);
+                        self.pending_data = Some(data);
+                        c
+                    } else {
+                        data
+                    };
+                    let len = chunk.len() as u64;
+                    self.meter.add_out(len);
+                    let wait = self.limiter.reserve(len);
+                    if !wait.is_zero() {
+                        self.sleep = Some(Box::pin(tokio::time::sleep(wait)));
+                    }
+                    Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+                } else {
+                    Poll::Ready(Some(Ok(frame)))
                 }
-                Poll::Ready(Some(Ok(frame)))
             }
             other => other,
         }

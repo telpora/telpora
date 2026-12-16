@@ -1,26 +1,22 @@
 //! Raw TCP proxy over [`crate::Pool`] with pluggable [`TcpGuard`] (blocks SMTP ports by default).
 
-use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use telpora_protocol::{Route, StreamHeader, StreamKind};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::Error;
-use crate::meter::Meter;
 use crate::policy::check_ip_filter;
 use crate::pool::Pool;
 use crate::store::Store;
+use crate::throttle::MeteredIo;
 
 /// SMTP ports hard-blocked by default to prevent spam relay abuse (`D12`).
 pub const BLOCKED_SMTP_PORTS: &[u16] = &[25, 465, 587];
@@ -155,12 +151,10 @@ impl<S: Store, G: TcpGuard> Tcp<S, G> {
         binding.session.meter.inc_requests();
         let cancel = binding.session.cancel.clone();
         let meter = Arc::clone(&binding.session.meter);
+        let limiter = Arc::clone(&binding.session.limiter);
         let activity = Arc::new(AtomicU64::new(0));
-        let mut metered_visitor = MeteredTcpStream {
-            inner: visitor,
-            meter,
-            activity: Arc::clone(&activity),
-        };
+        let mut metered_visitor =
+            MeteredIo::new(visitor, meter, limiter, Some(Arc::clone(&activity)));
 
         let idle_watch = async move {
             let mut last_seen = 0u64;
@@ -188,58 +182,6 @@ impl<S: Store, G: TcpGuard> Tcp<S, G> {
             }
             _ = tokio::io::copy_bidirectional(&mut metered_visitor, &mut upstream) => {}
         }
-    }
-}
-
-/// Wraps a visitor `TcpStream` to meter `bytes_in` / `bytes_out` incrementally on every
-/// read/write so traffic accounting is never lost on TCP RST or session cancellation.
-struct MeteredTcpStream {
-    inner: TcpStream,
-    meter: Arc<Meter>,
-    activity: Arc<AtomicU64>,
-}
-
-impl AsyncRead for MeteredTcpStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &res {
-            let n = buf.filled().len().saturating_sub(before) as u64;
-            if n > 0 {
-                self.meter.add_in(n);
-                self.activity.fetch_add(n, Ordering::Relaxed);
-            }
-        }
-        res
-    }
-}
-
-impl AsyncWrite for MeteredTcpStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = &res
-            && *n > 0
-        {
-            self.meter.add_out(*n as u64);
-            self.activity.fetch_add(*n as u64, Ordering::Relaxed);
-        }
-        res
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
