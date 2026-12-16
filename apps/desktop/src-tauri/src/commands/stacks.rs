@@ -71,7 +71,10 @@ fn validate_stack_toml_path(raw: &str) -> Result<PathBuf, String> {
         }
     }
 
-    let normalized = resolved.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let normalized = resolved
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     for blocked in [
         "/.ssh/",
         "/.gnupg/",
