@@ -286,7 +286,7 @@ jobs:
           ./scripts/build-sidecar.sh release
 
       - name: Load release secrets from Bitwarden
-        uses: bitwarden/sm-action@v3
+        uses: bitwarden/sm-action@v3.0.1
         with:
           access_token: ${{ secrets.BWS_RELEASE_TOKEN }}
           secrets: |
@@ -550,7 +550,7 @@ jobs:
           fi
 
       - name: Load Homebrew tap token from Bitwarden
-        uses: bitwarden/sm-action@v3
+        uses: bitwarden/sm-action@v3.0.1
         with:
           access_token: ${{ secrets.BWS_RELEASE_TOKEN }}
           secrets: |
