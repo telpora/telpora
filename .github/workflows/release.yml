@@ -285,10 +285,17 @@ jobs:
           pnpm install --frozen-lockfile
           ./scripts/build-sidecar.sh release
 
+      - name: Load release secrets from Bitwarden
+        uses: bitwarden/sm-action@v3
+        with:
+          access_token: ${{ secrets.BWS_RELEASE_TOKEN }}
+          secrets: |
+            fb5bd192-1510-47d8-b7be-b52500741ed6 > TAURI_SIGNING_PRIVATE_KEY
+
       - name: Prepare Tauri release config override
         shell: bash
         env:
-          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_UPDATER_KEY: ${{ env.TAURI_SIGNING_PRIVATE_KEY != '' }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           IS_WINDOWS: ${{ runner.os == 'Windows' }}
         run: |
@@ -341,7 +348,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELPORA_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
@@ -542,9 +549,16 @@ jobs:
             echo "::warning::TELPORA_UPDATE_SIGNING_KEY is not set; SHA256SUMS.txt.sig was not generated."
           fi
 
+      - name: Load Homebrew tap token from Bitwarden
+        uses: bitwarden/sm-action@v3
+        with:
+          access_token: ${{ secrets.BWS_RELEASE_TOKEN }}
+          secrets: |
+            bcb806ae-4d76-4be2-9e07-b52500749644 > HOMEBREW_TAP_TOKEN
+
       - name: Update telpora/homebrew-tap (CLI Formula + Desktop Cask)
         env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_TOKEN: ${{ env.HOMEBREW_TAP_TOKEN }}
           HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
