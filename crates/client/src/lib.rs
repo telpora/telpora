@@ -17,6 +17,8 @@ pub mod oauth;
 pub mod profile;
 pub mod stacks;
 pub mod static_server;
+pub mod targets;
+pub mod toml_lint;
 pub mod tunnel;
 pub mod updater;
 

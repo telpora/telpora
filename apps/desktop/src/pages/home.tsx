@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   ActivityIcon,
   ArrowRightIcon,
@@ -31,6 +31,7 @@ import type {
   PausedRequest,
   ProfileSnapshot,
   SavedStack,
+  SavedTarget,
   TrafficStats,
 } from "@telpora/shared";
 import {
@@ -61,12 +62,7 @@ import {
 import { formatDuration, formatUnixMs } from "../lib/format";
 import { ipc, openExternalUrl, pickFolderDialog } from "../lib/ipc";
 import { isWindows } from "../lib/platform";
-import {
-  loadRecentFolders,
-  recordRecentFolder,
-  subscribeRecentFolders,
-  type RecentStaticFolder,
-} from "../lib/recent-folders";
+import { matchesServiceTunnel } from "../lib/services";
 
 export interface HomePageProps {
   snapshot: ProfileSnapshot | null;
@@ -76,6 +72,7 @@ export interface HomePageProps {
   tunnels: ManagedTunnel[];
   entries: CapturedExchange[];
   services: DiscoveredService[];
+  savedTargets: SavedTarget[];
   savedStacks: SavedStack[];
   stats: TrafficStats | null;
   pausedRequests: PausedRequest[];
@@ -104,6 +101,7 @@ export function HomePage({
   tunnels,
   entries,
   services,
+  savedTargets = [],
   savedStacks,
   stats,
   pausedRequests,
@@ -125,15 +123,13 @@ export function HomePage({
   const [mode, setMode] = useState<"http" | "static" | "tcp">("http");
   const [target, setTarget] = useState("3000");
   const [starting, setStarting] = useState(false);
-  const [sharingFolderPath, setSharingFolderPath] = useState<string | null>(null);
+  const [sharingFolderId, setSharingFolderId] = useState<string | null>(null);
   const [busyStackId, setBusyStackId] = useState<string | null>(null);
-  const [recentFolders, setRecentFolders] = useState<RecentStaticFolder[]>(() =>
-    loadRecentFolders(),
-  );
 
-  useEffect(() => {
-    return subscribeRecentFolders(() => setRecentFolders(loadRecentFolders()));
-  }, []);
+  const savedStaticFolders = useMemo(
+    () => savedTargets.filter((t) => t.kind === "static"),
+    [savedTargets],
+  );
 
   const isOffline = snapshot?.auth_state === "offline";
   const has5xx = (stats?.errors_5xx ?? 0) > 0;
@@ -158,15 +154,7 @@ export function HomePage({
 
   const exposedServiceCount = useMemo(
     () =>
-      services.filter((svc) =>
-        tunnels.some(
-          (t) =>
-            (svc.port != null &&
-              (t.local_target.endsWith(`:${svc.port}`) ||
-                t.local_target === String(svc.port))) ||
-            t.local_target === svc.target_url,
-        ),
-      ).length,
+      services.filter((svc) => tunnels.some((t) => matchesServiceTunnel(svc, t))).length,
     [services, tunnels],
   );
 
@@ -186,12 +174,15 @@ export function HomePage({
     try {
       let tunnel: ManagedTunnel;
       if (mode === "tcp") {
-        tunnel = await ipc.startTcpTunnel({ target: clean });
+        tunnel = await ipc.startTcpTunnel({ target: clean, apply_saved: true });
       } else if (mode === "static") {
-        tunnel = await ipc.startStaticFolderTunnel({ folder_path: clean, spa: true });
-        setRecentFolders(recordRecentFolder(clean, { spa: true }));
+        tunnel = await ipc.startStaticFolderTunnel({
+          folder_path: clean,
+          spa: true,
+          save_target: true,
+        });
       } else {
-        tunnel = await ipc.startHttpTunnel({ target: clean });
+        tunnel = await ipc.startHttpTunnel({ target: clean, apply_saved: true });
       }
       toast.success(`Exposed ${tunnel.public_urls[0] ?? tunnel.name}`);
       onTunnelStarted(tunnel);
@@ -209,28 +200,18 @@ export function HomePage({
     setTarget(folder);
   };
 
-  const handleQuickShareFolder = async (folder: RecentStaticFolder) => {
-    setSharingFolderPath(folder.path);
+  const handleQuickShareFolder = async (folder: SavedTarget) => {
+    setSharingFolderId(folder.id);
     try {
-      const tunnel = await ipc.startStaticFolderTunnel({
-        folder_path: folder.path,
-        name: folder.name,
-        spa: folder.spa,
-        dir_listing: folder.dirListing,
-      });
-      setRecentFolders(
-        recordRecentFolder(folder.path, {
-          name: folder.name,
-          spa: folder.spa,
-          dirListing: folder.dirListing,
-        }),
-      );
-      toast.success(`Shared ${folder.name} → ${tunnel.public_urls[0] ?? ""}`);
+      const tunnel = await ipc.startSavedTarget(folder.id);
+      const label =
+        folder.name || folder.target.split(/[\\/]/).filter(Boolean).pop() || folder.target;
+      toast.success(`Shared ${label} → ${tunnel.public_urls[0] ?? ""}`);
       onTunnelStarted(tunnel);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSharingFolderPath(null);
+      setSharingFolderId(null);
     }
   };
 
@@ -331,8 +312,8 @@ export function HomePage({
           value={services.length}
           hint={
             services.length > 0
-              ? `${exposedServiceCount} exposed · ${recentFolders.length} saved folders`
-              : `${recentFolders.length} saved static folder${recentFolders.length === 1 ? "" : "s"}`
+              ? `${exposedServiceCount} exposed · ${savedStaticFolders.length} saved folders`
+              : `${savedStaticFolders.length} saved static folder${savedStaticFolders.length === 1 ? "" : "s"}`
           }
           icon={<CpuIcon size={18} weight="duotone" />}
         />
@@ -414,7 +395,7 @@ export function HomePage({
             </OverviewCard>
 
             {/* Saved Static Folders & Stacks Quick Launcher */}
-            {recentFolders.length > 0 || savedStacks.length > 0 ? (
+            {savedStaticFolders.length > 0 || savedStacks.length > 0 ? (
               <SectionCard
                 flush
                 icon={<FolderOpenIcon weight="duotone" />}
@@ -425,7 +406,7 @@ export function HomePage({
                     size="xs"
                     variant="ghost"
                     onClick={() =>
-                      recentFolders.length > 0
+                      savedStaticFolders.length > 0
                         ? onOpenTunnelsTab("folders")
                         : onOpenStacks()
                     }
@@ -436,17 +417,23 @@ export function HomePage({
                 }
               >
                 <ResourceList contained={false}>
-                  {recentFolders.slice(0, 3).map((folder) => {
+                  {savedStaticFolders.slice(0, 3).map((folder) => {
                     const liveTunnel = tunnels.find(
-                      (t) => t.kind === "static_folder" && t.local_target === folder.path,
+                      (t) =>
+                        t.kind === "static_folder" &&
+                        (t.saved_target_id === folder.id || t.local_target === folder.target),
                     );
+                    const label =
+                      folder.name ||
+                      folder.target.split(/[\\/]/).filter(Boolean).pop() ||
+                      folder.target;
                     return (
                       <ResourceRow
-                        key={folder.path}
+                        key={folder.id}
                         leading={<FolderOpenIcon size={15} weight="duotone" />}
-                        title={<span className="truncate text-xs">{folder.name}</span>}
+                        title={<span className="truncate text-xs">{label}</span>}
                         subtitle={
-                          <span className="truncate font-mono text-[11px]">{folder.path}</span>
+                          <span className="truncate font-mono text-[11px]">{folder.target}</span>
                         }
                         actions={
                           liveTunnel ? (
@@ -463,10 +450,10 @@ export function HomePage({
                             <Button
                               size="xs"
                               variant="outline"
-                              disabled={sharingFolderPath === folder.path}
+                              disabled={sharingFolderId === folder.id}
                               onClick={() => void handleQuickShareFolder(folder)}
                             >
-                              {sharingFolderPath === folder.path ? "…" : "Share"}
+                              {sharingFolderId === folder.id ? "…" : "Share"}
                             </Button>
                           )
                         }

@@ -9,6 +9,7 @@ use crate::api_client::WorkspaceSummary;
 use crate::inspector::InspectorEvent;
 use crate::inspector::breakpoints::BreakpointResolution;
 use crate::stacks::PresetScope;
+use crate::targets::{SavedTargetPolicy, TargetKind, TargetSecretUpdates};
 use crate::tunnel::manager::{ManagedTunnelSnapshot, TunnelManagerEvent};
 
 /// Authentication header verified in constant time on every `telporad` IPC request & WebSocket.
@@ -27,6 +28,10 @@ pub struct DaemonMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspector_url: Option<String>,
     pub auth_token: String,
+    /// Dedicated restricted daemon IPC token for Local MCP (`telpora mcp`).
+    /// `telporad` derives `TunnelOrigin::Mcp` strictly from this token (never trusting request body `origin`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mcp_auth_token: String,
 }
 
 /// Live health snapshot returned by `GET /v1/health`.
@@ -53,6 +58,7 @@ pub enum DaemonEvent {
     RulesChanged,
     StacksChanged,
     PresetsChanged,
+    TargetsChanged,
     Shutdown,
 }
 
@@ -337,4 +343,64 @@ pub struct ListPresetsQuery {
 pub struct StackEnvResponse {
     pub env: String,
     pub running: bool,
+}
+
+/// Query parameters for listing saved targets (`GET /v1/targets`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListTargetsQuery {
+    #[serde(default)]
+    pub kind: Option<TargetKind>,
+}
+
+/// Request payload to create or update a persistent [`SavedTarget`] (`POST /v1/targets`).
+/// Scope `(profile, workspace_id)` is always derived server-side from the active profile store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveTargetRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub kind: TargetKind,
+    pub target: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub subdomain: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+    #[serde(default)]
+    pub host_header: Option<String>,
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default)]
+    pub request_headers: Vec<String>,
+    #[serde(default)]
+    pub response_headers: Vec<String>,
+    #[serde(default)]
+    pub prevent_cors: bool,
+    #[serde(default)]
+    pub no_vite: bool,
+    #[serde(default)]
+    pub no_inbox_replay: bool,
+    #[serde(default)]
+    pub spa: bool,
+    #[serde(default)]
+    pub dir_listing: bool,
+    #[serde(default)]
+    pub policy: SavedTargetPolicy,
+    #[serde(default)]
+    pub secret_updates: TargetSecretUpdates,
+}
+
+/// Request payload for starting a persisted [`SavedTarget`] (`POST /v1/targets/{id}/start`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartSavedTargetRequest {
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub edge_url: Option<String>,
 }

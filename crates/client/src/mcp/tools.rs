@@ -151,7 +151,7 @@ pub fn list_tools(read_only: bool) -> Value {
         ),
         tool_def(
             "services_discover",
-            "Discover running local dev servers on 127.0.0.1, Laravel Herd/Valet sites, and Docker Compose ports.",
+            "Discover running local dev servers on 127.0.0.1, local dev environment sites (Lerd, Yerd, Herd, Valet, Flock, DDEV, Lando, LocalWP, DevKinsta, ServBay, Laragon, FlyEnv, MAMP, XAMPP, Homebrew), and Docker/Podman Compose ports.",
             json!({ "type": "object", "properties": {} }),
             ro,
         ),

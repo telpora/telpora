@@ -187,6 +187,10 @@ pub fn run() {
             commands::tunnels::stop_all_tunnels,
             commands::tunnels::discover_local_services,
             commands::tunnels::render_tunnel_qr,
+            commands::tunnels::list_saved_targets,
+            commands::tunnels::save_target,
+            commands::tunnels::delete_saved_target,
+            commands::tunnels::start_saved_target,
             // Inspector, Breakpoints, Mocks
             commands::inspector::list_inspector_entries,
             commands::inspector::get_inspector_entry,
@@ -213,6 +217,7 @@ pub fn run() {
             commands::inspector::delete_mock_rule,
             // Stacks & Presets (D20)
             commands::stacks::parse_stack_toml,
+            commands::stacks::validate_toml,
             commands::stacks::format_stack_toml,
             commands::stacks::load_stack_file,
             commands::stacks::save_stack_file,
@@ -641,6 +646,9 @@ fn spawn_daemon_event_bridge(app: AppHandle) {
                     }
                     DaemonEvent::PresetsChanged => {
                         let _ = app.emit("presets://updated", true);
+                    }
+                    DaemonEvent::TargetsChanged => {
+                        let _ = app.emit("targets://updated", true);
                     }
                     DaemonEvent::Shutdown => {
                         state.clear_cached_daemon().await;

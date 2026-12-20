@@ -92,7 +92,7 @@ pub struct TunnelHeadersConfig {
 }
 
 /// Edge security policies configurable per tunnel in `telpora.toml` or CLI flags.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelPolicyConfig {
     #[serde(default)]
     pub allow_cidrs: Vec<String>,
@@ -112,6 +112,31 @@ pub struct TunnelPolicyConfig {
     pub rate_limit_rpm: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_payload_bytes: Option<u64>,
+}
+
+impl std::fmt::Debug for TunnelPolicyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelPolicyConfig")
+            .field("allow_cidrs", &self.allow_cidrs)
+            .field("deny_cidrs", &self.deny_cidrs)
+            .field("allow_presets", &self.allow_presets)
+            .field(
+                "basic_auth",
+                &self.basic_auth.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("email_auth", &self.email_auth)
+            .field(
+                "verify_webhook",
+                &self.verify_webhook.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("rate_limit_rpm", &self.rate_limit_rpm)
+            .field("max_payload_bytes", &self.max_payload_bytes)
+            .finish()
+    }
 }
 
 impl TunnelPolicyConfig {
@@ -251,51 +276,7 @@ impl ProjectConfig {
         let cfg: Self = toml::from_str(raw).map_err(|e| format!("invalid telpora.toml: {e}"))?;
         cfg.validate_structure()?;
         for (key, t) in &cfg.tunnels {
-            if let Some(val) = t
-                .policy
-                .bearer_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && !is_env_placeholder(val)
-            {
-                return Err(format!(
-                    "tunnels.{key}.policy.bearer_token contains a plaintext secret; presets must use ${{ENV_VAR}} placeholders"
-                ));
-            }
-            if let Some(val) = t
-                .policy
-                .basic_auth
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let ok = is_env_placeholder(val)
-                    || val
-                        .split_once(':')
-                        .is_some_and(|(u, p)| !u.trim().is_empty() && is_env_placeholder(p.trim()));
-                if !ok {
-                    return Err(format!(
-                        "tunnels.{key}.policy.basic_auth contains a plaintext secret; presets must use user:${{ENV_VAR}} placeholders"
-                    ));
-                }
-            }
-            if let Some(val) = t
-                .policy
-                .verify_webhook
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let ok = val.split_once(':').is_some_and(|(prov, sec)| {
-                    !prov.trim().is_empty() && is_env_placeholder(sec.trim())
-                });
-                if !ok {
-                    return Err(format!(
-                        "tunnels.{key}.policy.verify_webhook contains a plaintext secret; presets must use provider:${{ENV_VAR}} placeholders"
-                    ));
-                }
-            }
+            validate_policy_fields(&t.policy, Some(key), true)?;
         }
         Ok(cfg)
     }
@@ -337,14 +318,48 @@ impl ProjectConfig {
     /// Validates all tunnel entries in this project configuration.
     pub fn validate(&self) -> Result<(), String> {
         self.validate_structure()?;
-        for t in self.tunnels.values() {
+        for (key, t) in &self.tunnels {
+            validate_policy_fields(&t.policy, Some(key), false)?;
             let _ = t.policy.to_public_policy()?;
         }
         Ok(())
     }
 }
 
-fn is_env_placeholder(raw: &str) -> bool {
+/// Validates an IPv4/IPv6 CIDR or bare IP address, matching `telpora-edge` policy evaluation.
+pub fn validate_cidr(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("CIDR/IP entry must not be empty".to_owned());
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip: std::net::IpAddr = ip_part
+            .parse()
+            .map_err(|_| format!("invalid IP address in CIDR '{trimmed}'"))?;
+        let prefix: u8 = prefix_part
+            .parse()
+            .map_err(|_| format!("invalid CIDR prefix length in '{trimmed}'"))?;
+        let max_prefix = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(format!(
+                "CIDR prefix '/{prefix}' exceeds maximum '/{max_prefix}' for '{trimmed}'"
+            ));
+        }
+        Ok(())
+    } else {
+        trimmed
+            .parse::<std::net::IpAddr>()
+            .map(|_| ())
+            .map_err(|_| format!("invalid IP or CIDR '{trimmed}' (expected e.g. '203.0.113.0/24')"))
+    }
+}
+
+/// Returns `true` iff the entire value is a strict `${ENV_VAR}` placeholder (`[A-Z0-9_]+`).
+#[must_use]
+pub fn is_env_placeholder(raw: &str) -> bool {
     let Some(inner) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) else {
         return false;
     };
@@ -352,4 +367,132 @@ fn is_env_placeholder(raw: &str) -> bool {
         && inner
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Validates `basic_auth` (`username:password`, or `user:${ENV_VAR}` / `${ENV_VAR}` in preset mode).
+/// Returns `Ok(Some(warning))` when a stack `telpora.toml` embeds a plaintext password.
+pub fn validate_basic_auth_value(
+    raw: &str,
+    preset_mode: bool,
+) -> Result<Option<&'static str>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if is_env_placeholder(trimmed) {
+        return Ok(None);
+    }
+    let (user, pass) = trimmed
+        .split_once(':')
+        .ok_or_else(|| "basic_auth must use 'username:password' format".to_owned())?;
+    if user.trim().is_empty() || pass.is_empty() {
+        return Err("basic_auth username and password must not be empty".to_owned());
+    }
+    if is_env_placeholder(pass.trim()) {
+        return Ok(None);
+    }
+    if preset_mode {
+        return Err(
+            "basic_auth contains a plaintext secret; presets must use user:${ENV_VAR} or ${ENV_VAR} placeholders"
+                .to_owned(),
+        );
+    }
+    Ok(Some(
+        "basic_auth contains a plaintext password; consider using user:${ENV_VAR} if this file is committed to git",
+    ))
+}
+
+/// Validates `bearer_token` (strict `${ENV_VAR}` in preset mode; warns on plaintext in stack mode).
+pub fn validate_bearer_token_value(
+    raw: &str,
+    preset_mode: bool,
+) -> Result<Option<&'static str>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if is_env_placeholder(trimmed) {
+        return Ok(None);
+    }
+    if preset_mode {
+        return Err(
+            "bearer_token contains a plaintext secret; presets must use ${ENV_VAR} placeholders"
+                .to_owned(),
+        );
+    }
+    Ok(Some(
+        "bearer_token contains a plaintext secret; consider using ${ENV_VAR} if this file is committed to git",
+    ))
+}
+
+/// Validates `verify_webhook` (`<provider>:<secret>`, or `<provider>:${ENV_VAR}` in preset mode).
+pub fn validate_verify_webhook_value(
+    raw: &str,
+    preset_mode: bool,
+) -> Result<Option<&'static str>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let (prov, sec) = trimmed
+        .split_once(':')
+        .ok_or_else(|| "verify_webhook must use '<provider>:<secret>' format".to_owned())?;
+    if prov.trim().is_empty() {
+        return Err("verify_webhook provider/header must not be empty".to_owned());
+    }
+    if sec.trim().is_empty() {
+        return Err("verify_webhook secret must not be empty".to_owned());
+    }
+    if is_env_placeholder(sec.trim()) {
+        return Ok(None);
+    }
+    if preset_mode {
+        return Err(
+            "verify_webhook contains a plaintext secret; presets must use provider:${ENV_VAR} placeholders"
+                .to_owned(),
+        );
+    }
+    Ok(Some(
+        "verify_webhook contains a plaintext secret; consider using provider:${ENV_VAR} if this file is committed to git",
+    ))
+}
+
+/// Shared policy validator used by both runtime `ProjectConfig` loading and `toml_lint`.
+pub fn validate_policy_fields(
+    policy: &TunnelPolicyConfig,
+    tunnel_key: Option<&str>,
+    preset_mode: bool,
+) -> Result<(), String> {
+    let prefix = tunnel_key
+        .map(|k| format!("tunnels.{k}.policy."))
+        .unwrap_or_default();
+    for cidr in &policy.allow_cidrs {
+        validate_cidr(cidr).map_err(|e| format!("{prefix}allow_cidrs: {e}"))?;
+    }
+    for cidr in &policy.deny_cidrs {
+        validate_cidr(cidr).map_err(|e| format!("{prefix}deny_cidrs: {e}"))?;
+    }
+    if let Some(rpm) = policy.rate_limit_rpm
+        && rpm == 0
+    {
+        return Err(format!("{prefix}rate_limit_rpm must be >= 1"));
+    }
+    if let Some(max_bytes) = policy.max_payload_bytes
+        && max_bytes == 0
+    {
+        return Err(format!("{prefix}max_payload_bytes must be >= 1"));
+    }
+    if let Some(raw) = policy.basic_auth.as_deref() {
+        validate_basic_auth_value(raw, preset_mode)
+            .map_err(|e| format!("{prefix}basic_auth: {e}"))?;
+    }
+    if let Some(raw) = policy.bearer_token.as_deref() {
+        validate_bearer_token_value(raw, preset_mode)
+            .map_err(|e| format!("{prefix}bearer_token: {e}"))?;
+    }
+    if let Some(raw) = policy.verify_webhook.as_deref() {
+        validate_verify_webhook_value(raw, preset_mode)
+            .map_err(|e| format!("{prefix}verify_webhook: {e}"))?;
+    }
+    Ok(())
 }

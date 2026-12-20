@@ -73,6 +73,7 @@ export interface ManagedTunnel {
   last_error?: string | null;
   path_routes: string[];
   stack_id?: string | null;
+  saved_target_id?: string | null;
 }
 
 export interface DaemonHealth {
@@ -336,6 +337,13 @@ export interface DiscoveredService {
   target_url: string;
   port?: number | null;
   hint?: string | null;
+  path?: string | null;
+  tls?: boolean | null;
+  paused?: boolean | null;
+  framework?: string | null;
+  favicon?: string | null;
+  target_key?: string | null;
+  saved_target?: SavedTarget | null;
 }
 
 export interface McpPortOverride {
@@ -488,4 +496,99 @@ export interface DetectedStack {
 export interface StackEnvResponse {
   env: string;
   running: boolean;
+}
+
+export type TargetKind = "http" | "static" | "tcp";
+
+export interface SavedSecretFlags {
+  has_basic_auth: boolean;
+  basic_auth_username?: string | null;
+  has_bearer_token: boolean;
+  has_verify_webhook: boolean;
+  verify_webhook_provider?: string | null;
+}
+
+export interface SavedTargetPolicy {
+  allow_cidrs: string[];
+  deny_cidrs: string[];
+  allow_presets: string[];
+  email_auth: string[];
+  rate_limit_rpm?: number | null;
+  max_payload_bytes?: number | null;
+}
+
+export interface SavedTarget {
+  id: string;
+  profile: string;
+  workspace_id?: string | null;
+  kind: TargetKind;
+  target_key: string;
+  target: string;
+  source?: string | null;
+  name?: string | null;
+  subdomain?: string | null;
+  domain?: string | null;
+  region?: string | null;
+  remote_port?: number | null;
+  host_header?: string | null;
+  routes: string[];
+  request_headers: string[];
+  response_headers: string[];
+  prevent_cors: boolean;
+  no_vite: boolean;
+  no_inbox_replay: boolean;
+  spa: boolean;
+  dir_listing: boolean;
+  policy: SavedTargetPolicy;
+  secrets: SavedSecretFlags;
+  updated_at_ms: number;
+  last_used_at_ms?: number | null;
+}
+
+export type SecretUpdate =
+  | { op: "keep" }
+  | { op: "set"; value: string }
+  | { op: "clear" };
+
+export interface TargetSecretUpdates {
+  basic_auth?: SecretUpdate;
+  bearer_token?: SecretUpdate;
+  verify_webhook?: SecretUpdate;
+}
+
+export interface SaveTargetInput {
+  id?: string | null;
+  kind: TargetKind;
+  target: string;
+  source?: string | null;
+  name?: string | null;
+  subdomain?: string | null;
+  domain?: string | null;
+  region?: string | null;
+  remote_port?: number | null;
+  host_header?: string | null;
+  routes?: string[];
+  request_headers?: string[];
+  response_headers?: string[];
+  prevent_cors?: boolean;
+  no_vite?: boolean;
+  no_inbox_replay?: boolean;
+  spa?: boolean;
+  dir_listing?: boolean;
+  policy?: Partial<SavedTargetPolicy>;
+  secret_updates?: TargetSecretUpdates;
+}
+
+export type TomlSchemaKind = "stack" | "preset" | "decoder";
+
+export type TomlSeverity = "error" | "warning" | "info";
+
+export interface TomlDiagnostic {
+  from: number;
+  to: number;
+  line: number;
+  column: number;
+  severity: TomlSeverity;
+  message: string;
+  hint?: string | null;
 }

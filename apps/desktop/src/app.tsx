@@ -30,6 +30,7 @@ import type {
   ProfileRecord,
   ProfileSnapshot,
   SavedStack,
+  SavedTarget,
   StackPresetRecord,
   TrafficStats,
 } from "@telpora/shared";
@@ -194,6 +195,7 @@ export function App() {
   const [cliStatus, setCliStatus] = useState<CliInstallStatus | null>(null);
   const [aiConfig, setAiConfig] = useState<AiCopilotConfig | null>(null);
   const [prefs, setPrefs] = useState<DesktopPrefs | null>(null);
+  const [savedTargets, setSavedTargets] = useState<SavedTarget[]>([]);
   const [savedStacks, setSavedStacks] = useState<SavedStack[]>([]);
   const [presets, setPresets] = useState<StackPresetRecord[]>([]);
   const [generatedDecoderToml, setGeneratedDecoderToml] = useState<string | null>(null);
@@ -205,6 +207,10 @@ export function App() {
     open: boolean;
     mode: "http" | "static" | "tcp";
     target: string;
+    source?: string | null;
+    savedTarget?: SavedTarget | null;
+    defaultRemember?: boolean;
+    isRunning?: boolean;
   }>({ open: false, mode: "http", target: "3000" });
   const [qrModal, setQrModal] = useState<{
     url: string;
@@ -216,7 +222,7 @@ export function App() {
   const hydrate = useCallback(async () => {
     try {
       await ipc.ensureDaemonRunning().catch(() => null);
-      const [h, profs, act, tuns, ents, st, pScopes, bps, pReqs, mks, svcs, cli, ai, pr, stks, prs] =
+      const [h, profs, act, tuns, ents, st, pScopes, bps, pReqs, mks, svcs, cli, ai, pr, tgts, stks, prs] =
         await Promise.all([
           ipc.getDaemonHealth().catch(() => null),
           ipc.listProfiles().catch(() => []),
@@ -232,6 +238,7 @@ export function App() {
           ipc.getCliInstallStatus().catch(() => null),
           ipc.getAiCopilotConfig().catch(() => null),
           ipc.getDesktopPrefs().catch(() => null),
+          ipc.listSavedTargets().catch(() => []),
           ipc.listSavedStacks().catch(() => []),
           ipc.listPresets(null, false).catch(() => []),
         ]);
@@ -257,6 +264,7 @@ export function App() {
         setThemePref(pref);
         setTheme(applyDomTheme(pref));
       }
+      setSavedTargets(tgts);
       setSavedStacks(stks);
       setPresets(prs);
     } finally {
@@ -275,6 +283,12 @@ export function App() {
 
   // Zero-polling Tauri push event subscriptions
   useEffect(() => {
+    // Clean-slate drop of legacy localStorage recent static folders (ADR D28)
+    try {
+      window.localStorage.removeItem("telpora:recent-static-folders");
+    } catch {
+      // ignore storage errors in restricted webviews
+    }
     void hydrate();
 
     const unsubs: Array<() => void> = [];
@@ -317,7 +331,16 @@ export function App() {
       void Promise.all([
         ipc.listProfiles().then(setProfiles),
         ipc.getActiveProfile().then(setActiveSnapshot).catch(() => setActiveSnapshot(null)),
+        ipc.listSavedTargets().then(setSavedTargets).catch(() => {}),
+        ipc.discoverLocalServices().then(setServices).catch(() => {}),
       ]).catch(() => {});
+    }).then((u) => unsubs.push(u));
+
+    void listenEvent<void>("targets://updated", () => {
+      void Promise.all([
+        ipc.listSavedTargets().then(setSavedTargets).catch(() => {}),
+        ipc.discoverLocalServices().then(setServices).catch(() => {}),
+      ]);
     }).then((u) => unsubs.push(u));
 
     void listenEvent<void>("daemon://rules-changed", refreshRules).then((u) => unsubs.push(u));
@@ -979,13 +1002,22 @@ export function App() {
                 tunnels={tunnels}
                 entries={entries}
                 services={services}
+                savedTargets={savedTargets}
                 savedStacks={savedStacks}
                 stats={stats}
                 pausedRequests={pausedRequests}
                 breakpoints={breakpoints}
                 mocks={mocks}
                 onOpenDrawer={(mode, target) =>
-                  setDrawer({ open: true, mode, target: target ?? "3000" })
+                  setDrawer({
+                    open: true,
+                    mode,
+                    target: target ?? "3000",
+                    source: null,
+                    savedTarget: null,
+                    defaultRemember: false,
+                    isRunning: false,
+                  })
                 }
                 onSelectTunnel={(tunnelId) =>
                   navigate({ view: "tunnels", tunnelsTab: "active", tunnelId })
@@ -1023,6 +1055,7 @@ export function App() {
             tunnels={tunnels}
             entries={entries}
             services={services}
+            savedTargets={savedTargets}
             selectedTunnelId={current.tunnelId}
             initialTab={current.tunnelsTab ?? "active"}
             onSelectTunnel={(id) => {
@@ -1030,11 +1063,15 @@ export function App() {
                 prev.map((item, idx) => (idx === historyIdx ? { ...item, tunnelId: id } : item)),
               );
             }}
-            onNewTunnel={(mode, target) =>
+            onNewTunnel={(mode, target, options) =>
               setDrawer({
                 open: true,
                 mode: mode ?? "http",
                 target: target ?? (mode === "tcp" ? "5432" : mode === "static" ? "" : "3000"),
+                source: options?.source ?? null,
+                savedTarget: options?.savedTarget ?? null,
+                defaultRemember: options?.defaultRemember ?? false,
+                isRunning: options?.isRunning ?? false,
               })
             }
             onRefreshServices={() => {
@@ -1156,11 +1193,21 @@ export function App() {
         onOpenChange={(open) => setDrawer((prev) => ({ ...prev, open }))}
         initialMode={drawer.mode}
         initialTarget={drawer.target}
+        initialSource={drawer.source ?? null}
+        savedTarget={drawer.savedTarget ?? null}
+        defaultRemember={drawer.defaultRemember ?? false}
+        isRunning={drawer.isRunning ?? false}
         edition={edition}
         activeProfileName={activeSnapshot?.profile.name ?? null}
         onStarted={(t) => {
           void ipc.listTunnels().then(setTunnels).catch(() => {});
+          void ipc.listSavedTargets().then(setSavedTargets).catch(() => {});
+          void ipc.discoverLocalServices().then(setServices).catch(() => {});
           navigate({ view: "tunnels", tunnelId: t.id });
+        }}
+        onTargetChanged={() => {
+          void ipc.listSavedTargets().then(setSavedTargets).catch(() => {});
+          void ipc.discoverLocalServices().then(setServices).catch(() => {});
         }}
       />
 
@@ -1194,9 +1241,9 @@ export function App() {
         }
       >
         {qrModal ? (
-          <div className="flex justify-center py-4">
+          <div className="flex justify-center py-2">
             <div
-              className="size-52 rounded-2xl bg-white p-3.5 shadow-xs"
+              className="flex size-56 items-center justify-center overflow-hidden rounded-2xl bg-white p-[13px] shadow-xs [&>svg]:block [&>svg]:size-full"
               dangerouslySetInnerHTML={{ __html: qrModal.svg }}
             />
           </div>

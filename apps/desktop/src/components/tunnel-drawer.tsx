@@ -4,12 +4,21 @@ import {
   GlobeIcon,
   PlugsConnectedIcon,
   ShieldIcon,
+  TrashIcon,
 } from "@phosphor-icons/react";
-import type { Edition, ManagedTunnel, RegionInfo } from "@telpora/shared";
+import type {
+  Edition,
+  ManagedTunnel,
+  RegionInfo,
+  SavedTarget,
+  TargetSecretUpdates,
+} from "@telpora/shared";
 import {
+  AlertBanner,
   Button,
   CidrInput,
   ComboboxInput,
+  ConfirmDialog,
   Form,
   Input,
   InputGroup,
@@ -31,16 +40,20 @@ import {
 import { extractArray } from "../lib/format";
 import { ipc, pickFolderDialog } from "../lib/ipc";
 import { isWindows } from "../lib/platform";
-import { recordRecentFolder } from "../lib/recent-folders";
 
 export interface TunnelDrawerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialMode?: "http" | "static" | "tcp";
   initialTarget?: string;
+  initialSource?: string | null;
+  savedTarget?: SavedTarget | null;
+  defaultRemember?: boolean;
+  isRunning?: boolean;
   edition: Edition;
   activeProfileName?: string | null;
   onStarted: (tunnel: ManagedTunnel) => void;
+  onTargetChanged?: () => void;
 }
 
 type DrawerTab = "basics" | "routing" | "policies";
@@ -52,14 +65,39 @@ interface DomainOption {
   fqdn?: string;
 }
 
+function parseRoutePairs(routes: string[]): KeyValuePair[] {
+  return routes
+    .map((r) => {
+      const idx = r.indexOf("=");
+      if (idx <= 0) return null;
+      return { key: r.slice(0, idx).trim(), value: r.slice(idx + 1).trim() };
+    })
+    .filter((p): p is KeyValuePair => p !== null);
+}
+
+function parseHeaderPairs(headers: string[]): KeyValuePair[] {
+  return headers
+    .map((h) => {
+      const idx = h.indexOf(":");
+      if (idx <= 0) return null;
+      return { key: h.slice(0, idx).trim(), value: h.slice(idx + 1).trim() };
+    })
+    .filter((p): p is KeyValuePair => p !== null);
+}
+
 export function TunnelDrawer({
   open,
   onOpenChange,
   initialMode = "http",
   initialTarget = "3000",
+  initialSource = null,
+  savedTarget = null,
+  defaultRemember = false,
+  isRunning = false,
   edition,
   activeProfileName,
   onStarted,
+  onTargetChanged,
 }: TunnelDrawerProps) {
   const [mode, setMode] = useState<"http" | "static" | "tcp">(initialMode);
   const [tab, setTab] = useState<DrawerTab>("basics");
@@ -85,45 +123,83 @@ export function TunnelDrawer({
   const [preventCors, setPreventCors] = useState(false);
   const [noVite, setNoVite] = useState(false);
 
-  // Policies
+  // Policies & Secret clear flags (never echoes plaintext secrets)
   const [allowCidrs, setAllowCidrs] = useState<string[]>([]);
   const [denyCidrs, setDenyCidrs] = useState<string[]>([]);
   const [basicAuthUser, setBasicAuthUser] = useState("");
   const [basicAuthPass, setBasicAuthPass] = useState("");
+  const [clearBasicAuth, setClearBasicAuth] = useState(false);
   const [bearerToken, setBearerToken] = useState("");
+  const [clearBearerToken, setClearBearerToken] = useState(false);
   const [rateLimitRpm, setRateLimitRpm] = useState<number | "">("");
   const [emailAuth, setEmailAuth] = useState<string[]>([]);
   const [verifyWebhook, setVerifyWebhook] = useState("");
+  const [clearVerifyWebhook, setClearVerifyWebhook] = useState(false);
 
+  // Persistence controls (`ADR D28`)
+  const [remember, setRemember] = useState(defaultRemember);
+  const [savingOnly, setSavingOnly] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [deletingSaved, setDeletingSaved] = useState(false);
   const [starting, setStarting] = useState(false);
 
   useEffect(() => {
     if (!open) return;
-    setMode(initialMode);
-    setTarget(initialTarget);
     setTab("basics");
-    // Reset previous form & sensitive policy credentials whenever the drawer reopens (`FE-H1`).
-    setName("");
-    setSubdomain("");
-    setDomain("");
-    setRegion("");
-    setRemotePort("");
-    setSpa(true);
-    setDirListing(false);
-    setHostHeader("");
-    setRoutes([]);
-    setRequestHeaders([]);
-    setResponseHeaders([]);
-    setPreventCors(false);
-    setNoVite(false);
-    setAllowCidrs([]);
-    setDenyCidrs([]);
-    setBasicAuthUser("");
+    setResetConfirmOpen(false);
+    setClearBasicAuth(false);
+    setClearBearerToken(false);
+    setClearVerifyWebhook(false);
+    // Always clear plaintext secret inputs on reopen (`FE-H1`).
     setBasicAuthPass("");
     setBearerToken("");
-    setRateLimitRpm("");
-    setEmailAuth([]);
     setVerifyWebhook("");
+
+    if (savedTarget) {
+      setMode(savedTarget.kind);
+      setTarget(savedTarget.target);
+      setName(savedTarget.name ?? "");
+      setSubdomain(savedTarget.subdomain ?? "");
+      setDomain(savedTarget.domain ?? "");
+      setRegion(savedTarget.region ?? "");
+      setRemotePort(savedTarget.remote_port ?? "");
+      setSpa(savedTarget.spa);
+      setDirListing(savedTarget.dir_listing);
+      setHostHeader(savedTarget.host_header ?? "");
+      setRoutes(parseRoutePairs(savedTarget.routes ?? []));
+      setRequestHeaders(parseHeaderPairs(savedTarget.request_headers ?? []));
+      setResponseHeaders(parseHeaderPairs(savedTarget.response_headers ?? []));
+      setPreventCors(savedTarget.prevent_cors);
+      setNoVite(savedTarget.no_vite);
+      setAllowCidrs(savedTarget.policy?.allow_cidrs ?? []);
+      setDenyCidrs(savedTarget.policy?.deny_cidrs ?? []);
+      setBasicAuthUser(savedTarget.secrets?.basic_auth_username ?? "");
+      setRateLimitRpm(savedTarget.policy?.rate_limit_rpm ?? "");
+      setEmailAuth(savedTarget.policy?.email_auth ?? []);
+      setRemember(true);
+    } else {
+      setMode(initialMode);
+      setTarget(initialTarget);
+      setName("");
+      setSubdomain("");
+      setDomain("");
+      setRegion("");
+      setRemotePort("");
+      setSpa(true);
+      setDirListing(false);
+      setHostHeader("");
+      setRoutes([]);
+      setRequestHeaders([]);
+      setResponseHeaders([]);
+      setPreventCors(false);
+      setNoVite(false);
+      setAllowCidrs([]);
+      setDenyCidrs([]);
+      setBasicAuthUser("");
+      setRateLimitRpm("");
+      setEmailAuth([]);
+      setRemember(defaultRemember);
+    }
 
     void Promise.all([
       ipc.listSubdomains(activeProfileName).catch(() => []),
@@ -140,13 +216,121 @@ export function TunnelDrawer({
       setReservedDomains(doms);
       setRegions(regs);
     });
-  }, [open, initialMode, initialTarget, activeProfileName, edition]);
+  }, [open, initialMode, initialTarget, savedTarget, defaultRemember, activeProfileName, edition]);
 
   const handleBrowseFolder = async () => {
     const picked = await pickFolderDialog("Select static folder to share");
     if (picked) {
       setMode("static");
       setTarget(picked);
+    }
+  };
+
+  const buildSecretUpdates = (): TargetSecretUpdates => {
+    const combinedBasic =
+      basicAuthUser.trim() && basicAuthPass
+        ? `${basicAuthUser.trim()}:${basicAuthPass}`
+        : null;
+    return {
+      basic_auth: clearBasicAuth
+        ? { op: "clear" }
+        : combinedBasic
+          ? { op: "set", value: combinedBasic }
+          : { op: "keep" },
+      bearer_token: clearBearerToken
+        ? { op: "clear" }
+        : bearerToken.trim()
+          ? { op: "set", value: bearerToken.trim() }
+          : { op: "keep" },
+      verify_webhook: clearVerifyWebhook
+        ? { op: "clear" }
+        : verifyWebhook.trim()
+          ? { op: "set", value: verifyWebhook.trim() }
+          : { op: "keep" },
+    };
+  };
+
+  const buildFormattedFields = () => {
+    const formattedRoutes = routes
+      .filter((r) => r.key.trim() && r.value.trim())
+      .map((r) => `${r.key.trim()}=${r.value.trim()}`);
+    const formattedReqHeaders = requestHeaders
+      .filter((h) => h.key.trim())
+      .map((h) => `${h.key.trim()}: ${h.value.trim()}`);
+    const formattedResHeaders = responseHeaders
+      .filter((h) => h.key.trim())
+      .map((h) => `${h.key.trim()}: ${h.value.trim()}`);
+    return { formattedRoutes, formattedReqHeaders, formattedResHeaders };
+  };
+
+  const handleSaveOnly = async () => {
+    if (!remember) return;
+    const cleanTarget = target.trim();
+    if (!cleanTarget) {
+      toast.error(
+        mode === "static" ? "Choose a folder path." : "Enter a local port or host:port.",
+      );
+      return;
+    }
+    setSavingOnly(true);
+    try {
+      const { formattedRoutes, formattedReqHeaders, formattedResHeaders } = buildFormattedFields();
+      await ipc.saveTarget({
+        id: savedTarget?.id ?? null,
+        kind: mode,
+        target: cleanTarget,
+        source: initialSource ?? savedTarget?.source ?? null,
+        name: name.trim() || null,
+        subdomain: mode !== "tcp" ? subdomain.trim() || null : null,
+        domain: mode !== "tcp" ? domain.trim() || null : null,
+        region: region || null,
+        remote_port: mode === "tcp" && typeof remotePort === "number" ? remotePort : null,
+        host_header: mode === "http" ? hostHeader.trim() || null : null,
+        routes: mode === "http" ? formattedRoutes : [],
+        request_headers: mode === "http" ? formattedReqHeaders : [],
+        response_headers: mode === "http" ? formattedResHeaders : [],
+        prevent_cors: mode !== "tcp" ? preventCors : false,
+        no_vite: mode === "http" ? noVite : false,
+        spa: mode === "static" ? spa : false,
+        dir_listing: mode === "static" ? dirListing : false,
+        policy: {
+          allow_cidrs: allowCidrs,
+          deny_cidrs: denyCidrs,
+          allow_presets: [],
+          email_auth: edition === "cloud" && mode !== "tcp" ? emailAuth : [],
+          rate_limit_rpm:
+            mode !== "tcp" && typeof rateLimitRpm === "number" ? rateLimitRpm : null,
+          max_payload_bytes: null,
+        },
+        secret_updates: mode !== "tcp" ? buildSecretUpdates() : {},
+      });
+      toast.success(
+        isRunning
+          ? "Saved target settings (applies on next start)."
+          : "Saved target settings.",
+      );
+      onTargetChanged?.();
+      onOpenChange(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingOnly(false);
+    }
+  };
+
+  const handleConfirmReset = async () => {
+    if (!savedTarget) return;
+    setDeletingSaved(true);
+    try {
+      await ipc.deleteSavedTarget(savedTarget.id);
+      toast.success("Removed saved target settings.");
+      setResetConfirmOpen(false);
+      onTargetChanged?.();
+      onOpenChange(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingSaved(false);
     }
   };
 
@@ -163,7 +347,7 @@ export function TunnelDrawer({
       const combinedBasicAuth =
         basicAuthUser.trim() && basicAuthPass
           ? `${basicAuthUser.trim()}:${basicAuthPass}`
-          : basicAuthUser.trim() || null;
+          : null;
 
       const policy = {
         allow_cidrs: allowCidrs,
@@ -175,15 +359,8 @@ export function TunnelDrawer({
         verify_webhook: edition === "cloud" ? verifyWebhook.trim() || null : null,
       };
 
-      const formattedRoutes = routes
-        .filter((r) => r.key.trim() && r.value.trim())
-        .map((r) => `${r.key.trim()}=${r.value.trim()}`);
-      const formattedReqHeaders = requestHeaders
-        .filter((h) => h.key.trim())
-        .map((h) => `${h.key.trim()}: ${h.value.trim()}`);
-      const formattedResHeaders = responseHeaders
-        .filter((h) => h.key.trim())
-        .map((h) => `${h.key.trim()}: ${h.value.trim()}`);
+      const { formattedRoutes, formattedReqHeaders, formattedResHeaders } = buildFormattedFields();
+      const secretUpdates = buildSecretUpdates();
 
       let tunnel: ManagedTunnel;
       if (mode === "tcp") {
@@ -195,6 +372,9 @@ export function TunnelDrawer({
           region: region || null,
           allow_cidrs: allowCidrs,
           deny_cidrs: denyCidrs,
+          apply_saved: false,
+          save_target: remember,
+          saved_target_id: remember ? (savedTarget?.id ?? null) : null,
         });
       } else if (mode === "static") {
         tunnel = await ipc.startStaticFolderTunnel({
@@ -208,8 +388,11 @@ export function TunnelDrawer({
           dir_listing: dirListing,
           prevent_cors: preventCors,
           policy,
+          apply_saved: false,
+          save_target: remember,
+          saved_target_id: remember ? (savedTarget?.id ?? null) : null,
+          secret_updates: remember ? secretUpdates : undefined,
         });
-        recordRecentFolder(cleanTarget, { spa, dirListing, name: name.trim() || null });
       } else {
         tunnel = await ipc.startHttpTunnel({
           profile: activeProfileName ?? null,
@@ -225,10 +408,18 @@ export function TunnelDrawer({
           prevent_cors: preventCors,
           no_vite: noVite,
           policy,
+          apply_saved: false,
+          save_target: remember,
+          source: initialSource ?? savedTarget?.source ?? null,
+          saved_target_id: remember ? (savedTarget?.id ?? null) : null,
+          secret_updates: remember ? secretUpdates : undefined,
         });
       }
 
       toast.success(`Tunnel started: ${tunnel.public_urls[0] ?? tunnel.name}`);
+      if (remember) {
+        onTargetChanged?.();
+      }
       onStarted(tunnel);
       onOpenChange(false);
     } catch (err) {
@@ -238,29 +429,71 @@ export function TunnelDrawer({
     }
   };
 
+  const hasSavedBasic = Boolean(savedTarget?.secrets?.has_basic_auth) && !clearBasicAuth;
+  const hasSavedBearer = Boolean(savedTarget?.secrets?.has_bearer_token) && !clearBearerToken;
+  const hasSavedWebhook = Boolean(savedTarget?.secrets?.has_verify_webhook) && !clearVerifyWebhook;
+
   return (
+    <>
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
       size="lg"
-      title="New Tunnel"
+      title={savedTarget ? "Configure Target" : "New Tunnel"}
       description="Expose a local HTTP service, static directory, or raw TCP port."
       footer={
-        <div className="flex w-full items-center justify-end gap-2">
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button size="sm" disabled={starting} onClick={() => void handleSubmit()}>
-            {starting ? "Starting…" : "Start Tunnel"}
-          </Button>
+        <div className="flex w-full flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-text-secondary select-none">
+              <Switch size="sm" checked={remember} onCheckedChange={setRemember} />
+              <span>Remember settings</span>
+            </label>
+            {savedTarget ? (
+              <Button
+                variant="ghost"
+                size="xs"
+                className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
+                disabled={starting || savingOnly || deletingSaved}
+                onClick={() => setResetConfirmOpen(true)}
+              >
+                <TrashIcon size={13} />
+                Reset
+              </Button>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            {remember ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={starting || savingOnly}
+                onClick={() => void handleSaveOnly()}
+              >
+                {savingOnly ? "Saving…" : "Save"}
+              </Button>
+            ) : null}
+            <Button size="sm" disabled={starting || savingOnly} onClick={() => void handleSubmit()}>
+              {starting ? "Starting…" : remember ? "Save & Start" : "Start Tunnel"}
+            </Button>
+          </div>
         </div>
       }
     >
       <Form
-        processing={starting}
+        processing={starting || savingOnly}
         onSubmit={() => void handleSubmit()}
         className="space-y-5 pb-4"
       >
+        {isRunning ? (
+          <AlertBanner
+            variant="info"
+            title="Tunnel is currently running"
+            description="Saving changes updates this target's stored settings and applies on next start."
+          />
+        ) : null}
         {/* Mode Switcher */}
         <SegmentedControl<"http" | "static" | "tcp">
           fullWidth
@@ -519,25 +752,63 @@ export function TunnelDrawer({
                     optional
                     placeholder="demo"
                     value={basicAuthUser}
-                    onChange={setBasicAuthUser}
+                    onChange={(v) => {
+                      setBasicAuthUser(v);
+                      if (clearBasicAuth && v) setClearBasicAuth(false);
+                    }}
                   />
-                  <PasswordInput
-                    label="Basic Auth Password"
-                    optional
-                    placeholder="••••••••"
-                    value={basicAuthPass}
-                    onChange={setBasicAuthPass}
-                  />
+                  <div className="space-y-1">
+                    <PasswordInput
+                      label="Basic Auth Password"
+                      optional
+                      placeholder={hasSavedBasic ? "Saved — leave blank to keep" : "••••••••"}
+                      value={basicAuthPass}
+                      onChange={(v) => {
+                        setBasicAuthPass(v);
+                        if (clearBasicAuth && v) setClearBasicAuth(false);
+                      }}
+                    />
+                    {hasSavedBasic ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClearBasicAuth(true);
+                          setBasicAuthUser("");
+                          setBasicAuthPass("");
+                        }}
+                        className="text-[11px] text-text-muted underline hover:text-destructive"
+                      >
+                        Clear saved Basic Auth
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <PasswordInput
-                    label="Bearer Token"
-                    optional
-                    placeholder="Shared secret"
-                    value={bearerToken}
-                    onChange={setBearerToken}
-                  />
+                  <div className="space-y-1">
+                    <PasswordInput
+                      label="Bearer Token"
+                      optional
+                      placeholder={hasSavedBearer ? "Saved — leave blank to keep" : "Shared secret"}
+                      value={bearerToken}
+                      onChange={(v) => {
+                        setBearerToken(v);
+                        if (clearBearerToken && v) setClearBearerToken(false);
+                      }}
+                    />
+                    {hasSavedBearer ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClearBearerToken(true);
+                          setBearerToken("");
+                        }}
+                        className="text-[11px] text-text-muted underline hover:text-destructive"
+                      >
+                        Clear saved Bearer Token
+                      </button>
+                    ) : null}
+                  </div>
                   <NumberInput
                     label="Rate Limit (req / min)"
                     optional
@@ -561,13 +832,34 @@ export function TunnelDrawer({
                       value={emailAuth}
                       onChange={setEmailAuth}
                     />
-                    <PasswordInput
-                      label="Webhook Signature Verification"
-                      optional
-                      placeholder="stripe:whsec_…"
-                      value={verifyWebhook}
-                      onChange={setVerifyWebhook}
-                    />
+                    <div className="space-y-1">
+                      <PasswordInput
+                        label="Webhook Signature Verification"
+                        optional
+                        placeholder={
+                          hasSavedWebhook
+                            ? `Saved (${savedTarget?.secrets?.verify_webhook_provider ?? "hmac"}) — leave blank to keep`
+                            : "stripe:whsec_…"
+                        }
+                        value={verifyWebhook}
+                        onChange={(v) => {
+                          setVerifyWebhook(v);
+                          if (clearVerifyWebhook && v) setClearVerifyWebhook(false);
+                        }}
+                      />
+                      {hasSavedWebhook ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setClearVerifyWebhook(true);
+                            setVerifyWebhook("");
+                          }}
+                          className="text-[11px] text-text-muted underline hover:text-destructive"
+                        >
+                          Clear saved Webhook secret
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                 ) : null}
               </>
@@ -576,5 +868,16 @@ export function TunnelDrawer({
         )}
       </Form>
     </Sheet>
+
+    <ConfirmDialog
+      open={resetConfirmOpen}
+      onOpenChange={setResetConfirmOpen}
+      title="Reset saved target settings?"
+      description="This removes all remembered routing, subdomain, header, and policy settings (including stored secrets) for this target."
+      confirmLabel={deletingSaved ? "Resetting…" : "Reset"}
+      variant="destructive"
+      onConfirm={() => void handleConfirmReset()}
+    />
+    </>
   );
 }

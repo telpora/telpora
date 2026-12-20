@@ -19,18 +19,19 @@ import {
   StopIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
-import type {
-  AiCopilotConfig,
-  ManagedTunnel,
-  ProfileRecord,
-  ProfileSnapshot,
-  ProjectConfig,
-  SavedStack,
-  StackPresetRecord,
-  TargetHealth,
+import {
+  STACK_TOML_SCHEMA,
+  type AiCopilotConfig,
+  type ManagedTunnel,
+  type ProfileRecord,
+  type ProfileSnapshot,
+  type ProjectConfig,
+  type SavedStack,
+  type StackPresetRecord,
+  type TargetHealth,
+  type TomlDiagnostic,
 } from "@telpora/shared";
 import {
-  AlertBanner,
   Badge,
   Button,
   CodeInput,
@@ -115,7 +116,7 @@ export function StacksPage({
   const [draftPresetSlug, setDraftPresetSlug] = useState<string | null>(null);
   const [draftToml, setDraftToml] = useState(STARTER_TOML);
   const [parsed, setParsed] = useState<ProjectConfig | null>(null);
-  const [parseError, setParseError] = useState<string | null>(null);
+  const [tomlDiagnostics, setTomlDiagnostics] = useState<TomlDiagnostic[]>([]);
   const [dirty, setDirty] = useState(false);
 
   const [saving, setSaving] = useState(false);
@@ -164,11 +165,9 @@ export function StacksPage({
     try {
       const cfg = await ipc.parseStackToml(src);
       setParsed(cfg);
-      setParseError(null);
       return cfg;
-    } catch (err) {
+    } catch {
       setParsed(null);
-      setParseError((err as Error).message || String(err));
       return null;
     }
   }, []);
@@ -224,7 +223,6 @@ export function StacksPage({
 
   const handleVisualChange = async (nextCfg: ProjectConfig) => {
     setParsed(nextCfg);
-    setParseError(null);
     setDirty(true);
     try {
       const formatted = await ipc.formatStackToml(nextCfg);
@@ -234,13 +232,39 @@ export function StacksPage({
     }
   };
 
+  const lintStackToml = useCallback((raw: string) => ipc.validateToml("stack", raw), []);
+
+  const handleDiagnosticsChange = useCallback(
+    (diags: TomlDiagnostic[]) => {
+      setTomlDiagnostics(diags);
+      const firstErr = diags.find((d) => d.severity === "error");
+      if (firstErr) {
+        setParsed(null);
+      } else {
+        void ipc
+          .parseStackToml(draftToml)
+          .then(setParsed)
+          .catch(() => {});
+      }
+    },
+    [draftToml],
+  );
+
   const handleTomlChange = (nextRaw: string) => {
     setDraftToml(nextRaw);
     setDirty(true);
-    void validateToml(nextRaw);
   };
 
   const handleSaveCurrent = async (writeToDisk = false): Promise<SavedStack | null> => {
+    const freshDiags = await ipc.validateToml("stack", draftToml);
+    setTomlDiagnostics(freshDiags);
+    const firstErr = freshDiags.find((d) => d.severity === "error");
+    if (firstErr) {
+      toast.error(
+        `Line ${firstErr.line}:${firstErr.column} — ${firstErr.message}${firstErr.hint ? ` (${firstErr.hint})` : ""}`,
+      );
+      return null;
+    }
     const cfg = await validateToml(draftToml);
     if (!cfg) {
       toast.error("Fix TOML validation errors before saving");
@@ -821,8 +845,6 @@ export function StacksPage({
                   </div>
                 </div>
 
-                {parseError ? <AlertBanner variant="destructive" title={parseError} /> : null}
-
                 {editorMode === "visual" && parsed ? (
                   <StackVisualEditor
                     config={parsed}
@@ -830,11 +852,39 @@ export function StacksPage({
                     onChange={(next) => void handleVisualChange(next)}
                   />
                 ) : (
-                  <SectionCard title="telpora.toml">
+                  <SectionCard
+                    title="telpora.toml"
+                    badge={(() => {
+                      const errs = tomlDiagnostics.filter((d) => d.severity === "error").length;
+                      const warns = tomlDiagnostics.filter((d) => d.severity === "warning").length;
+                      if (errs > 0) {
+                        return (
+                          <Badge variant="destructive" className="font-mono text-[10.5px]">
+                            {errs} {errs === 1 ? "error" : "errors"}
+                          </Badge>
+                        );
+                      }
+                      if (warns > 0) {
+                        return (
+                          <Badge variant="outline" className="font-mono text-[10.5px] text-warning">
+                            {warns} {warns === 1 ? "warning" : "warnings"}
+                          </Badge>
+                        );
+                      }
+                      return (
+                        <Badge variant="secondary" className="font-mono text-[10.5px] text-success">
+                          Valid
+                        </Badge>
+                      );
+                    })()}
+                  >
                     <CodeInput
                       language="toml"
                       value={draftToml}
                       onChange={handleTomlChange}
+                      tomlSchema={STACK_TOML_SCHEMA}
+                      onLint={lintStackToml}
+                      onDiagnosticsChange={handleDiagnosticsChange}
                       rows={15}
                       minHeight="300px"
                       maxHeight="520px"

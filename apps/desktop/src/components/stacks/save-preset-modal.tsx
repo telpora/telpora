@@ -1,5 +1,9 @@
-import { useEffect, useState } from "react";
-import type { PresetScope, StackPresetRecord } from "@telpora/shared";
+import { useCallback, useEffect, useState } from "react";
+import {
+  STACK_TOML_SCHEMA,
+  type PresetScope,
+  type StackPresetRecord,
+} from "@telpora/shared";
 import {
   AlertBanner,
   Button,
@@ -76,6 +80,8 @@ export function SavePresetModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const lintPresetToml = useCallback((raw: string) => ipc.validateToml("preset", raw), []);
+
   useEffect(() => {
     if (!open) return;
     setError(null);
@@ -108,6 +114,15 @@ export function SavePresetModal({
     }
     if (!name.trim()) {
       setError("Please enter a display name.");
+      return;
+    }
+
+    const freshDiags = await ipc.validateToml("preset", toml);
+    const firstErr = freshDiags.find((d) => d.severity === "error");
+    if (firstErr) {
+      setError(
+        `Line ${firstErr.line}:${firstErr.column} — ${firstErr.message}${firstErr.hint ? ` (${firstErr.hint})` : ""}`,
+      );
       return;
     }
 
@@ -230,6 +245,8 @@ export function SavePresetModal({
           language="toml"
           value={toml}
           onChange={setToml}
+          tomlSchema={STACK_TOML_SCHEMA}
+          onLint={lintPresetToml}
           minHeight="190px"
           maxHeight="280px"
           hint="Hardcoded passwords, tokens, and webhook secrets aren't allowed; use ${ENV_VAR} instead."

@@ -7,7 +7,27 @@ use telpora_client::daemon::server::{DaemonServerHandle, DaemonStartOptions};
 #[test]
 fn cli_locked_command_tree_parses_all_groups_and_aliases() {
     let valid_invocations: &[&[&str]] = &[
-        &["telpora", "share", "3000", "--qr", "--prevent-cors", "-d"],
+        &[
+            "telpora",
+            "share",
+            "3000",
+            "--qr",
+            "--prevent-cors",
+            "--save",
+            "-d",
+        ],
+        &[
+            "telpora",
+            "share",
+            "3000",
+            "--no-saved",
+            "--no-prevent-cors",
+        ],
+        &["telpora", "share", "./dist", "--no-spa", "--no-dir-listing"],
+        &["telpora", "target", "ls", "--kind", "http"],
+        &["telpora", "target", "show", "tgt_123"],
+        &["telpora", "target", "start", "tgt_123", "-d"],
+        &["telpora", "target", "rm", "tgt_123"],
         &[
             "telpora",
             "http",
@@ -105,6 +125,23 @@ fn cli_locked_command_tree_parses_all_groups_and_aliases() {
         &["telpora", "decoders", "validate"],
         &["telpora", "decoders", "reload"],
         &["telpora", "config", "path"],
+        &["telpora", "config", "validate"],
+        &[
+            "telpora",
+            "config",
+            "validate",
+            "telpora.toml",
+            "--kind",
+            "preset",
+        ],
+        &[
+            "telpora",
+            "config",
+            "validate",
+            "webhook.toml",
+            "--kind",
+            "decoder",
+        ],
         &["telpora", "completion", "zsh"],
         &["telpora", "update", "--check"],
     ];
@@ -234,4 +271,63 @@ async fn cli_commands_drive_live_daemon_profiles_policy_inspector_and_shutdown()
     run_with_cli(stop).await.unwrap();
 
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cli_config_validate_exits_0_on_warnings_and_1_on_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let warn_file = dir.path().join("warn.toml");
+    std::fs::write(
+        &warn_file,
+        "future_field = \"ok\"\n[tunnels.web]\ntarget = \"3000\"\n",
+    )
+    .unwrap();
+
+    // Warnings-only must succeed (exit 0)
+    let cli_warn = Cli::try_parse_from([
+        "telpora",
+        "config",
+        "validate",
+        warn_file.to_str().unwrap(),
+        "--kind",
+        "stack",
+    ])
+    .unwrap();
+    assert!(run_with_cli(cli_warn).await.is_ok());
+
+    // Policy unknown key must fail (exit 1)
+    let err_file = dir.path().join("err.toml");
+    std::fs::write(
+        &err_file,
+        "[tunnels.web]\ntarget = \"3000\"\n[tunnels.web.policy]\nallow_cidr = [\"10.0.0.0/8\"]\n",
+    )
+    .unwrap();
+    let cli_err = Cli::try_parse_from([
+        "telpora",
+        "config",
+        "validate",
+        err_file.to_str().unwrap(),
+        "--kind",
+        "stack",
+    ])
+    .unwrap();
+    assert!(run_with_cli(cli_err).await.is_err());
+
+    // Preset with plaintext secret must fail
+    let preset_file = dir.path().join("preset.toml");
+    std::fs::write(
+        &preset_file,
+        "[tunnels.api]\ntarget = \"3000\"\n[tunnels.api.policy]\nbearer_token = \"raw_secret\"\n",
+    )
+    .unwrap();
+    let cli_preset = Cli::try_parse_from([
+        "telpora",
+        "config",
+        "validate",
+        preset_file.to_str().unwrap(),
+        "--kind",
+        "preset",
+    ])
+    .unwrap();
+    assert!(run_with_cli(cli_preset).await.is_err());
 }

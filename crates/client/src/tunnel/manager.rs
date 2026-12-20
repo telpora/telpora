@@ -29,6 +29,7 @@ use crate::keychain::{FileFallback, Keychain, TokenSlot};
 use crate::mcp::{DEFAULT_MCP_TUNNEL_TTL_SECS, McpPortPolicy, validate_mcp_target};
 use crate::profile::{Profile, ProfileStore};
 use crate::static_server::{StaticServerHandle, StaticServerOptions, start_static_server};
+use crate::targets::{TargetSecretUpdates, validate_target_for_edition};
 use crate::tunnel::config::{ProjectConfig, TunnelPolicyConfig};
 use crate::tunnel::forwarder::{
     HostHeaderMode, LocalPathRoute, LocalTarget, TunnelRouteTable, parse_header_pair,
@@ -72,6 +73,8 @@ pub struct ManagedTunnelSnapshot {
     pub path_routes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_target_id: Option<String>,
 }
 
 /// Live push events emitted by [`TunnelManager`] whenever tunnel state changes.
@@ -131,6 +134,19 @@ pub struct StartHttpTunnelRequest {
     pub origin: TunnelOrigin,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub apply_saved: bool,
+    #[serde(default)]
+    pub save_target: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub saved_target_id: Option<String>,
+    #[serde(default)]
+    pub secret_updates: TargetSecretUpdates,
+    /// Explicit override for `prevent_cors` (e.g. CLI `--no-prevent-cors` sets `Some(false)`).
+    #[serde(default)]
+    pub override_prevent_cors: Option<bool>,
 }
 
 /// Request payload to start a managed raw TCP tunnel.
@@ -155,6 +171,12 @@ pub struct StartTcpTunnelRequest {
     pub origin: TunnelOrigin,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub apply_saved: bool,
+    #[serde(default)]
+    pub save_target: bool,
+    #[serde(default)]
+    pub saved_target_id: Option<String>,
 }
 
 /// Request payload to start a managed static directory tunnel.
@@ -185,6 +207,23 @@ pub struct StartStaticFolderRequest {
     pub origin: TunnelOrigin,
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub apply_saved: bool,
+    #[serde(default)]
+    pub save_target: bool,
+    #[serde(default)]
+    pub saved_target_id: Option<String>,
+    #[serde(default)]
+    pub secret_updates: TargetSecretUpdates,
+    /// Explicit override for `spa` (e.g. CLI `--no-spa` sets `Some(false)`).
+    #[serde(default)]
+    pub override_spa: Option<bool>,
+    /// Explicit override for `dir_listing` (e.g. CLI `--no-dir-listing` sets `Some(false)`).
+    #[serde(default)]
+    pub override_dir_listing: Option<bool>,
+    /// Explicit override for `prevent_cors` (e.g. CLI `--no-prevent-cors` sets `Some(false)`).
+    #[serde(default)]
+    pub override_prevent_cors: Option<bool>,
 }
 
 /// Request payload to launch a `telpora.toml` multi-stack project.
@@ -452,23 +491,7 @@ impl TunnelManager {
             .resolve_profile_and_token(req.profile.as_deref(), req.origin, req.edge_url.as_deref())
             .await?;
 
-        if profile.edition == Edition::Server {
-            if req.policy.has_cloud_only_fields() {
-                return Err(
-                    "Cloud-only edge policy flags (--email-auth / --allow-preset) require a Telpora Cloud profile"
-                        .to_owned(),
-                );
-            }
-            if let Some(ref region) = req.region
-                && !region.trim().is_empty()
-                && !region.eq_ignore_ascii_case("auto")
-            {
-                return Err(format!(
-                    "--region '{region}' requires a Telpora Cloud profile; profile '{}' is self-hosted server edition",
-                    profile.name
-                ));
-            }
-        }
+        validate_target_for_edition(profile.edition, req.region.as_deref(), &req.policy)?;
 
         // Enforce D14 MCP target & subdomain guardrails inside the daemon itself.
         let effective_target = if req.origin == TunnelOrigin::Mcp {
@@ -659,6 +682,7 @@ impl TunnelManager {
             last_error: None,
             path_routes: req.routes,
             stack_id: None,
+            saved_target_id: req.saved_target_id,
         };
 
         self.register_entry(
@@ -795,6 +819,7 @@ impl TunnelManager {
             last_error: None,
             path_routes: Vec::new(),
             stack_id: None,
+            saved_target_id: req.saved_target_id,
         };
 
         self.register_entry(
@@ -845,6 +870,7 @@ impl TunnelManager {
                 policy: req.policy,
                 origin: req.origin,
                 ttl_secs: req.ttl_secs,
+                saved_target_id: req.saved_target_id,
                 ..StartHttpTunnelRequest::default()
             })
             .await?;
@@ -955,6 +981,7 @@ impl TunnelManager {
             last_error: None,
             path_routes: Vec::new(),
             stack_id: req.stack_id,
+            saved_target_id: None,
         };
 
         self.register_entry(
@@ -1258,6 +1285,7 @@ pub fn render_qr_svg(url: &str) -> Result<String, String> {
     Ok(code
         .render::<svg::Color<'_>>()
         .min_dimensions(220, 220)
+        .quiet_zone(false)
         .dark_color(svg::Color("#101010"))
         .light_color(svg::Color("#ffffff"))
         .build())

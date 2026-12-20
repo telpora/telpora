@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   CodeIcon,
   FlaskIcon,
@@ -6,7 +6,10 @@ import {
   PuzzlePieceIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
-import type { DecoderSummary } from "@telpora/shared";
+import {
+  DECODER_TOML_SCHEMA,
+  type DecoderSummary,
+} from "@telpora/shared";
 import {
   Badge,
   Button,
@@ -57,6 +60,8 @@ export function DecodersSettings({
   const [decoderName, setDecoderName] = useState("");
   const [decoderToml, setDecoderToml] = useState(initialDecoderToml ?? "");
   const [saving, setSaving] = useState(false);
+
+  const lintDecoderToml = useCallback((raw: string) => ipc.validateToml("decoder", raw), []);
 
   // Sandbox test state
   const [testPath, setTestPath] = useState("/webhooks/stripe");
@@ -118,6 +123,14 @@ export function DecodersSettings({
       toast.error("Enter a decoder name and TOML definition.");
       return;
     }
+    const freshDiags = await ipc.validateToml("decoder", decoderToml);
+    const firstErr = freshDiags.find((d) => d.severity === "error");
+    if (firstErr) {
+      toast.error(
+        `Line ${firstErr.line}:${firstErr.column} — ${firstErr.message}${firstErr.hint ? ` (${firstErr.hint})` : ""}`,
+      );
+      return;
+    }
     setSaving(true);
     try {
       const next = await ipc.saveCustomDecoder({
@@ -141,6 +154,14 @@ export function DecodersSettings({
   const handleTest = async () => {
     if (!decoderToml.trim()) {
       toast.error("Enter a TOML decoder definition first.");
+      return;
+    }
+    const freshDiags = await ipc.validateToml("decoder", decoderToml);
+    const firstErr = freshDiags.find((d) => d.severity === "error");
+    if (firstErr) {
+      toast.error(
+        `Line ${firstErr.line}:${firstErr.column} — ${firstErr.message}${firstErr.hint ? ` (${firstErr.hint})` : ""}`,
+      );
       return;
     }
     setTesting(true);
@@ -329,6 +350,8 @@ export function DecodersSettings({
             language="toml"
             value={decoderToml}
             onChange={setDecoderToml}
+            tomlSchema={DECODER_TOML_SCHEMA}
+            onLint={lintDecoderToml}
             minHeight="200px"
           />
 

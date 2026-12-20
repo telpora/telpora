@@ -20,6 +20,14 @@ export {
   type CodeInputProps,
   type CodeLanguage,
 } from "./code-input";
+export {
+  type CodeDiagnostic,
+  type CodeSeverity,
+  type TomlEditorSchema,
+  type TomlKeySpec,
+  type TomlKeyType,
+  type TomlSectionSpec,
+} from "./toml-support";
 export { ComboboxInput, type ComboboxInputProps, type ComboboxOption } from "./combobox-input";
 export { SearchInput, type SearchInputProps } from "./search-input";
 export {

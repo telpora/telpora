@@ -176,6 +176,12 @@ pub enum Command {
         action: DecodersAction,
     },
 
+    /// Manage persistent saved tunnel targets (`ls`, `show`, `start`, `rm`).
+    Target {
+        #[command(subcommand)]
+        action: TargetAction,
+    },
+
     /// Inspect local Telpora configuration paths.
     Config {
         #[command(subcommand)]
@@ -304,6 +310,26 @@ pub struct ShareArgs {
     /// Edge maximum request payload size in bytes.
     #[arg(long)]
     pub max_body: Option<u64>,
+
+    /// Persist this target's tunnel settings into the daemon saved-targets store.
+    #[arg(long, conflicts_with = "no_saved")]
+    pub save: bool,
+
+    /// Bypass any saved target settings for this run without modifying stored defaults.
+    #[arg(long = "no-saved")]
+    pub no_saved: bool,
+
+    /// Explicitly disable CORS prevention for this run (overrides saved `prevent_cors = true`).
+    #[arg(long = "no-prevent-cors")]
+    pub no_prevent_cors: bool,
+
+    /// Explicitly disable SPA index.html fallback for this run (overrides saved `spa = true`).
+    #[arg(long = "no-spa")]
+    pub no_spa: bool,
+
+    /// Explicitly disable directory listing for this run (overrides saved `dir_listing = true`).
+    #[arg(long = "no-dir-listing")]
+    pub no_dir_listing: bool,
 }
 
 #[derive(Debug, Args)]
@@ -334,6 +360,14 @@ pub struct TcpArgs {
     /// Run an isolated in-process TCP tunnel without connecting to `telporad`.
     #[arg(long)]
     pub standalone: bool,
+
+    /// Persist this TCP target's settings into the daemon saved-targets store.
+    #[arg(long, conflicts_with = "no_saved")]
+    pub save: bool,
+
+    /// Bypass any saved target settings for this run.
+    #[arg(long = "no-saved")]
+    pub no_saved: bool,
 }
 
 #[derive(Debug, Args)]
@@ -448,9 +482,49 @@ pub enum TokenAction {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum TargetAction {
+    /// List saved tunnel targets for the active profile and workspace.
+    Ls {
+        /// Optional kind filter: http, static, or tcp.
+        #[arg(long, value_parser = ["http", "static", "tcp"])]
+        kind: Option<String>,
+    },
+    /// Show detailed metadata (without plaintext secrets) for a saved target.
+    Show {
+        /// Saved target ID, name, or local target.
+        id: String,
+    },
+    /// Start a tunnel directly from a saved target by ID or name.
+    Start {
+        /// Saved target ID, name, or local target.
+        id: String,
+        /// Start in the background and return immediately.
+        #[arg(short = 'd', long)]
+        detach: bool,
+        /// Print a terminal QR code for the public URL.
+        #[arg(long)]
+        qr: bool,
+    },
+    /// Delete a saved target and its stored credentials.
+    Rm {
+        /// Saved target ID, name, or local target.
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ConfigAction {
     /// Print configuration, daemon socket, credentials, and log file paths.
     Path,
+    /// Validate a telpora.toml stack, preset, or custom webhook decoder file.
+    Validate {
+        /// Path to the TOML file to validate.
+        #[arg(default_value = "telpora.toml")]
+        file: PathBuf,
+        /// Schema kind to validate against: stack, preset, or decoder.
+        #[arg(long, default_value = "stack", value_parser = ["stack", "preset", "decoder"])]
+        kind: String,
+    },
 }
 
 /// Parses CLI arguments from the process environment and executes the chosen command.
@@ -504,6 +578,7 @@ pub async fn run_with_cli(cli: Cli) -> Result<(), String> {
         Command::Ai { action } => run_ai_action(action, json_out),
         Command::Regions => run_regions(cli.profile.as_deref(), &config_dir, json_out).await,
         Command::Decoders { action } => run_decoders_action(action, &config_dir, json_out).await,
+        Command::Target { action } => run_target_action(action, &config_dir, json_out).await,
         Command::Config { action } => run_config_action(action, &config_dir, json_out),
         Command::Completion { shell } => {
             let mut cmd = Cli::command();
@@ -626,13 +701,25 @@ async fn run_share(
     let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
     let maybe_dir = PathBuf::from(&resolved_target);
     let is_plain_port = resolved_target.chars().all(|c| c.is_ascii_digit());
+    let apply_saved = !args.no_saved;
+
     let snap = if !is_plain_port && maybe_dir.is_dir() {
         let abs = telpora_client::clean_canonical(maybe_dir);
-        daemon
+        let abs_str = abs.display().to_string();
+        if apply_saved && !json_out {
+            print_saved_target_notice(
+                &daemon,
+                telpora_client::targets::TargetKind::Static,
+                &abs_str,
+            )
+            .await;
+        }
+        let save_static = !args.no_saved;
+        let snap = daemon
             .tunnels_start_static(&StartStaticFolderRequest {
                 profile: profile_override.map(str::to_owned),
                 name: None,
-                folder_path: abs.display().to_string(),
+                folder_path: abs_str.clone(),
                 subdomain: args.subdomain.clone(),
                 domain: args.domain.clone(),
                 region: args.region.clone(),
@@ -643,14 +730,33 @@ async fn run_share(
                 policy,
                 origin: TunnelOrigin::User,
                 ttl_secs: None,
+                apply_saved,
+                save_target: save_static,
+                saved_target_id: None,
+                secret_updates: telpora_client::targets::TargetSecretUpdates::default(),
+                override_prevent_cors: args.no_prevent_cors.then_some(false),
+                override_spa: args.no_spa.then_some(false),
+                override_dir_listing: args.no_dir_listing.then_some(false),
             })
-            .await?
+            .await?;
+        if save_static && !json_out {
+            eprintln!("Remembered static folder target '{abs_str}' for future runs.");
+        }
+        snap
     } else if telpora_client::looks_like_filesystem_path(&resolved_target) {
         return Err(format!(
             "static directory '{}' does not exist",
             maybe_dir.display()
         ));
     } else {
+        if apply_saved && !json_out {
+            print_saved_target_notice(
+                &daemon,
+                telpora_client::targets::TargetKind::Http,
+                &resolved_target,
+            )
+            .await;
+        }
         daemon
             .tunnels_start_http(&StartHttpTunnelRequest {
                 profile: profile_override.map(str::to_owned),
@@ -671,6 +777,12 @@ async fn run_share(
                 policy,
                 origin: TunnelOrigin::User,
                 ttl_secs: None,
+                apply_saved,
+                save_target: args.save,
+                source: None,
+                saved_target_id: None,
+                secret_updates: telpora_client::targets::TargetSecretUpdates::default(),
+                override_prevent_cors: args.no_prevent_cors.then_some(false),
             })
             .await?
     };
@@ -693,6 +805,15 @@ async fn run_tcp(
     }
 
     let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
+    let apply_saved = !args.no_saved;
+    if apply_saved && !json_out {
+        print_saved_target_notice(
+            &daemon,
+            telpora_client::targets::TargetKind::Tcp,
+            &args.target,
+        )
+        .await;
+    }
     let snap = daemon
         .tunnels_start_tcp(&StartTcpTunnelRequest {
             profile: profile_override.map(str::to_owned),
@@ -705,6 +826,9 @@ async fn run_tcp(
             deny_cidrs: args.deny_ip,
             origin: TunnelOrigin::User,
             ttl_secs: None,
+            apply_saved,
+            save_target: args.save,
+            saved_target_id: None,
         })
         .await?;
 
@@ -1841,6 +1965,141 @@ async fn run_regions(
     Ok(())
 }
 
+async fn print_saved_target_notice(
+    daemon: &DaemonClient,
+    kind: telpora_client::targets::TargetKind,
+    target: &str,
+) {
+    let Ok(key) = telpora_client::targets::canonical_target_key(kind, target) else {
+        return;
+    };
+    if let Ok(list) = daemon.targets_list(Some(kind)).await
+        && let Some(saved) = list.into_iter().find(|t| t.target_key == key)
+    {
+        let label = saved.name.as_deref().unwrap_or(&saved.target);
+        let summary = saved.summary_tags();
+        if summary.is_empty() {
+            eprintln!("Applying saved target '{label}' ({})", saved.id);
+        } else {
+            eprintln!(
+                "Applying saved target '{label}' ({}) [{}]",
+                saved.id,
+                summary.join(", ")
+            );
+        }
+    }
+}
+
+async fn run_target_action(
+    action: TargetAction,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
+    match action {
+        TargetAction::Ls { kind } => {
+            let parsed_kind = match kind.as_deref() {
+                Some("http") => Some(telpora_client::targets::TargetKind::Http),
+                Some("static") => Some(telpora_client::targets::TargetKind::Static),
+                Some("tcp") => Some(telpora_client::targets::TargetKind::Tcp),
+                _ => None,
+            };
+            let list = daemon.targets_list(parsed_kind).await?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?
+                );
+            } else if list.is_empty() {
+                println!("No saved targets for the active profile/workspace.");
+            } else {
+                for t in &list {
+                    let label = t.name.as_deref().unwrap_or("-");
+                    let summary = t.summary_tags();
+                    let extra = if summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [{}]", summary.join(", "))
+                    };
+                    println!("{}  {:?}  {}  ({}){}", t.id, t.kind, t.target, label, extra);
+                }
+            }
+            Ok(())
+        }
+        TargetAction::Show { id } => {
+            let list = daemon.targets_list(None).await?;
+            let found = list
+                .into_iter()
+                .find(|t| t.id == id || t.name.as_deref() == Some(id.as_str()) || t.target == id)
+                .ok_or_else(|| format!("saved target '{id}' not found"))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&found).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("ID:      {}", found.id);
+                println!("Kind:    {:?}", found.kind);
+                println!("Target:  {}", found.target);
+                if let Some(name) = &found.name {
+                    println!("Name:    {name}");
+                }
+                if let Some(sub) = &found.subdomain {
+                    println!("Subdom:  {sub}");
+                }
+                if let Some(dom) = &found.domain {
+                    println!("Domain:  {dom}");
+                }
+                let summary = found.summary_tags();
+                if !summary.is_empty() {
+                    println!("Summary: {}", summary.join(", "));
+                }
+            }
+            Ok(())
+        }
+        TargetAction::Start { id, detach, qr } => {
+            let list = daemon.targets_list(None).await?;
+            let resolved_id = list
+                .into_iter()
+                .find(|t| t.id == id || t.name.as_deref() == Some(id.as_str()) || t.target == id)
+                .map(|t| t.id)
+                .unwrap_or(id);
+            let snap = daemon
+                .targets_start(
+                    &resolved_id,
+                    &telpora_client::daemon::protocol::StartSavedTargetRequest::default(),
+                )
+                .await?;
+            print_tunnel_started(&daemon, &snap, qr, detach, json_out).await?;
+            if !detach {
+                stream_foreground_tunnel(&daemon, &snap).await;
+            }
+            Ok(())
+        }
+        TargetAction::Rm { id } => {
+            let list = daemon.targets_list(None).await?;
+            let resolved_id = list
+                .into_iter()
+                .find(|t| t.id == id || t.name.as_deref() == Some(id.as_str()) || t.target == id)
+                .map(|t| t.id)
+                .unwrap_or(id);
+            let removed = daemon.targets_delete(&resolved_id).await?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "id": resolved_id, "deleted": removed }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else if removed {
+                println!("Removed saved target {resolved_id}");
+            } else {
+                println!("Saved target {resolved_id} not found");
+            }
+            Ok(())
+        }
+    }
+}
+
 fn run_config_action(
     action: ConfigAction,
     config_dir: &Path,
@@ -1880,6 +2139,82 @@ fn run_config_action(
                 );
             }
             Ok(())
+        }
+        ConfigAction::Validate { file, kind } => {
+            let schema_kind = match kind.as_str() {
+                "stack" => telpora_client::toml_lint::TomlSchemaKind::Stack,
+                "preset" => telpora_client::toml_lint::TomlSchemaKind::Preset,
+                "decoder" => telpora_client::toml_lint::TomlSchemaKind::Decoder,
+                other => return Err(format!("unknown schema kind '{other}'")),
+            };
+            let raw = std::fs::read_to_string(&file)
+                .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+            let diags = telpora_client::toml_lint::validate_toml(schema_kind, &raw);
+            let error_count = diags
+                .iter()
+                .filter(|d| d.severity == telpora_client::toml_lint::TomlSeverity::Error)
+                .count();
+            let warning_count = diags
+                .iter()
+                .filter(|d| d.severity == telpora_client::toml_lint::TomlSeverity::Warning)
+                .count();
+
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "file": file.display().to_string(),
+                        "kind": kind,
+                        "valid": error_count == 0,
+                        "error_count": error_count,
+                        "warning_count": warning_count,
+                        "diagnostics": diags,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else if diags.is_empty() {
+                println!("OK: {} ({kind}) is valid.", file.display());
+            } else {
+                for d in &diags {
+                    let sev = match d.severity {
+                        telpora_client::toml_lint::TomlSeverity::Error => "error",
+                        telpora_client::toml_lint::TomlSeverity::Warning => "warning",
+                        telpora_client::toml_lint::TomlSeverity::Info => "info",
+                    };
+                    if let Some(hint) = &d.hint {
+                        eprintln!(
+                            "{}:{}:{}: {sev}: {} ({hint})",
+                            file.display(),
+                            d.line,
+                            d.column,
+                            d.message
+                        );
+                    } else {
+                        eprintln!(
+                            "{}:{}:{}: {sev}: {}",
+                            file.display(),
+                            d.line,
+                            d.column,
+                            d.message
+                        );
+                    }
+                }
+                if error_count == 0 {
+                    println!(
+                        "OK: {} ({kind}) is valid with {warning_count} warning(s).",
+                        file.display()
+                    );
+                }
+            }
+
+            if error_count > 0 {
+                Err(format!(
+                    "{} failed validation with {error_count} error(s) and {warning_count} warning(s)",
+                    file.display()
+                ))
+            } else {
+                Ok(())
+            }
         }
     }
 }

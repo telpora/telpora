@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::extract::{Extension, Path as AxumPath, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -26,12 +26,12 @@ use crate::daemon::protocol::{
     BreakpointsGlobalStatus, CaptureToggleRequest, CloudUrlResponse, ConfirmMcpPortRequest,
     ConnectionAuthState, DaemonEvent, DaemonHealthResponse, DaemonMetadata, DecoderSaveRequest,
     DecoderTestRequest, DeletePresetQuery, DetectFolderStackRequest, DiffRequest, ExportResponse,
-    HEADER_DAEMON_TOKEN, LinkStackFileRequest, ListPresetsQuery, McpPolicySnapshot,
-    McpPortOverrideView, OkResponse, PausedCapturesResponse, ProfileRecord, ProfileSnapshot,
-    ProvisionMcpTokenRequest, ResolveAllBreakpointsRequest, ResolveAllBreakpointsResponse,
-    ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest, SaveStackRequest,
-    StackEnvResponse, StopByQueryRequest, StopByQueryResponse, SwitchWorkspaceRequest,
-    WorkspacesResponse,
+    HEADER_DAEMON_TOKEN, LinkStackFileRequest, ListPresetsQuery, ListTargetsQuery,
+    McpPolicySnapshot, McpPortOverrideView, OkResponse, PausedCapturesResponse, ProfileRecord,
+    ProfileSnapshot, ProvisionMcpTokenRequest, ResolveAllBreakpointsRequest,
+    ResolveAllBreakpointsResponse, ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest,
+    SaveStackRequest, SaveTargetRequest, StackEnvResponse, StartSavedTargetRequest,
+    StopByQueryRequest, StopByQueryResponse, SwitchWorkspaceRequest, WorkspacesResponse,
 };
 use crate::daemon::refresh::{TokenRefreshCoordinator, TokenResolveError};
 use crate::daemon::store::DaemonStateStore;
@@ -62,10 +62,14 @@ use crate::stacks::{
     CachedPresetCatalog, PresetScope, SavedStack, StackPresetRecord, detect_project_stack,
     format_stack_env_exports, merge_presets, normalize_preset_slug, probe_stack_targets,
 };
-use crate::tunnel::config::ProjectConfig;
+use crate::targets::{
+    SavedTarget, SavedTargetPolicy, SavedTargetSecrets, TargetKind, TargetSecretUpdates,
+    canonical_target_key,
+};
+use crate::tunnel::config::{ProjectConfig, TunnelPolicyConfig};
 use crate::tunnel::manager::{
     ManagedTunnelSnapshot, StartHttpTunnelRequest, StartStackRequest, StartStaticFolderRequest,
-    StartTcpTunnelRequest, TunnelManager, TunnelManagerEvent, TunnelManagerPaths,
+    StartTcpTunnelRequest, TunnelManager, TunnelManagerEvent, TunnelManagerPaths, TunnelOrigin,
 };
 
 /// Default loopback port for the embedded Local Web Inspector.
@@ -99,6 +103,10 @@ impl Default for DaemonStartOptions {
     }
 }
 
+/// Authenticated caller origin derived strictly from the daemon IPC token (never request body).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CallerOrigin(TunnelOrigin);
+
 /// Shared runtime state held by the running `telporad` server.
 pub struct DaemonRuntime {
     pub inspector: Inspector,
@@ -106,6 +114,7 @@ pub struct DaemonRuntime {
     pub store: Arc<DaemonStateStore>,
     pub refresh: Arc<TokenRefreshCoordinator>,
     pub auth_token: String,
+    pub mcp_auth_token: String,
     pub inspector_url: Option<String>,
     pub log_path: PathBuf,
     pub meta_path: PathBuf,
@@ -349,8 +358,22 @@ impl DaemonServerHandle {
         };
 
         let auth_token = generate_hex_secret(32);
+        let mcp_auth_token = generate_hex_secret(32);
         let (events_tx, _) = broadcast::channel(512);
         let started_at_ms = now_unix_ms();
+
+        // Startup orphan secret GC: reclaim any `[target_secrets]` entries left behind by a prior crash.
+        let startup_kc =
+            Keychain::with_backend(Box::new(FileFallback::new(&credentials_path)), true);
+        if let Ok(reclaimed) = startup_kc.gc_orphan_target_secrets(&store.all_saved_target_ids())
+            && reclaimed > 0
+        {
+            append_log_to(
+                &log_path,
+                "INFO",
+                &format!("GC reclaimed {reclaimed} orphan target_secrets entries on startup"),
+            );
+        }
 
         let runtime = Arc::new(DaemonRuntime {
             inspector: inspector.clone(),
@@ -358,6 +381,7 @@ impl DaemonServerHandle {
             store,
             refresh,
             auth_token: auth_token.clone(),
+            mcp_auth_token: mcp_auth_token.clone(),
             inspector_url: inspector_url.clone(),
             log_path: log_path.clone(),
             meta_path: meta_path.clone(),
@@ -461,6 +485,7 @@ impl DaemonServerHandle {
                 bind_addr: None,
                 inspector_url: inspector_url.clone(),
                 auth_token,
+                mcp_auth_token,
             };
 
             let meta_bytes = serde_json::to_vec_pretty(&metadata).map_err(|e| e.to_string())?;
@@ -504,6 +529,7 @@ impl DaemonServerHandle {
                 bind_addr: Some(addr.to_string()),
                 inspector_url: inspector_url.clone(),
                 auth_token,
+                mcp_auth_token,
             };
 
             let meta_bytes = serde_json::to_vec_pretty(&metadata).map_err(|e| e.to_string())?;
@@ -702,6 +728,10 @@ fn build_daemon_router(runtime: Arc<DaemonRuntime>) -> Router {
         .route("/v1/decoders/reload", post(api_decoders_reload))
         // Discovery & MCP Policy
         .route("/v1/services/discover", get(api_services_discover))
+        // Daemon-Owned Persistent Saved Targets (D28)
+        .route("/v1/targets", get(api_targets_list).post(api_targets_save))
+        .route("/v1/targets/{id}", delete(api_targets_delete))
+        .route("/v1/targets/{id}/start", post(api_targets_start))
         .route("/v1/mcp/policy", get(api_mcp_policy_get))
         .route("/v1/mcp/policy/confirm", post(api_mcp_policy_confirm))
         .route("/v1/mcp/policy/{port}", delete(api_mcp_policy_revoke))
@@ -728,7 +758,7 @@ fn build_daemon_router(runtime: Arc<DaemonRuntime>) -> Router {
 
 async fn verify_daemon_token(
     State(runtime): State<Arc<DaemonRuntime>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let provided = req
@@ -736,17 +766,26 @@ async fn verify_daemon_token(
         .get(HEADER_DAEMON_TOKEN)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let ok: bool = provided
+    let is_user: bool = provided
         .as_bytes()
         .ct_eq(runtime.auth_token.as_bytes())
         .into();
-    if !ok {
+    let is_mcp: bool = !is_user
+        && !runtime.mcp_auth_token.is_empty()
+        && bool::from(provided.as_bytes().ct_eq(runtime.mcp_auth_token.as_bytes()));
+    if !is_user && !is_mcp {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "unauthorized daemon IPC token" })),
         )
             .into_response();
     }
+    let origin = if is_mcp {
+        TunnelOrigin::Mcp
+    } else {
+        TunnelOrigin::User
+    };
+    req.extensions_mut().insert(CallerOrigin(origin));
     next.run(req).await
 }
 
@@ -1249,32 +1288,516 @@ async fn api_tunnels_list(
     Json(rt.tunnels.list())
 }
 
+fn resolve_server_scope(
+    rt: &DaemonRuntime,
+    requested_profile: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let store = ProfileStore::load(&rt.profiles_path).map_err(|e| e.to_string())?;
+    let profile = match requested_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => store
+            .get(name)
+            .ok_or_else(|| format!("profile '{name}' not found"))?,
+        None => store
+            .active()
+            .ok_or_else(|| "no active profile configured".to_owned())?,
+    };
+    Ok((
+        profile.name.clone(),
+        profile.workspace_id.map(|id| id.to_string()),
+    ))
+}
+
+fn merge_policy_with_saved(
+    req_policy: &mut TunnelPolicyConfig,
+    saved_policy: &SavedTargetPolicy,
+    saved_secrets: &SavedTargetSecrets,
+) {
+    if req_policy.allow_cidrs.is_empty() {
+        req_policy.allow_cidrs = saved_policy.allow_cidrs.clone();
+    }
+    if req_policy.deny_cidrs.is_empty() {
+        req_policy.deny_cidrs = saved_policy.deny_cidrs.clone();
+    }
+    if req_policy.allow_presets.is_empty() {
+        req_policy.allow_presets = saved_policy.allow_presets.clone();
+    }
+    if req_policy.email_auth.is_empty() {
+        req_policy.email_auth = saved_policy.email_auth.clone();
+    }
+    if req_policy.rate_limit_rpm.is_none() {
+        req_policy.rate_limit_rpm = saved_policy.rate_limit_rpm;
+    }
+    if req_policy.max_payload_bytes.is_none() {
+        req_policy.max_payload_bytes = saved_policy.max_payload_bytes;
+    }
+    if req_policy.basic_auth.is_none() {
+        req_policy.basic_auth = saved_secrets.basic_auth.clone();
+    }
+    if req_policy.bearer_token.is_none() {
+        req_policy.bearer_token = saved_secrets.bearer_token.clone();
+    }
+    if req_policy.verify_webhook.is_none() {
+        req_policy.verify_webhook = saved_secrets.verify_webhook.clone();
+    }
+}
+
+fn normalize_opt_str(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
 async fn api_tunnels_start_http(
     State(rt): State<Arc<DaemonRuntime>>,
-    Json(req): Json<StartHttpTunnelRequest>,
+    Extension(caller): Extension<CallerOrigin>,
+    Json(mut req): Json<StartHttpTunnelRequest>,
 ) -> Response {
+    // Derive effective origin strictly from authenticated token; MCP can NEVER spoof User or touch SavedTargets.
+    let effective_origin = if caller.0 == TunnelOrigin::Mcp {
+        TunnelOrigin::Mcp
+    } else {
+        req.origin
+    };
+    req.origin = effective_origin;
+    if effective_origin == TunnelOrigin::Mcp {
+        req.apply_saved = false;
+        req.save_target = false;
+        req.saved_target_id = None;
+        req.secret_updates = TargetSecretUpdates::default();
+    }
+
+    let mut active_scope: Option<(String, Option<String>)> = None;
+    let mut resolved_saved_id: Option<String> = None;
+
+    if effective_origin == TunnelOrigin::User && (req.apply_saved || req.save_target) {
+        let Ok((prof_name, ws_id)) = resolve_server_scope(&rt, req.profile.as_deref()) else {
+            // Fall through to TunnelManager::start_http so standard "no active profile" error surfaces.
+            return match rt.tunnels.start_http(req).await {
+                Ok(snap) => Json(snap).into_response(),
+                Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+            };
+        };
+        active_scope = Some((prof_name.clone(), ws_id.clone()));
+
+        let target_key = match canonical_target_key(TargetKind::Http, &req.target) {
+            Ok(k) => k,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+        };
+        let kc = rt.keychain();
+
+        if req.apply_saved
+            && let Some(saved) =
+                rt.store
+                    .find_saved_target_by_key(&prof_name, ws_id.as_deref(), &target_key)
+        {
+            let secrets = match kc.get_target_secrets(&saved.id) {
+                Ok(s) => s,
+                Err(e) => {
+                    return err_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed loading saved target secrets: {e}"),
+                    );
+                }
+            };
+            if req.name.is_none() {
+                req.name = saved.name.clone();
+            }
+            if req.subdomain.is_none() && req.domain.is_none() {
+                req.subdomain = saved.subdomain.clone();
+                req.domain = saved.domain.clone();
+            }
+            if req.region.is_none() {
+                req.region = saved.region.clone();
+            }
+            if req.host_header.is_none() {
+                req.host_header = saved.host_header.clone();
+            }
+            if req.routes.is_empty() {
+                req.routes = saved.routes.clone();
+            }
+            if req.request_headers.is_empty() {
+                req.request_headers = saved.request_headers.clone();
+            }
+            if req.response_headers.is_empty() {
+                req.response_headers = saved.response_headers.clone();
+            }
+            req.prevent_cors = req
+                .override_prevent_cors
+                .unwrap_or(req.prevent_cors || saved.prevent_cors);
+            req.no_vite = req.no_vite || saved.no_vite;
+            req.no_inbox_replay = req.no_inbox_replay || saved.no_inbox_replay;
+            merge_policy_with_saved(&mut req.policy, &saved.policy, &secrets);
+            resolved_saved_id = Some(saved.id);
+        } else if let Some(ov) = req.override_prevent_cors {
+            req.prevent_cors = ov;
+        }
+
+        if req.save_target {
+            let candidate = SavedTarget {
+                id: req
+                    .saved_target_id
+                    .clone()
+                    .or_else(|| resolved_saved_id.clone())
+                    .unwrap_or_else(|| format!("tgt_{}", Uuid::new_v4().simple())),
+                profile: prof_name.clone(),
+                workspace_id: ws_id.clone(),
+                kind: TargetKind::Http,
+                target_key,
+                target: req.target.trim().to_owned(),
+                source: normalize_opt_str(req.source.clone()),
+                name: normalize_opt_str(req.name.clone()),
+                subdomain: normalize_opt_str(req.subdomain.clone()),
+                domain: normalize_opt_str(req.domain.clone()),
+                region: normalize_opt_str(req.region.clone()),
+                remote_port: None,
+                host_header: normalize_opt_str(req.host_header.clone()),
+                routes: req.routes.clone(),
+                request_headers: req.request_headers.clone(),
+                response_headers: req.response_headers.clone(),
+                prevent_cors: req.prevent_cors,
+                no_vite: req.no_vite,
+                no_inbox_replay: req.no_inbox_replay,
+                spa: false,
+                dir_listing: false,
+                policy: SavedTargetPolicy::from_policy_config(&req.policy),
+                secrets: Default::default(),
+                updated_at_ms: now_unix_ms(),
+                last_used_at_ms: None,
+            };
+            match rt
+                .store
+                .save_target_with_secrets(candidate, &req.secret_updates, &kc)
+            {
+                Ok((saved, hydrated_secrets)) => {
+                    resolved_saved_id = Some(saved.id);
+                    // Hydrate Keep secrets onto req.policy before starting the tunnel.
+                    if req.policy.basic_auth.is_none() {
+                        req.policy.basic_auth = hydrated_secrets.basic_auth;
+                    }
+                    if req.policy.bearer_token.is_none() {
+                        req.policy.bearer_token = hydrated_secrets.bearer_token;
+                    }
+                    if req.policy.verify_webhook.is_none() {
+                        req.policy.verify_webhook = hydrated_secrets.verify_webhook;
+                    }
+                    let _ = rt.events_tx.send(DaemonEvent::TargetsChanged);
+                }
+                Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+            }
+        }
+    } else if let Some(ov) = req.override_prevent_cors {
+        req.prevent_cors = ov;
+    }
+
+    req.saved_target_id = resolved_saved_id.clone();
+
     match rt.tunnels.start_http(req).await {
-        Ok(snap) => Json(snap).into_response(),
+        Ok(snap) => {
+            if let (Some(id), Some((prof_name, ws_id))) = (resolved_saved_id, active_scope) {
+                let _ = rt.store.touch_saved_target_used(
+                    &id,
+                    &prof_name,
+                    ws_id.as_deref(),
+                    now_unix_ms(),
+                );
+                let _ = rt.events_tx.send(DaemonEvent::TargetsChanged);
+            }
+            Json(snap).into_response()
+        }
         Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
     }
 }
 
 async fn api_tunnels_start_tcp(
     State(rt): State<Arc<DaemonRuntime>>,
-    Json(req): Json<StartTcpTunnelRequest>,
+    Extension(caller): Extension<CallerOrigin>,
+    Json(mut req): Json<StartTcpTunnelRequest>,
 ) -> Response {
+    let effective_origin = if caller.0 == TunnelOrigin::Mcp {
+        TunnelOrigin::Mcp
+    } else {
+        req.origin
+    };
+    req.origin = effective_origin;
+    if effective_origin == TunnelOrigin::Mcp {
+        req.apply_saved = false;
+        req.save_target = false;
+        req.saved_target_id = None;
+    }
+
+    let mut active_scope: Option<(String, Option<String>)> = None;
+    let mut resolved_saved_id: Option<String> = None;
+
+    if effective_origin == TunnelOrigin::User && (req.apply_saved || req.save_target) {
+        let Ok((prof_name, ws_id)) = resolve_server_scope(&rt, req.profile.as_deref()) else {
+            return match rt.tunnels.start_tcp(req).await {
+                Ok(snap) => Json(snap).into_response(),
+                Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+            };
+        };
+        active_scope = Some((prof_name.clone(), ws_id.clone()));
+
+        let target_key = match canonical_target_key(TargetKind::Tcp, &req.target) {
+            Ok(k) => k,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+        };
+        let kc = rt.keychain();
+
+        if req.apply_saved
+            && let Some(saved) =
+                rt.store
+                    .find_saved_target_by_key(&prof_name, ws_id.as_deref(), &target_key)
+        {
+            if req.name.is_none() {
+                req.name = saved.name.clone();
+            }
+            if req.remote_port.is_none() {
+                req.remote_port = saved.remote_port;
+            }
+            if req.region.is_none() {
+                req.region = saved.region.clone();
+            }
+            if req.allow_cidrs.is_empty() {
+                req.allow_cidrs = saved.policy.allow_cidrs.clone();
+            }
+            if req.deny_cidrs.is_empty() {
+                req.deny_cidrs = saved.policy.deny_cidrs.clone();
+            }
+            resolved_saved_id = Some(saved.id);
+        }
+
+        if req.save_target {
+            let candidate = SavedTarget {
+                id: req
+                    .saved_target_id
+                    .clone()
+                    .or_else(|| resolved_saved_id.clone())
+                    .unwrap_or_else(|| format!("tgt_{}", Uuid::new_v4().simple())),
+                profile: prof_name.clone(),
+                workspace_id: ws_id.clone(),
+                kind: TargetKind::Tcp,
+                target_key,
+                target: req.target.trim().to_owned(),
+                source: Some("tcp".to_owned()),
+                name: normalize_opt_str(req.name.clone()),
+                subdomain: None,
+                domain: None,
+                region: normalize_opt_str(req.region.clone()),
+                remote_port: req.remote_port,
+                host_header: None,
+                routes: Vec::new(),
+                request_headers: Vec::new(),
+                response_headers: Vec::new(),
+                prevent_cors: false,
+                no_vite: false,
+                no_inbox_replay: false,
+                spa: false,
+                dir_listing: false,
+                policy: SavedTargetPolicy {
+                    allow_cidrs: req.allow_cidrs.clone(),
+                    deny_cidrs: req.deny_cidrs.clone(),
+                    ..Default::default()
+                },
+                secrets: Default::default(),
+                updated_at_ms: now_unix_ms(),
+                last_used_at_ms: None,
+            };
+            match rt
+                .store
+                .save_target_with_secrets(candidate, &TargetSecretUpdates::default(), &kc)
+            {
+                Ok((saved, _)) => {
+                    resolved_saved_id = Some(saved.id);
+                    let _ = rt.events_tx.send(DaemonEvent::TargetsChanged);
+                }
+                Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+            }
+        }
+    }
+
+    req.saved_target_id = resolved_saved_id.clone();
+
     match rt.tunnels.start_tcp(req).await {
-        Ok(snap) => Json(snap).into_response(),
+        Ok(snap) => {
+            if let (Some(id), Some((prof_name, ws_id))) = (resolved_saved_id, active_scope) {
+                let _ = rt.store.touch_saved_target_used(
+                    &id,
+                    &prof_name,
+                    ws_id.as_deref(),
+                    now_unix_ms(),
+                );
+                let _ = rt.events_tx.send(DaemonEvent::TargetsChanged);
+            }
+            Json(snap).into_response()
+        }
         Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
     }
 }
 
 async fn api_tunnels_start_static(
     State(rt): State<Arc<DaemonRuntime>>,
-    Json(req): Json<StartStaticFolderRequest>,
+    Extension(caller): Extension<CallerOrigin>,
+    Json(mut req): Json<StartStaticFolderRequest>,
 ) -> Response {
+    let effective_origin = if caller.0 == TunnelOrigin::Mcp {
+        TunnelOrigin::Mcp
+    } else {
+        req.origin
+    };
+    req.origin = effective_origin;
+    if effective_origin == TunnelOrigin::Mcp {
+        req.apply_saved = false;
+        req.save_target = false;
+        req.saved_target_id = None;
+        req.secret_updates = TargetSecretUpdates::default();
+    }
+
+    let mut active_scope: Option<(String, Option<String>)> = None;
+    let mut resolved_saved_id: Option<String> = None;
+
+    if effective_origin == TunnelOrigin::User && (req.apply_saved || req.save_target) {
+        let Ok((prof_name, ws_id)) = resolve_server_scope(&rt, req.profile.as_deref()) else {
+            return match rt.tunnels.start_static_folder(req).await {
+                Ok(snap) => Json(snap).into_response(),
+                Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+            };
+        };
+        active_scope = Some((prof_name.clone(), ws_id.clone()));
+
+        let target_key = match canonical_target_key(TargetKind::Static, &req.folder_path) {
+            Ok(k) => k,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+        };
+        let kc = rt.keychain();
+
+        if req.apply_saved
+            && let Some(saved) =
+                rt.store
+                    .find_saved_target_by_key(&prof_name, ws_id.as_deref(), &target_key)
+        {
+            let secrets = match kc.get_target_secrets(&saved.id) {
+                Ok(s) => s,
+                Err(e) => {
+                    return err_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed loading saved target secrets: {e}"),
+                    );
+                }
+            };
+            if req.name.is_none() {
+                req.name = saved.name.clone();
+            }
+            if req.subdomain.is_none() && req.domain.is_none() {
+                req.subdomain = saved.subdomain.clone();
+                req.domain = saved.domain.clone();
+            }
+            if req.region.is_none() {
+                req.region = saved.region.clone();
+            }
+            req.spa = req.override_spa.unwrap_or(req.spa || saved.spa);
+            req.dir_listing = req
+                .override_dir_listing
+                .unwrap_or(req.dir_listing || saved.dir_listing);
+            req.prevent_cors = req
+                .override_prevent_cors
+                .unwrap_or(req.prevent_cors || saved.prevent_cors);
+            merge_policy_with_saved(&mut req.policy, &saved.policy, &secrets);
+            resolved_saved_id = Some(saved.id);
+        } else {
+            if let Some(ov) = req.override_spa {
+                req.spa = ov;
+            }
+            if let Some(ov) = req.override_dir_listing {
+                req.dir_listing = ov;
+            }
+            if let Some(ov) = req.override_prevent_cors {
+                req.prevent_cors = ov;
+            }
+        }
+
+        if req.save_target {
+            let abs_folder = crate::clean_canonical(PathBuf::from(req.folder_path.trim()));
+            let candidate = SavedTarget {
+                id: req
+                    .saved_target_id
+                    .clone()
+                    .or_else(|| resolved_saved_id.clone())
+                    .unwrap_or_else(|| format!("tgt_{}", Uuid::new_v4().simple())),
+                profile: prof_name.clone(),
+                workspace_id: ws_id.clone(),
+                kind: TargetKind::Static,
+                target_key,
+                target: abs_folder.display().to_string(),
+                source: Some("static".to_owned()),
+                name: normalize_opt_str(req.name.clone()).or_else(|| {
+                    abs_folder
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                }),
+                subdomain: normalize_opt_str(req.subdomain.clone()),
+                domain: normalize_opt_str(req.domain.clone()),
+                region: normalize_opt_str(req.region.clone()),
+                remote_port: None,
+                host_header: None,
+                routes: Vec::new(),
+                request_headers: Vec::new(),
+                response_headers: Vec::new(),
+                prevent_cors: req.prevent_cors,
+                no_vite: false,
+                no_inbox_replay: false,
+                spa: req.spa,
+                dir_listing: req.dir_listing,
+                policy: SavedTargetPolicy::from_policy_config(&req.policy),
+                secrets: Default::default(),
+                updated_at_ms: now_unix_ms(),
+                last_used_at_ms: None,
+            };
+            match rt
+                .store
+                .save_target_with_secrets(candidate, &req.secret_updates, &kc)
+            {
+                Ok((saved, hydrated_secrets)) => {
+                    resolved_saved_id = Some(saved.id);
+                    if req.policy.basic_auth.is_none() {
+                        req.policy.basic_auth = hydrated_secrets.basic_auth;
+                    }
+                    if req.policy.bearer_token.is_none() {
+                        req.policy.bearer_token = hydrated_secrets.bearer_token;
+                    }
+                    if req.policy.verify_webhook.is_none() {
+                        req.policy.verify_webhook = hydrated_secrets.verify_webhook;
+                    }
+                    let _ = rt.events_tx.send(DaemonEvent::TargetsChanged);
+                }
+                Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+            }
+        }
+    } else {
+        if let Some(ov) = req.override_spa {
+            req.spa = ov;
+        }
+        if let Some(ov) = req.override_dir_listing {
+            req.dir_listing = ov;
+        }
+        if let Some(ov) = req.override_prevent_cors {
+            req.prevent_cors = ov;
+        }
+    }
+
+    req.saved_target_id = resolved_saved_id.clone();
+
     match rt.tunnels.start_static_folder(req).await {
-        Ok(snap) => Json(snap).into_response(),
+        Ok(snap) => {
+            if let (Some(id), Some((prof_name, ws_id))) = (resolved_saved_id, active_scope) {
+                let _ = rt.store.touch_saved_target_used(
+                    &id,
+                    &prof_name,
+                    ws_id.as_deref(),
+                    now_unix_ms(),
+                );
+                let _ = rt.events_tx.send(DaemonEvent::TargetsChanged);
+            }
+            Json(snap).into_response()
+        }
         Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
     }
 }
@@ -1666,8 +2189,279 @@ fn reload_decoders_inner(rt: &DaemonRuntime) {
     let _ = rt.events_tx.send(DaemonEvent::RulesChanged);
 }
 
-async fn api_services_discover() -> Json<Vec<DiscoveredService>> {
-    Json(discover_local_services(&[]).await)
+async fn api_services_discover(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Extension(caller): Extension<CallerOrigin>,
+) -> Json<Vec<DiscoveredService>> {
+    let mut svcs = discover_local_services(&[]).await;
+    // Never expose SavedTarget metadata to MCP callers.
+    if caller.0 == TunnelOrigin::User
+        && let Ok((prof_name, ws_id)) = resolve_server_scope(&rt, None)
+    {
+        for svc in &mut svcs {
+            if let Some(ref key) = svc.target_key {
+                svc.saved_target =
+                    rt.store
+                        .find_saved_target_by_key(&prof_name, ws_id.as_deref(), key);
+            }
+        }
+    }
+    Json(svcs)
+}
+
+async fn api_targets_list(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Extension(caller): Extension<CallerOrigin>,
+    Query(query): Query<ListTargetsQuery>,
+) -> Response {
+    if caller.0 == TunnelOrigin::Mcp {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "saved targets are not accessible to MCP clients".to_owned(),
+        );
+    }
+    let Ok((prof_name, ws_id)) = resolve_server_scope(&rt, None) else {
+        return Json(Vec::<SavedTarget>::new()).into_response();
+    };
+    Json(
+        rt.store
+            .list_saved_targets(&prof_name, ws_id.as_deref(), query.kind),
+    )
+    .into_response()
+}
+
+async fn api_targets_save(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Extension(caller): Extension<CallerOrigin>,
+    Json(req): Json<SaveTargetRequest>,
+) -> Response {
+    if caller.0 == TunnelOrigin::Mcp {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "saved targets are not accessible to MCP clients".to_owned(),
+        );
+    }
+    let (prof_name, ws_id) = match resolve_server_scope(&rt, None) {
+        Ok(scope) => scope,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
+    let target_key = match canonical_target_key(req.kind, &req.target) {
+        Ok(k) => k,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
+    let display_target = if req.kind == TargetKind::Static {
+        crate::clean_canonical(PathBuf::from(req.target.trim()))
+            .display()
+            .to_string()
+    } else {
+        req.target.trim().to_owned()
+    };
+
+    let candidate = SavedTarget {
+        id: req
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("tgt_{}", Uuid::new_v4().simple())),
+        profile: prof_name,
+        workspace_id: ws_id,
+        kind: req.kind,
+        target_key,
+        target: display_target,
+        source: normalize_opt_str(req.source),
+        name: normalize_opt_str(req.name),
+        subdomain: normalize_opt_str(req.subdomain),
+        domain: normalize_opt_str(req.domain),
+        region: normalize_opt_str(req.region),
+        remote_port: req.remote_port,
+        host_header: normalize_opt_str(req.host_header),
+        routes: req.routes,
+        request_headers: req.request_headers,
+        response_headers: req.response_headers,
+        prevent_cors: req.prevent_cors,
+        no_vite: req.no_vite,
+        no_inbox_replay: req.no_inbox_replay,
+        spa: req.spa,
+        dir_listing: req.dir_listing,
+        policy: req.policy,
+        secrets: Default::default(),
+        updated_at_ms: now_unix_ms(),
+        last_used_at_ms: None,
+    };
+
+    let kc = rt.keychain();
+    match rt
+        .store
+        .save_target_with_secrets(candidate, &req.secret_updates, &kc)
+    {
+        Ok((saved, _)) => {
+            let _ = rt.events_tx.send(DaemonEvent::TargetsChanged);
+            Json(saved).into_response()
+        }
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_targets_delete(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Extension(caller): Extension<CallerOrigin>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if caller.0 == TunnelOrigin::Mcp {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "saved targets are not accessible to MCP clients".to_owned(),
+        );
+    }
+    let (prof_name, ws_id) = match resolve_server_scope(&rt, None) {
+        Ok(scope) => scope,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
+    let kc = rt.keychain();
+    match rt
+        .store
+        .delete_target_with_secrets(&id, &prof_name, ws_id.as_deref(), &kc)
+    {
+        Ok(true) => {
+            let _ = rt.events_tx.send(DaemonEvent::TargetsChanged);
+            Json(OkResponse { ok: true }).into_response()
+        }
+        Ok(false) => err_json(
+            StatusCode::NOT_FOUND,
+            format!("saved target '{id}' not found"),
+        ),
+        Err(msg) => err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+async fn api_targets_start(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Extension(caller): Extension<CallerOrigin>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<StartSavedTargetRequest>>,
+) -> Response {
+    if caller.0 == TunnelOrigin::Mcp {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "saved targets are not accessible to MCP clients".to_owned(),
+        );
+    }
+    let (prof_name, ws_id) = match resolve_server_scope(&rt, None) {
+        Ok(scope) => scope,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
+    let Some(saved) = rt
+        .store
+        .find_saved_target_in_scope(&id, &prof_name, ws_id.as_deref())
+    else {
+        return err_json(
+            StatusCode::NOT_FOUND,
+            format!("saved target '{id}' not found"),
+        );
+    };
+    let kc = rt.keychain();
+    let secrets = match kc.get_target_secrets(&saved.id) {
+        Ok(s) => s,
+        Err(e) => {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed loading saved target secrets: {e}"),
+            );
+        }
+    };
+    let extra = body.map(|Json(b)| b).unwrap_or_default();
+    let policy = saved.policy.to_policy_config(&secrets);
+
+    let result = match saved.kind {
+        TargetKind::Http => {
+            rt.tunnels
+                .start_http(StartHttpTunnelRequest {
+                    profile: Some(prof_name.clone()),
+                    name: saved.name.clone(),
+                    target: saved.target.clone(),
+                    subdomain: saved.subdomain.clone(),
+                    domain: saved.domain.clone(),
+                    region: saved.region.clone(),
+                    edge_url: extra.edge_url,
+                    routes: saved.routes.clone(),
+                    host_header: saved.host_header.clone(),
+                    request_headers: saved.request_headers.clone(),
+                    response_headers: saved.response_headers.clone(),
+                    prevent_cors: saved.prevent_cors,
+                    no_vite: saved.no_vite,
+                    cwd: extra.cwd,
+                    no_inbox_replay: saved.no_inbox_replay,
+                    policy,
+                    origin: TunnelOrigin::User,
+                    ttl_secs: None,
+                    apply_saved: false,
+                    save_target: false,
+                    source: saved.source.clone(),
+                    saved_target_id: Some(saved.id.clone()),
+                    secret_updates: TargetSecretUpdates::default(),
+                    override_prevent_cors: None,
+                })
+                .await
+        }
+        TargetKind::Static => {
+            rt.tunnels
+                .start_static_folder(StartStaticFolderRequest {
+                    profile: Some(prof_name.clone()),
+                    name: saved.name.clone(),
+                    folder_path: saved.target.clone(),
+                    subdomain: saved.subdomain.clone(),
+                    domain: saved.domain.clone(),
+                    region: saved.region.clone(),
+                    edge_url: extra.edge_url,
+                    spa: saved.spa,
+                    dir_listing: saved.dir_listing,
+                    prevent_cors: saved.prevent_cors,
+                    policy,
+                    origin: TunnelOrigin::User,
+                    ttl_secs: None,
+                    apply_saved: false,
+                    save_target: false,
+                    saved_target_id: Some(saved.id.clone()),
+                    secret_updates: TargetSecretUpdates::default(),
+                    override_spa: None,
+                    override_dir_listing: None,
+                    override_prevent_cors: None,
+                })
+                .await
+        }
+        TargetKind::Tcp => {
+            rt.tunnels
+                .start_tcp(StartTcpTunnelRequest {
+                    profile: Some(prof_name.clone()),
+                    name: saved.name.clone(),
+                    target: saved.target.clone(),
+                    remote_port: saved.remote_port,
+                    region: saved.region.clone(),
+                    edge_url: extra.edge_url,
+                    allow_cidrs: saved.policy.allow_cidrs.clone(),
+                    deny_cidrs: saved.policy.deny_cidrs.clone(),
+                    origin: TunnelOrigin::User,
+                    ttl_secs: None,
+                    apply_saved: false,
+                    save_target: false,
+                    saved_target_id: Some(saved.id.clone()),
+                })
+                .await
+        }
+    };
+
+    match result {
+        Ok(snap) => {
+            let _ = rt.store.touch_saved_target_used(
+                &saved.id,
+                &prof_name,
+                ws_id.as_deref(),
+                now_unix_ms(),
+            );
+            let _ = rt.events_tx.send(DaemonEvent::TargetsChanged);
+            Json(snap).into_response()
+        }
+        Err(msg) => err_json(StatusCode::BAD_REQUEST, msg),
+    }
 }
 
 async fn api_mcp_policy_get(State(rt): State<Arc<DaemonRuntime>>) -> Response {

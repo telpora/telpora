@@ -1,7 +1,9 @@
 //! Tunnel lifecycle, service discovery, and QR rendering Tauri commands.
 
 use tauri::State;
+use telpora_client::daemon::protocol::{SaveTargetRequest, StartSavedTargetRequest};
 use telpora_client::detect::services::DiscoveredService;
+use telpora_client::targets::{SavedTarget, TargetKind};
 use telpora_client::tunnel::manager::{
     ManagedTunnelSnapshot, StartHttpTunnelRequest, StartStaticFolderRequest, StartTcpTunnelRequest,
     render_qr_svg,
@@ -67,4 +69,39 @@ pub async fn discover_local_services(
 #[tauri::command]
 pub fn render_tunnel_qr(url: String) -> Result<String, String> {
     render_qr_svg(&url)
+}
+
+#[tauri::command]
+pub async fn list_saved_targets(
+    state: State<'_, AppState>,
+    kind: Option<TargetKind>,
+) -> Result<Vec<SavedTarget>, String> {
+    let daemon = state.daemon().await?;
+    daemon.targets_list(kind).await
+}
+
+#[tauri::command]
+pub async fn save_target(
+    state: State<'_, AppState>,
+    request: SaveTargetRequest,
+) -> Result<SavedTarget, String> {
+    let daemon = state.daemon().await?;
+    daemon.targets_save(&request).await
+}
+
+#[tauri::command]
+pub async fn delete_saved_target(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let daemon = state.daemon().await?;
+    daemon.targets_delete(&id).await
+}
+
+#[tauri::command]
+pub async fn start_saved_target(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ManagedTunnelSnapshot, String> {
+    let daemon = state.daemon().await?;
+    daemon
+        .targets_start(&id, &StartSavedTargetRequest::default())
+        .await
 }

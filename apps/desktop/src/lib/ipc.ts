@@ -24,11 +24,17 @@ import type {
   ProjectConfig,
   RegionInfo,
   RuleMatchPreview,
+  SaveTargetInput,
   SavedStack,
+  SavedTarget,
   ServiceStatus,
   StackEnvResponse,
   StackPresetRecord,
   TargetHealth,
+  TargetKind,
+  TargetSecretUpdates,
+  TomlDiagnostic,
+  TomlSchemaKind,
   TrafficStats,
   WorkspaceSummary,
 } from "@telpora/shared";
@@ -92,6 +98,11 @@ export interface StartHttpTunnelInput {
   response_headers?: string[];
   prevent_cors?: boolean;
   no_vite?: boolean;
+  apply_saved?: boolean;
+  save_target?: boolean;
+  source?: string | null;
+  saved_target_id?: string | null;
+  secret_updates?: TargetSecretUpdates;
   policy?: {
     allow_cidrs?: string[];
     deny_cidrs?: string[];
@@ -113,6 +124,9 @@ export interface StartTcpTunnelInput {
   region?: string | null;
   allow_cidrs?: string[];
   deny_cidrs?: string[];
+  apply_saved?: boolean;
+  save_target?: boolean;
+  saved_target_id?: string | null;
 }
 
 export interface StartStaticFolderInput {
@@ -125,6 +139,10 @@ export interface StartStaticFolderInput {
   spa?: boolean;
   dir_listing?: boolean;
   prevent_cors?: boolean;
+  apply_saved?: boolean;
+  save_target?: boolean;
+  saved_target_id?: string | null;
+  secret_updates?: TargetSecretUpdates;
   policy?: StartHttpTunnelInput["policy"];
 }
 
@@ -308,6 +326,11 @@ export const ipc = {
   stopAllTunnels: () => call<void>("stop_all_tunnels"),
   discoverLocalServices: () => call<DiscoveredService[]>("discover_local_services"),
   renderTunnelQr: (url: string) => call<string>("render_tunnel_qr", { url }),
+  listSavedTargets: (kind?: TargetKind | null) =>
+    call<SavedTarget[]>("list_saved_targets", { kind: kind ?? null }),
+  saveTarget: (request: SaveTargetInput) => call<SavedTarget>("save_target", { request }),
+  deleteSavedTarget: (id: string) => call<boolean>("delete_saved_target", { id }),
+  startSavedTarget: (id: string) => call<ManagedTunnel>("start_saved_target", { id }),
 
   // Inspector, Breakpoints, Mocks
   listInspectorEntries: (filter?: Record<string, unknown>) =>
@@ -356,6 +379,8 @@ export const ipc = {
 
   // Stacks & Presets (D20)
   parseStackToml: (rawToml: string) => call<ProjectConfig>("parse_stack_toml", { rawToml }),
+  validateToml: (kind: TomlSchemaKind, rawToml: string) =>
+    call<TomlDiagnostic[]>("validate_toml", { kind, rawToml }),
   formatStackToml: (config: ProjectConfig) => call<string>("format_stack_toml", { config }),
   loadStackFile: (path: string) => call<string>("load_stack_file", { path }),
   saveStackFile: (path: string, rawToml: string) =>

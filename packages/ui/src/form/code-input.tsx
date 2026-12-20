@@ -16,6 +16,13 @@ import { tags } from "@lezer/highlight";
 import { cn } from "../lib/cn";
 import { Field } from "./field";
 import { useFieldError, useFormContext } from "./form-context";
+import {
+  createLintExtension,
+  createTomlAutocompleteExtension,
+  createTomlHoverExtension,
+  type CodeDiagnostic,
+  type TomlEditorSchema,
+} from "./toml-support";
 
 export type CodeLanguage = "json" | "javascript" | "html" | "css" | "xml" | "toml" | "text";
 
@@ -142,6 +149,97 @@ const telporaEditorTheme = EditorView.theme({
     color: "var(--popover-foreground)",
     border: "1px solid var(--border)",
     borderRadius: "10px",
+    boxShadow: "0 8px 24px -6px rgb(0 0 0 / 0.25)",
+    overflow: "hidden",
+  },
+  ".cm-tooltip-autocomplete > ul": {
+    fontFamily: "var(--font-mono)",
+    fontSize: "11.5px",
+    maxHeight: "220px",
+  },
+  ".cm-tooltip-autocomplete > ul > li": {
+    padding: "4px 10px",
+  },
+  ".cm-tooltip-autocomplete > ul > li[aria-selected]": {
+    backgroundColor: "color-mix(in srgb, var(--brand-accent) 18%, transparent)",
+    color: "var(--foreground)",
+  },
+  ".cm-completionDetail": {
+    color: "var(--muted-foreground)",
+    marginLeft: "8px",
+    fontSize: "10.5px",
+  },
+  ".cm-completionInfo": {
+    padding: "8px 10px",
+    fontSize: "11.5px",
+    lineHeight: "1.45",
+    color: "var(--muted-foreground)",
+    borderLeft: "1px solid var(--border)",
+    maxWidth: "280px",
+    whiteSpace: "pre-wrap",
+  },
+  ".cm-toml-hover": {
+    padding: "8px 10px",
+    maxWidth: "320px",
+    fontSize: "11.5px",
+    lineHeight: "1.45",
+  },
+  ".cm-toml-hover-title": {
+    fontFamily: "var(--font-mono)",
+    fontWeight: "600",
+    color: "var(--foreground)",
+    marginBottom: "3px",
+  },
+  ".cm-toml-hover-badge": {
+    fontSize: "10px",
+    fontWeight: "500",
+    padding: "1px 5px",
+    borderRadius: "4px",
+    backgroundColor: "var(--muted)",
+    color: "var(--muted-foreground)",
+  },
+  ".cm-toml-hover-desc": {
+    color: "var(--muted-foreground)",
+  },
+  ".cm-toml-hover-example": {
+    marginTop: "4px",
+    fontFamily: "var(--font-mono)",
+    fontSize: "10.5px",
+    color: "var(--foreground)",
+    opacity: "0.85",
+  },
+  ".cm-lintRange-error": {
+    backgroundImage: "none",
+    textDecoration: "underline wavy var(--destructive)",
+    textUnderlineOffset: "3px",
+  },
+  ".cm-lintRange-warning": {
+    backgroundImage: "none",
+    textDecoration: "underline wavy var(--warning)",
+    textUnderlineOffset: "3px",
+  },
+  ".cm-lintRange-info": {
+    backgroundImage: "none",
+    textDecoration: "underline dotted var(--muted-foreground)",
+    textUnderlineOffset: "3px",
+  },
+  ".cm-diagnostic": {
+    padding: "6px 10px",
+    fontSize: "11.5px",
+    lineHeight: "1.45",
+    whiteSpace: "pre-wrap",
+  },
+  ".cm-diagnostic-error": {
+    borderLeft: "3px solid var(--destructive)",
+  },
+  ".cm-diagnostic-warning": {
+    borderLeft: "3px solid var(--warning)",
+  },
+  ".cm-diagnostic-info": {
+    borderLeft: "3px solid var(--muted-foreground)",
+  },
+  ".cm-gutter-lint": {
+    width: "14px",
   },
 });
 
@@ -185,6 +283,14 @@ export interface CodeInputProps {
   minHeight?: string;
   maxHeight?: string;
   placeholder?: string;
+  /** Optional async/sync validator returning structured diagnostics for inline squiggles & gutter markers. */
+  onLint?: (value: string) => Promise<CodeDiagnostic[]> | CodeDiagnostic[];
+  /** Debounce delay in ms before running `onLint` after edits (default 250ms). */
+  lintDelayMs?: number;
+  /** Optional callback receiving the latest generation-guarded diagnostics from `onLint`. */
+  onDiagnosticsChange?: (diagnostics: CodeDiagnostic[]) => void;
+  /** Optional declarative TOML schema enabling context-aware autocomplete and hover documentation. */
+  tomlSchema?: TomlEditorSchema;
   wrapperClassName?: string;
   className?: string;
 }
@@ -209,6 +315,10 @@ export function CodeInput({
   minHeight,
   maxHeight = "440px",
   placeholder,
+  onLint,
+  lintDelayMs = 250,
+  onDiagnosticsChange,
+  tomlSchema,
   wrapperClassName,
   className,
 }: CodeInputProps) {
@@ -218,17 +328,30 @@ export function CodeInput({
   const { processing } = useFormContext();
   const isReadOnly = readOnly || disabled || processing;
 
+  const onLintRef = React.useRef(onLint);
+  onLintRef.current = onLint;
+  const onDiagnosticsChangeRef = React.useRef(onDiagnosticsChange);
+  onDiagnosticsChangeRef.current = onDiagnosticsChange;
+  const hasLint = Boolean(onLint);
+
   const computedMinHeight = minHeight ?? `${Math.max(rows, 3) * 20}px`;
 
-  const extensions = React.useMemo(
-    () => [
+  const extensions = React.useMemo(() => {
+    const list: Extension[] = [
       telporaEditorTheme,
       syntaxHighlighting(telporaHighlightStyle),
       EditorView.lineWrapping,
       ...languageExtensions(language),
-    ],
-    [language],
-  );
+    ];
+    if (hasLint) {
+      list.push(...createLintExtension(onLintRef, onDiagnosticsChangeRef, lintDelayMs));
+    }
+    if (tomlSchema && (language ?? "").toLowerCase() === "toml") {
+      list.push(createTomlAutocompleteExtension(tomlSchema));
+      list.push(createTomlHoverExtension(tomlSchema));
+    }
+    return list;
+  }, [language, hasLint, lintDelayMs, tomlSchema]);
 
   const editorNode = (
     <div

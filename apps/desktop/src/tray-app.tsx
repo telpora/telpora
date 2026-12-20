@@ -3,7 +3,6 @@ import {
   ArrowClockwiseIcon,
   ArrowSquareOutIcon,
   CloudIcon,
-  FolderOpenIcon,
   HardDrivesIcon,
   LightningIcon,
   PowerIcon,
@@ -18,6 +17,7 @@ import type {
 } from "@telpora/shared";
 import {
   AlertBanner,
+  Badge,
   Button,
   CopyButton,
   Input,
@@ -31,9 +31,13 @@ import {
   TelporaMark,
   cn,
 } from "@telpora/ui";
-import { emitEvent, ipc, isTauriRuntime, listenEvent, openExternalUrl } from "./lib/ipc";
+import { emitEvent, ipc, listenEvent, openExternalUrl } from "./lib/ipc";
 import { isLinux } from "./lib/platform";
-import { recordRecentFolder } from "./lib/recent-folders";
+import {
+  formatSourceLabel,
+  isPortBasedSource,
+  sortDiscoveredServices,
+} from "./lib/services";
 import {
   applyDomTheme,
   getSavedThemePreference,
@@ -50,7 +54,6 @@ export function TrayApp() {
   const [scanningServices, setScanningServices] = useState(false);
   const [quickPort, setQuickPort] = useState("");
   const [starting, setStarting] = useState(false);
-  const [draggingFolder, setDraggingFolder] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const themePrefRef = useRef<ThemePreference>(getSavedThemePreference());
 
@@ -109,37 +112,16 @@ export function TrayApp() {
     void listenEvent<string>("profiles://updated", () => {
       if (!cancelled) void hydrate();
     }).then(registerUnsub);
-
-    if (isTauriRuntime()) {
-      void import("@tauri-apps/api/webviewWindow").then(async ({ getCurrentWebviewWindow }) => {
-        if (cancelled) return;
-        const unlisten = await getCurrentWebviewWindow().onDragDropEvent((event) => {
-          if (cancelled) return;
-          if (event.payload.type === "over") {
-            setDraggingFolder(true);
-          } else if (event.payload.type === "leave") {
-            setDraggingFolder(false);
-          } else if (event.payload.type === "drop") {
-            setDraggingFolder(false);
-            const firstPath = event.payload.paths?.[0];
-            if (firstPath) {
-              void ipc
-                .startStaticFolderTunnel({ folder_path: firstPath, spa: true })
-                .then(() => {
-                  recordRecentFolder(firstPath, { spa: true });
-                  return ipc.listTunnels().then((next) => {
-                    if (!cancelled) setTunnels(next);
-                  });
-                })
-                .catch((e) => {
-                  if (!cancelled) setError(String(e));
-                });
-            }
-          }
-        });
-        registerUnsub(unlisten);
-      });
-    }
+    void listenEvent<void>("targets://updated", () => {
+      if (!cancelled) {
+        void ipc
+          .discoverLocalServices()
+          .then((svcs) => {
+            if (!cancelled) setServices(svcs);
+          })
+          .catch(() => {});
+      }
+    }).then(registerUnsub);
 
     return () => {
       cancelled = true;
@@ -170,8 +152,30 @@ export function TrayApp() {
     setError(null);
     setStarting(true);
     try {
-      await ipc.startHttpTunnel({ target: clean, name: name ?? null });
+      await ipc.startHttpTunnel({ target: clean, name: name ?? null, apply_saved: true });
       setQuickPort("");
+      setTunnels(await ipc.listTunnels());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const handleExposeService = async (svc: DiscoveredService) => {
+    if (svc.paused) return;
+    setError(null);
+    setStarting(true);
+    try {
+      if (svc.saved_target) {
+        await ipc.startSavedTarget(svc.saved_target.id);
+      } else {
+        await ipc.startHttpTunnel({
+          target: svc.target_url || `localhost:${svc.port}`,
+          name: svc.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
+          apply_saved: true,
+        });
+      }
       setTunnels(await ipc.listTunnels());
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -256,7 +260,7 @@ export function TrayApp() {
   }
 
   return (
-    <div className={cn(shellClasses, draggingFolder && "ring-2 ring-brand-accent")}>
+    <div className={cn(shellClasses)}>
       {/* Header */}
       <header className="flex shrink-0 items-center justify-between border-b border-border-subtle px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
@@ -325,7 +329,7 @@ export function TrayApp() {
           </div>
           {tunnels.length === 0 ? (
             <div className="rounded-xl bg-card px-3.5 py-4 text-center text-xs text-text-secondary">
-              No active tunnels. Enter a port above or drop a folder here.
+              No active tunnels. Enter a port above.
             </div>
           ) : (
             <ResourceList className="rounded-xl">
@@ -408,56 +412,77 @@ export function TrayApp() {
           </div>
 
           {services.length > 0 ? (
-            <ResourceList className="rounded-xl">
-              {services.slice(0, 4).map((svc) => (
-                <ResourceRow
-                  key={`${svc.source}-${svc.port}-${svc.name}`}
-                  className="[&>div]:px-3 [&>div]:py-2"
-                  title={<span className="truncate text-xs font-medium">{svc.name}</span>}
-                  subtitle={
-                    <span className="font-mono text-[11px] text-text-secondary">
-                      {svc.port ? `:${svc.port}` : svc.target_url}
-                    </span>
-                  }
-                  actions={
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={starting}
-                      onClick={() =>
-                        void handleExpose(
-                          svc.target_url || `localhost:${svc.port}`,
-                          svc.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
-                        )
-                      }
-                    >
-                      Expose
-                    </Button>
-                  }
-                />
-              ))}
-            </ResourceList>
+            <>
+              <ResourceList className="rounded-xl">
+                {sortDiscoveredServices(services)
+                  .slice(0, 4)
+                  .map((svc) => {
+                    const portBased = isPortBasedSource(svc.source);
+                    const isPaused = Boolean(svc.paused);
+                    return (
+                      <ResourceRow
+                        key={svc.id}
+                        className="[&>div]:px-3 [&>div]:py-2"
+                        title={
+                          <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
+                            <span className="truncate">{svc.name}</span>
+                            {svc.source ? (
+                              <Badge
+                                variant="secondary"
+                                className="shrink-0 px-1.5 py-0 font-mono text-[9.5px]"
+                              >
+                                {formatSourceLabel(svc.source)}
+                              </Badge>
+                            ) : null}
+                            {svc.saved_target ? (
+                              <Badge
+                                variant="outline"
+                                className="shrink-0 px-1.5 py-0 font-mono text-[9.5px]"
+                              >
+                                Saved
+                              </Badge>
+                            ) : null}
+                          </span>
+                        }
+                        subtitle={
+                          <span className="truncate font-mono text-[11px] text-text-secondary">
+                            {portBased && svc.port ? `:${svc.port}` : svc.target_url}
+                            {isPaused ? " · Paused" : ""}
+                          </span>
+                        }
+                        actions={
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={starting || isPaused}
+                            title={isPaused ? "Site is paused" : undefined}
+                            onClick={() => void handleExposeService(svc)}
+                          >
+                            Expose
+                          </Button>
+                        }
+                      />
+                    );
+                  })}
+              </ResourceList>
+              {services.length > 4 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenWorkbench()}
+                  className="flex w-full items-center justify-center gap-1 py-1 text-[11px] text-text-muted transition-colors hover:text-foreground"
+                >
+                  <span>View all {services.length} services in Workbench</span>
+                  <ArrowSquareOutIcon size={11} />
+                </button>
+              ) : null}
+            </>
           ) : (
             <div className="rounded-xl bg-card px-3 py-3 text-center text-xs text-text-muted">
               No local dev servers detected.
             </div>
           )}
         </section>
-
-        {/* Always-available subtle folder drop affordance */}
-        <div className="flex items-center justify-center gap-1.5 rounded-xl bg-card-nested px-3 py-2 text-[11px] text-text-muted">
-          <FolderOpenIcon size={13} weight="duotone" />
-          <span>Drop any folder here to share as a static site</span>
-        </div>
       </div>
-
-      {/* Drop overlay */}
-      {draggingFolder ? (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-popover/95">
-          <FolderOpenIcon size={28} weight="duotone" className="text-foreground dark:text-brand-accent" />
-          <span className="text-xs font-medium text-text-heading">Drop folder to share</span>
-        </div>
-      ) : null}
 
       {/* Footer */}
       <footer className="flex shrink-0 items-center justify-between border-t border-border-subtle px-3.5 py-2 text-[11.5px] text-text-secondary">

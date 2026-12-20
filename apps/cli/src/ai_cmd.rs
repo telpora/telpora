@@ -124,7 +124,9 @@ pub async fn run_mcp(
 ) -> Result<(), String> {
     match args.action {
         None => {
-            let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
+            let daemon = DaemonClient::ensure_running_in(config_dir, None)
+                .await?
+                .with_mcp_origin();
             if let Some(bind) = args.http {
                 eprintln!("Telpora MCP HTTP server listening on http://{bind}/mcp");
                 serve_daemon_http(daemon, &bind, args.read_only).await
@@ -135,7 +137,9 @@ pub async fn run_mcp(
             }
         }
         Some(McpAction::Serve { http, read_only }) => {
-            let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
+            let daemon = DaemonClient::ensure_running_in(config_dir, None)
+                .await?
+                .with_mcp_origin();
             let ro = read_only || args.read_only;
             if let Some(bind) = http.or(args.http) {
                 eprintln!("Telpora MCP HTTP server listening on http://{bind}/mcp");

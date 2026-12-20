@@ -11,6 +11,7 @@ use telpora_client::daemon::protocol::{
 use telpora_client::stacks::{
     DetectedStack, PresetScope, SavedStack, StackPresetRecord, TargetHealth,
 };
+use telpora_client::toml_lint::{TomlDiagnostic, TomlSchemaKind};
 use telpora_client::tunnel::config::ProjectConfig;
 use telpora_client::tunnel::manager::{ManagedTunnelSnapshot, StartStackRequest};
 
@@ -19,6 +20,16 @@ use crate::state::AppState;
 #[tauri::command]
 pub fn parse_stack_toml(raw_toml: String) -> Result<ProjectConfig, String> {
     ProjectConfig::parse_toml(&raw_toml).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn validate_toml(
+    kind: TomlSchemaKind,
+    raw_toml: String,
+) -> Result<Vec<TomlDiagnostic>, String> {
+    tokio::task::spawn_blocking(move || telpora_client::toml_lint::validate_toml(kind, &raw_toml))
+        .await
+        .map_err(|e| format!("TOML validation task failed: {e}"))
 }
 
 #[tauri::command]

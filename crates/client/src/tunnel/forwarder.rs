@@ -137,7 +137,7 @@ impl LocalTarget {
         } else {
             let host_part = trimmed.split('/').next().unwrap_or(trimmed);
             let scheme_prefix =
-                if !host_part.contains(':') && crate::detect::herd::has_local_tls_cert(host_part) {
+                if !host_part.contains(':') && crate::detect::has_local_tls_cert(host_part) {
                     "https"
                 } else {
                     "http"
@@ -310,14 +310,27 @@ fn allow_insecure_local_tls() -> bool {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+fn load_local_dev_reqwest_certs() -> Vec<reqwest::Certificate> {
+    crate::detect::site::load_local_dev_ca_pems()
+        .into_iter()
+        .flat_map(|pem| reqwest::Certificate::from_pem_bundle(&pem).unwrap_or_default())
+        .collect()
+}
+
 /// Shared HTTP client for local forwarding.
 /// Uses `connect_timeout` ONLY (no total request timeout) so long-lived SSE streams
-/// are never killed at 300s, and keeps TLS verification enabled unless opted in via
+/// are never killed at 300s. Trusts the OS native certificate store (`rustls-platform-verifier`)
+/// plus any detected local dev root CAs (Lerd, Yerd, Herd, Valet, mkcert, Lando, ServBay,
+/// Laragon, Warden), and keeps TLS verification enabled unless opted out via
 /// `TELPORA_INSECURE_LOCAL_TLS=1`.
 pub fn build_local_http_client() -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10));
+    let local_certs = load_local_dev_reqwest_certs();
+    if !local_certs.is_empty() {
+        builder = builder.tls_certs_merge(local_certs);
+    }
     if allow_insecure_local_tls() {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -331,6 +344,10 @@ fn local_ws_http_client() -> &'static reqwest::Client {
             .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10));
+        let local_certs = load_local_dev_reqwest_certs();
+        if !local_certs.is_empty() {
+            builder = builder.tls_certs_merge(local_certs);
+        }
         if allow_insecure_local_tls() {
             builder = builder.danger_accept_invalid_certs(true);
         }

@@ -4,7 +4,7 @@
 //! local user presets, and `ETag`-cached remote preset catalogs across daemon restarts using
 //! `0o600` atomic writes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -15,7 +15,12 @@ use crate::daemon::{state_path, write_private_file_atomic};
 use crate::inspector::breakpoints::BreakpointRule;
 use crate::inspector::mocks::MockRule;
 use crate::inspector::{CapturedExchange, Inspector};
+use crate::keychain::Keychain;
 use crate::stacks::{CachedPresetCatalog, SavedStack, StackPresetRecord};
+use crate::targets::{
+    SavedTarget, SavedTargetSecrets, TargetKind, TargetSecretUpdates, apply_secret_updates,
+    validate_saved_target,
+};
 
 const MAX_PERSISTED_ENTRIES: usize = 200;
 
@@ -34,6 +39,8 @@ pub struct PersistedDaemonState {
     pub saved_stacks: Vec<SavedStack>,
     #[serde(default)]
     pub local_presets: Vec<StackPresetRecord>,
+    #[serde(default)]
+    pub saved_targets: Vec<SavedTarget>,
 }
 
 fn default_true_store() -> bool {
@@ -49,6 +56,7 @@ impl Default for PersistedDaemonState {
             recent_entries: Vec::new(),
             saved_stacks: Vec::new(),
             local_presets: Vec::new(),
+            saved_targets: Vec::new(),
         }
     }
 }
@@ -307,5 +315,312 @@ impl DaemonStateStore {
             .map_err(|_| "preset cache lock poisoned".to_owned())?;
         guard.insert(cache_key.into(), catalog);
         self.flush_preset_cache_locked(&guard)
+    }
+
+    // -------------------------------------------------------------------------
+    // Daemon-Owned Persistent Saved Targets (`D28`)
+    // -------------------------------------------------------------------------
+
+    /// Returns all persisted target IDs across every profile/workspace (used for startup secret GC).
+    #[must_use]
+    pub fn all_saved_target_ids(&self) -> HashSet<String> {
+        self.state
+            .lock()
+            .map(|g| g.saved_targets.iter().map(|t| t.id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Lists saved targets strictly filtered to the active `(profile, workspace_id)` scope
+    /// (and optional `kind`), sorted by `last_used_at_ms` desc then `updated_at_ms` desc.
+    #[must_use]
+    pub fn list_saved_targets(
+        &self,
+        profile: &str,
+        workspace_id: Option<&str>,
+        kind: Option<TargetKind>,
+    ) -> Vec<SavedTarget> {
+        let mut list: Vec<SavedTarget> = self
+            .state
+            .lock()
+            .map(|g| {
+                g.saved_targets
+                    .iter()
+                    .filter(|t| {
+                        t.profile == profile
+                            && t.workspace_id.as_deref() == workspace_id
+                            && kind.is_none_or(|k| t.kind == k)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.sort_by(|a, b| {
+            b.last_used_at_ms
+                .unwrap_or(0)
+                .cmp(&a.last_used_at_ms.unwrap_or(0))
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.target_key.cmp(&b.target_key))
+        });
+        list
+    }
+
+    /// Finds a saved target by ID strictly within the active `(profile, workspace_id)` scope.
+    #[must_use]
+    pub fn find_saved_target_in_scope(
+        &self,
+        id: &str,
+        profile: &str,
+        workspace_id: Option<&str>,
+    ) -> Option<SavedTarget> {
+        self.state.lock().ok().and_then(|g| {
+            g.saved_targets
+                .iter()
+                .find(|t| {
+                    t.id == id && t.profile == profile && t.workspace_id.as_deref() == workspace_id
+                })
+                .cloned()
+        })
+    }
+
+    /// Finds a saved target by canonical `target_key` strictly within `(profile, workspace_id)`.
+    #[must_use]
+    pub fn find_saved_target_by_key(
+        &self,
+        profile: &str,
+        workspace_id: Option<&str>,
+        target_key: &str,
+    ) -> Option<SavedTarget> {
+        self.state.lock().ok().and_then(|g| {
+            g.saved_targets
+                .iter()
+                .find(|t| {
+                    t.profile == profile
+                        && t.workspace_id.as_deref() == workspace_id
+                        && t.target_key == target_key
+                })
+                .cloned()
+        })
+    }
+
+    /// Serialized, crash-safe upsert of a [`SavedTarget`] + its isolated secrets in `credentials.toml`.
+    ///
+    /// Write ordering under the state lock:
+    /// 1. Validate structure + resolve existing target ID (if updating by `id` or `(profile, workspace_id, target_key)`).
+    /// 2. Apply tri-state `secret_updates` and write `credentials.toml` FIRST (atomic `0o600`, advisory-locked).
+    /// 3. Update safe `SavedSecretFlags` on the target and atomically flush `state.json` SECOND.
+    ///
+    /// If a crash happens between steps 2 and 3, startup orphan GC reclaims the unused secret entry,
+    /// guaranteeing `state.json` never advertises `has_* = true` without a backing secret.
+    pub fn save_target_with_secrets(
+        &self,
+        mut target: SavedTarget,
+        secret_updates: &TargetSecretUpdates,
+        keychain: &Keychain,
+    ) -> Result<(SavedTarget, SavedTargetSecrets), String> {
+        validate_saved_target(&target)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "daemon state lock poisoned".to_owned())?;
+
+        // Match existing entry strictly within the same (profile, workspace_id) scope.
+        let existing_idx = guard.saved_targets.iter().position(|t| {
+            t.profile == target.profile
+                && t.workspace_id == target.workspace_id
+                && (t.id == target.id || t.target_key == target.target_key)
+        });
+
+        let (resolved_id, preserved_last_used) = if let Some(idx) = existing_idx {
+            let ex = &guard.saved_targets[idx];
+            (ex.id.clone(), ex.last_used_at_ms)
+        } else {
+            (target.id.clone(), target.last_used_at_ms)
+        };
+        target.id = resolved_id.clone();
+        if target.last_used_at_ms.is_none() {
+            target.last_used_at_ms = preserved_last_used;
+        }
+
+        // 1. Hydrate existing secrets, apply tri-state updates, and write credentials.toml FIRST.
+        let existing_secrets = keychain
+            .get_target_secrets(&resolved_id)
+            .map_err(|e| format!("failed reading target secrets: {e}"))?;
+        let next_secrets = apply_secret_updates(&existing_secrets, secret_updates)?;
+        keychain
+            .store_target_secrets(&resolved_id, &next_secrets)
+            .map_err(|e| format!("failed storing target secrets: {e}"))?;
+
+        // 2. Record safe flags only and flush state.json SECOND.
+        target.secrets = next_secrets.to_flags();
+        if let Some(idx) = existing_idx {
+            guard.saved_targets[idx] = target.clone();
+        } else {
+            guard.saved_targets.push(target.clone());
+        }
+        self.flush_locked(&guard)?;
+
+        Ok((target, next_secrets))
+    }
+
+    /// Updates `last_used_at_ms` for a saved target within `(profile, workspace_id)` atomically.
+    pub fn touch_saved_target_used(
+        &self,
+        id: &str,
+        profile: &str,
+        workspace_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "daemon state lock poisoned".to_owned())?;
+        if let Some(entry) = guard.saved_targets.iter_mut().find(|t| {
+            t.id == id && t.profile == profile && t.workspace_id.as_deref() == workspace_id
+        }) {
+            entry.last_used_at_ms = Some(now_ms);
+            self.flush_locked(&guard)?;
+        }
+        Ok(())
+    }
+
+    /// Crash-safe scoped deletion of a [`SavedTarget`] and its isolated secrets.
+    ///
+    /// Ordering under the state lock:
+    /// 1. Remove from `state.json` FIRST and flush atomically.
+    /// 2. Delete from `credentials.toml` `[target_secrets]` SECOND (best-effort; startup GC reclaims if crash occurs).
+    pub fn delete_target_with_secrets(
+        &self,
+        id: &str,
+        profile: &str,
+        workspace_id: Option<&str>,
+        keychain: &Keychain,
+    ) -> Result<bool, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "daemon state lock poisoned".to_owned())?;
+        let before = guard.saved_targets.len();
+        guard.saved_targets.retain(|t| {
+            !(t.id == id && t.profile == profile && t.workspace_id.as_deref() == workspace_id)
+        });
+        let removed = guard.saved_targets.len() < before;
+        if removed {
+            self.flush_locked(&guard)?;
+            let _ = keychain.delete_target_secrets(id);
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::targets::{SavedTargetPolicy, SecretUpdate};
+
+    fn sample_target(id: &str, profile: &str, ws: Option<&str>, key: &str) -> SavedTarget {
+        SavedTarget {
+            id: id.to_owned(),
+            profile: profile.to_owned(),
+            workspace_id: ws.map(str::to_owned),
+            kind: TargetKind::Http,
+            target_key: key.to_owned(),
+            target: key.to_owned(),
+            source: Some("valet".to_owned()),
+            name: Some("app".to_owned()),
+            subdomain: Some("my-app".to_owned()),
+            domain: None,
+            region: None,
+            remote_port: None,
+            host_header: None,
+            routes: Vec::new(),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            prevent_cors: true,
+            no_vite: false,
+            no_inbox_replay: false,
+            spa: false,
+            dir_listing: false,
+            policy: SavedTargetPolicy::default(),
+            secrets: Default::default(),
+            updated_at_ms: 1000,
+            last_used_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn saved_targets_isolate_secrets_enforce_scope_and_gc_orphans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DaemonStateStore::load(tmp.path().join("state.json")).unwrap();
+        let kc = Keychain::file_only(tmp.path().join("credentials.toml"));
+
+        let t1 = sample_target("tgt_1", "cloud", Some("ws_a"), "https://app.telpora.test");
+        let updates = TargetSecretUpdates {
+            basic_auth: SecretUpdate::Set("dev:super_secret_pw".to_owned()),
+            bearer_token: SecretUpdate::Set("tok_secret_xyz".to_owned()),
+            verify_webhook: SecretUpdate::Set("stripe:whsec_secret_777".to_owned()),
+        };
+
+        let (saved, _) = store.save_target_with_secrets(t1, &updates, &kc).unwrap();
+        assert!(saved.secrets.has_basic_auth);
+        assert_eq!(saved.secrets.basic_auth_username.as_deref(), Some("dev"));
+        assert!(saved.secrets.has_bearer_token);
+        assert!(saved.secrets.has_verify_webhook);
+        assert_eq!(
+            saved.secrets.verify_webhook_provider.as_deref(),
+            Some("stripe")
+        );
+
+        // Verify ZERO plaintext secrets in state.json
+        let state_raw = fs::read_to_string(store.path()).unwrap();
+        assert!(!state_raw.contains("super_secret_pw"));
+        assert!(!state_raw.contains("tok_secret_xyz"));
+        assert!(!state_raw.contains("whsec_secret_777"));
+
+        // Verify scope isolation: ws_b cannot see or delete ws_a's target
+        assert!(
+            store
+                .list_saved_targets("cloud", Some("ws_b"), None)
+                .is_empty()
+        );
+        assert!(
+            store
+                .find_saved_target_in_scope("tgt_1", "cloud", Some("ws_b"))
+                .is_none()
+        );
+        assert!(
+            !store
+                .delete_target_with_secrets("tgt_1", "cloud", Some("ws_b"), &kc)
+                .unwrap()
+        );
+
+        // Seed an orphan secret and run GC
+        kc.store_target_secrets(
+            "tgt_orphan",
+            &SavedTargetSecrets {
+                bearer_token: Some("orphan_tok".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gc_count = kc
+            .gc_orphan_target_secrets(&store.all_saved_target_ids())
+            .unwrap();
+        assert_eq!(gc_count, 1);
+        assert!(kc.get_target_secrets("tgt_orphan").unwrap().is_empty());
+        assert_eq!(
+            kc.get_target_secrets("tgt_1")
+                .unwrap()
+                .bearer_token
+                .as_deref(),
+            Some("tok_secret_xyz")
+        );
+
+        // Scoped delete removes from both state.json and credentials.toml
+        assert!(
+            store
+                .delete_target_with_secrets("tgt_1", "cloud", Some("ws_a"), &kc)
+                .unwrap()
+        );
+        assert!(kc.get_target_secrets("tgt_1").unwrap().is_empty());
     }
 }

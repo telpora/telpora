@@ -294,6 +294,16 @@ pub fn detect_project_stack(dir: &Path) -> Result<DetectedStack, String> {
     let mut tunnels: BTreeMap<String, TunnelConfigEntry> = BTreeMap::new();
     let mut frameworks: Vec<String> = Vec::new();
 
+    // 0. Local dev environment site detection (Lerd, Yerd, Herd, Valet, DDEV, Lando, LocalWP, etc.)
+    let local_site = crate::detect::detect_local_site(dir).filter(|s| !s.paused);
+    if let Some(ref site) = local_site {
+        frameworks.push(site.provider.display_name().to_owned());
+        tunnels.insert(
+            "app".to_owned(),
+            http_entry(&site.url, false, Some("APP_URL")),
+        );
+    }
+
     // 1. package.json (Next.js, Vite, Nuxt, Astro, Express/Node)
     let pkg_path = dir.join("package.json");
     if let Ok(raw) = fs::read_to_string(&pkg_path)
@@ -346,7 +356,9 @@ pub fn detect_project_stack(dir: &Path) -> Result<DetectedStack, String> {
         let has_req = |name: &str| val.get("require").and_then(|d| d.get(name)).is_some();
         if has_req("laravel/framework") {
             frameworks.push("Laravel".to_owned());
-            tunnels.insert("app".to_owned(), http_entry("8000", false, Some("APP_URL")));
+            tunnels
+                .entry("app".to_owned())
+                .or_insert_with(|| http_entry("8000", false, Some("APP_URL")));
             if has_req("laravel/reverb") {
                 frameworks.push("Reverb".to_owned());
                 let port = env_ports.get("REVERB_PORT").copied().unwrap_or(8080);
@@ -552,7 +564,7 @@ fn resolve_probe_addrs(raw: &str) -> Vec<String> {
     }
     let host_only = raw.split('/').next().unwrap_or(raw).trim();
     if !host_only.contains(':') && !host_only.is_empty() {
-        let port = if crate::detect::herd::has_local_tls_cert(host_only) {
+        let port = if crate::detect::has_local_tls_cert(host_only) {
             443
         } else {
             80

@@ -2,7 +2,7 @@
 //! and `TELPORA_TOKEN` / `TELPORA_MCP_TOKEN` CI/CD env var resolution with strict isolation
 //! between interactive (`tlp_usr_`), MCP (`tlp_mcp_`), and BYOK AI Copilot slots (`D22`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,7 @@ use telpora_protocol::{Edition, TokenPrefix};
 
 use crate::daemon::{ensure_private_dir, write_private_file_atomic};
 use crate::profile::Profile;
+use crate::targets::SavedTargetSecrets;
 use crate::{Error, Result};
 
 /// Environment variable used by CI/CD pipelines (`tlp_ci_`) for non-interactive auth.
@@ -32,6 +33,8 @@ pub enum TokenSlot {
     Mcp,
     /// Dedicated BYOK Local AI Copilot provider API keys (OpenAI, Anthropic, Gemini, etc.).
     AiCopilot,
+    /// Dedicated per-SavedTarget policy secrets (`basic_auth`, `bearer_token`, `verify_webhook`, D28).
+    TargetSecrets,
 }
 
 /// Compact JSON secret bundle persisted inside the `Interactive` slot (`D22`).
@@ -100,6 +103,9 @@ pub trait SecretBackend: Send + Sync {
     fn get(&self, slot: TokenSlot, token_ref: &str) -> Result<Option<String>>;
     fn set(&self, slot: TokenSlot, token_ref: &str, token: &str) -> Result<()>;
     fn delete(&self, slot: TokenSlot, token_ref: &str) -> Result<()>;
+    fn list_keys(&self, _slot: TokenSlot) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -110,6 +116,8 @@ struct CredentialsFile {
     mcp: BTreeMap<String, String>,
     #[serde(default)]
     ai_copilot: BTreeMap<String, String>,
+    #[serde(default)]
+    target_secrets: BTreeMap<String, String>,
 }
 
 /// `0600` atomic private credentials store (`0700` parent directory, cross-process locked)
@@ -193,6 +201,7 @@ impl SecretBackend for FileFallback {
                 TokenSlot::Interactive => &data.interactive,
                 TokenSlot::Mcp => &data.mcp,
                 TokenSlot::AiCopilot => &data.ai_copilot,
+                TokenSlot::TargetSecrets => &data.target_secrets,
             };
             Ok(map.get(token_ref).cloned())
         })();
@@ -209,6 +218,7 @@ impl SecretBackend for FileFallback {
                 TokenSlot::Interactive => &mut data.interactive,
                 TokenSlot::Mcp => &mut data.mcp,
                 TokenSlot::AiCopilot => &mut data.ai_copilot,
+                TokenSlot::TargetSecrets => &mut data.target_secrets,
             };
             map.insert(token_ref.to_owned(), token.to_owned());
             self.write_file(&data)
@@ -229,9 +239,30 @@ impl SecretBackend for FileFallback {
                 TokenSlot::Interactive => &mut data.interactive,
                 TokenSlot::Mcp => &mut data.mcp,
                 TokenSlot::AiCopilot => &mut data.ai_copilot,
+                TokenSlot::TargetSecrets => &mut data.target_secrets,
             };
             map.remove(token_ref);
             self.write_file(&data)
+        })();
+        let _ = lock_file.unlock();
+        res
+    }
+
+    fn list_keys(&self, slot: TokenSlot) -> Result<Vec<String>> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let lock_file = self.open_lock_file()?;
+        lock_file.lock_shared()?;
+        let res = (|| {
+            let data = self.read_file()?;
+            let map = match slot {
+                TokenSlot::Interactive => &data.interactive,
+                TokenSlot::Mcp => &data.mcp,
+                TokenSlot::AiCopilot => &data.ai_copilot,
+                TokenSlot::TargetSecrets => &data.target_secrets,
+            };
+            Ok(map.keys().cloned().collect())
         })();
         let _ = lock_file.unlock();
         res
@@ -269,7 +300,7 @@ pub fn validate_token_for_slot(edition: Edition, slot: TokenSlot, token: &str) -
         (TokenSlot::Interactive, _, None) => Err(Error::TokenPolicy(
             "unrecognized token prefix (expected tlp_usr_, tlp_ci_, or tlp_srv_)".into(),
         )),
-        (TokenSlot::AiCopilot, _, _) => Ok(()),
+        (TokenSlot::AiCopilot | TokenSlot::TargetSecrets, _, _) => Ok(()),
     }
 }
 
@@ -409,7 +440,7 @@ impl Keychain {
         let env_var = match slot {
             TokenSlot::Interactive => ENV_TELPORA_TOKEN,
             TokenSlot::Mcp => ENV_TELPORA_MCP_TOKEN,
-            TokenSlot::AiCopilot => return Ok(None),
+            TokenSlot::AiCopilot | TokenSlot::TargetSecrets => return Ok(None),
         };
         if let Some(raw) = env_lookup(env_var) {
             let trimmed = raw.trim().to_owned();
@@ -439,6 +470,48 @@ impl Keychain {
     /// Deletes a BYOK AI Copilot API key from the isolated `AiCopilot` slot.
     pub fn delete_ai_secret(&self, key_name: &str) -> Result<()> {
         self.store.delete(TokenSlot::AiCopilot, key_name)
+    }
+
+    /// Stores per-`SavedTarget` policy secrets strictly inside the isolated `TargetSecrets` slot.
+    /// Removes the entry cleanly when all secret fields are empty.
+    pub fn store_target_secrets(
+        &self,
+        target_id: &str,
+        secrets: &SavedTargetSecrets,
+    ) -> Result<()> {
+        if secrets.is_empty() {
+            return self.delete_target_secrets(target_id);
+        }
+        let encoded = serde_json::to_string(secrets)?;
+        self.store
+            .set(TokenSlot::TargetSecrets, target_id, &encoded)
+    }
+
+    /// Loads per-`SavedTarget` policy secrets from the isolated `TargetSecrets` slot.
+    pub fn get_target_secrets(&self, target_id: &str) -> Result<SavedTargetSecrets> {
+        let Some(raw) = self.store.get(TokenSlot::TargetSecrets, target_id)? else {
+            return Ok(SavedTargetSecrets::default());
+        };
+        serde_json::from_str::<SavedTargetSecrets>(&raw).map_err(Into::into)
+    }
+
+    /// Deletes per-`SavedTarget` policy secrets from the isolated `TargetSecrets` slot.
+    pub fn delete_target_secrets(&self, target_id: &str) -> Result<()> {
+        self.store.delete(TokenSlot::TargetSecrets, target_id)
+    }
+
+    /// Garbage-collects orphan `[target_secrets]` entries whose target IDs no longer exist
+    /// in `state.json` `saved_targets` (called on `telporad` startup).
+    pub fn gc_orphan_target_secrets(&self, live_target_ids: &HashSet<String>) -> Result<usize> {
+        let stored_keys = self.store.list_keys(TokenSlot::TargetSecrets)?;
+        let mut removed = 0usize;
+        for key in stored_keys {
+            if !live_target_ids.contains(&key) {
+                self.store.delete(TokenSlot::TargetSecrets, &key)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Returns a safe masked representation of a token for UI/CLI display (`tlp_usr_abcd...wxyz`).

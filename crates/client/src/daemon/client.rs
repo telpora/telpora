@@ -28,8 +28,8 @@ use crate::daemon::protocol::{
     LinkStackFileRequest, McpPolicySnapshot, OkResponse, PausedCapturesResponse, ProfileRecord,
     ProfileSnapshot, ProvisionMcpTokenRequest, ResolveAllBreakpointsRequest,
     ResolveAllBreakpointsResponse, ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest,
-    SaveStackRequest, StackEnvResponse, StopByQueryRequest, StopByQueryResponse,
-    SwitchWorkspaceRequest, WorkspacesResponse,
+    SaveStackRequest, SaveTargetRequest, StackEnvResponse, StartSavedTargetRequest,
+    StopByQueryRequest, StopByQueryResponse, SwitchWorkspaceRequest, WorkspacesResponse,
 };
 use crate::decoder::DecoderSummary;
 use crate::detect::services::DiscoveredService;
@@ -40,6 +40,7 @@ use crate::inspector::diff::EntryDiffResult;
 use crate::inspector::mocks::MockRule;
 use crate::inspector::{CapturedExchange, EntryFilter, ReplayModifiedPayload, TrafficStats};
 use crate::stacks::{DetectedStack, PresetScope, SavedStack, StackPresetRecord, TargetHealth};
+use crate::targets::{SavedTarget, TargetKind};
 use crate::tunnel::manager::{
     ManagedTunnelSnapshot, StartHttpTunnelRequest, StartStackRequest, StartStaticFolderRequest,
     StartTcpTunnelRequest,
@@ -68,6 +69,21 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
+    /// Returns a cloned client handle authenticated with the daemon's restricted MCP token,
+    /// causing `telporad` to derive `TunnelOrigin::Mcp` server-side regardless of request payloads.
+    #[must_use]
+    pub fn with_mcp_origin(&self) -> Self {
+        let mut conn_snap = self.conn.blocking_read_or_clone(&self.metadata);
+        if !self.metadata.mcp_auth_token.is_empty() {
+            conn_snap.auth_token = self.metadata.mcp_auth_token.clone();
+        }
+        Self {
+            dir: self.dir.clone(),
+            metadata: self.metadata.clone(),
+            conn: std::sync::Arc::new(tokio::sync::RwLock::new(conn_snap)),
+        }
+    }
+
     /// Returns the discovered [`DaemonMetadata`] for this connection.
     #[must_use]
     pub fn metadata(&self) -> &DaemonMetadata {
@@ -970,6 +986,80 @@ impl DaemonClient {
             )
             .await?;
         Ok(resp.ok)
+    }
+
+    // -------------------------------------------------------------------------
+    // Daemon-Owned Persistent Saved Targets (`D28`)
+    // -------------------------------------------------------------------------
+
+    /// Lists saved targets for the active `(profile, workspace_id)` scope.
+    pub async fn targets_list(&self, kind: Option<TargetKind>) -> Result<Vec<SavedTarget>, String> {
+        let path = match kind {
+            Some(k) => format!("/v1/targets?kind={}", k.as_str()),
+            None => "/v1/targets".to_owned(),
+        };
+        self.request_json(Method::GET, &path, None::<&()>).await
+    }
+
+    /// Creates or updates a persistent saved target (+ optional tri-state secret updates).
+    pub async fn targets_save(&self, req: &SaveTargetRequest) -> Result<SavedTarget, String> {
+        self.request_json(Method::POST, "/v1/targets", Some(req))
+            .await
+    }
+
+    /// Deletes a persistent saved target and its isolated secrets within the active scope.
+    pub async fn targets_delete(&self, id: &str) -> Result<bool, String> {
+        let resp: OkResponse = self
+            .request_json(
+                Method::DELETE,
+                &format!("/v1/targets/{}", urlencoding_simple(id)),
+                None::<&()>,
+            )
+            .await?;
+        Ok(resp.ok)
+    }
+
+    /// Starts a persisted saved target by ID within the active scope.
+    pub async fn targets_start(
+        &self,
+        id: &str,
+        req: &StartSavedTargetRequest,
+    ) -> Result<ManagedTunnelSnapshot, String> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/targets/{}/start", urlencoding_simple(id)),
+            Some(req),
+        )
+        .await
+    }
+}
+
+trait ReadOrClone {
+    fn blocking_read_or_clone(&self, fallback: &DaemonMetadata) -> DaemonConn;
+}
+
+impl ReadOrClone for tokio::sync::RwLock<DaemonConn> {
+    fn blocking_read_or_clone(&self, fallback: &DaemonMetadata) -> DaemonConn {
+        if let Ok(g) = self.try_read() {
+            return g.clone();
+        }
+        let endpoint = if let Some(ref sock) = fallback.socket_path {
+            #[cfg(unix)]
+            {
+                Endpoint::Unix(PathBuf::from(sock))
+            }
+            #[cfg(not(unix))]
+            {
+                Endpoint::Tcp(fallback.bind_addr.clone().unwrap_or_default())
+            }
+        } else {
+            Endpoint::Tcp(fallback.bind_addr.clone().unwrap_or_default())
+        };
+        DaemonConn {
+            endpoint,
+            auth_token: fallback.auth_token.clone(),
+            metadata: fallback.clone(),
+        }
     }
 }
 

@@ -3,24 +3,36 @@ import {
   ArrowClockwiseIcon,
   ArrowRightIcon,
   ArrowSquareOutIcon,
+  ArticleIcon,
+  BrowsersIcon,
   CaretLeftIcon,
   CaretRightIcon,
+  CodeIcon,
   CpuIcon,
+  CubeIcon,
   FolderOpenIcon,
+  GlobeIcon,
   LightningIcon,
   PlugsConnectedIcon,
   PlusIcon,
   QrCodeIcon,
   SlidersHorizontalIcon,
   StopCircleIcon,
+  TerminalWindowIcon,
   TrashIcon,
   WaveformIcon,
 } from "@phosphor-icons/react";
-import type { CapturedExchange, DiscoveredService, ManagedTunnel } from "@telpora/shared";
+import type {
+  CapturedExchange,
+  DiscoveredService,
+  ManagedTunnel,
+  SavedTarget,
+} from "@telpora/shared";
 import {
   AlertBanner,
   Badge,
   Button,
+  ConfirmDialog,
   CopyButton,
   EmptyState,
   FeatureIllustration,
@@ -47,23 +59,36 @@ import { formatDuration } from "../lib/format";
 import { ipc, openExternalUrl, pickFolderDialog } from "../lib/ipc";
 import { isWindows } from "../lib/platform";
 import {
-  loadRecentFolders,
-  recordRecentFolder,
-  removeRecentFolder,
-  subscribeRecentFolders,
-  type RecentStaticFolder,
-} from "../lib/recent-folders";
+  extractServiceDetail,
+  formatCompactPath,
+  formatSourceLabel,
+  isPortBasedSource,
+  matchesServiceTunnel,
+  sortDiscoveredServices,
+} from "../lib/services";
 
 export type TunnelsMainTab = "active" | "detected" | "folders";
+
+export interface OpenTunnelDrawerOptions {
+  source?: string | null;
+  savedTarget?: SavedTarget | null;
+  defaultRemember?: boolean;
+  isRunning?: boolean;
+}
 
 export interface TunnelsPageProps {
   tunnels: ManagedTunnel[];
   entries: CapturedExchange[];
   services: DiscoveredService[];
+  savedTargets: SavedTarget[];
   selectedTunnelId?: string | null;
   initialTab?: TunnelsMainTab;
   onSelectTunnel: (id: string | null) => void;
-  onNewTunnel: (mode?: "http" | "static" | "tcp", target?: string) => void;
+  onNewTunnel: (
+    mode?: "http" | "static" | "tcp",
+    target?: string,
+    options?: OpenTunnelDrawerOptions,
+  ) => void;
   onRefreshServices: () => void;
   onStopTunnel: (id: string) => Promise<void>;
   onStopAll: () => Promise<void>;
@@ -82,14 +107,6 @@ function tunnelTone(status: string) {
   return "inactive" as const;
 }
 
-function formatSourceLabel(source: string): string {
-  const clean = source.trim();
-  if (!clean) return "Local";
-  return clean
-    .replace(/[_-]+/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
 function formatLastShared(ts: number): string {
   const diff = Math.max(0, Date.now() - ts);
   const mins = Math.floor(diff / 60_000);
@@ -101,10 +118,55 @@ function formatLastShared(ts: number): string {
   return `${days}d ago`;
 }
 
+function serviceLeadingIcon(svc: DiscoveredService) {
+  if (svc.favicon) {
+    return (
+      <img
+        src={svc.favicon}
+        alt=""
+        className="size-4.5 rounded-xs object-contain"
+        draggable={false}
+      />
+    );
+  }
+  const haystack = `${svc.framework ?? ""} ${svc.source} ${svc.hint ?? ""} ${svc.name}`.toLowerCase();
+  if (haystack.includes("wordpress") || svc.source === "localwp" || svc.source === "devkinsta") {
+    return <ArticleIcon size={15} weight="duotone" />;
+  }
+  if (haystack.includes("laravel") || haystack.includes("symfony") || haystack.includes("php")) {
+    return <CodeIcon size={15} weight="duotone" />;
+  }
+  if (
+    haystack.includes("vite") ||
+    haystack.includes("next") ||
+    haystack.includes("astro") ||
+    haystack.includes("nuxt") ||
+    haystack.includes("svelte") ||
+    haystack.includes("react") ||
+    haystack.includes("vue")
+  ) {
+    return <BrowsersIcon size={15} weight="duotone" />;
+  }
+  if (
+    svc.source === "ddev" ||
+    svc.source === "lando" ||
+    svc.source === "docker_compose" ||
+    svc.source === "orbstack" ||
+    svc.source === "warden"
+  ) {
+    return <CubeIcon size={15} weight="duotone" />;
+  }
+  if (svc.source === "localhost") {
+    return <TerminalWindowIcon size={15} weight="duotone" />;
+  }
+  return <GlobeIcon size={15} weight="duotone" />;
+}
+
 export function TunnelsPage({
   tunnels,
   entries,
   services,
+  savedTargets = [],
   selectedTunnelId,
   initialTab = "active",
   onSelectTunnel,
@@ -127,23 +189,21 @@ export function TunnelsPage({
   const [scanning, setScanning] = useState(false);
   const [exposingSvcId, setExposingSvcId] = useState<string | null>(null);
 
-  // Remembered Static Folders state + pagination
-  const [recentFolders, setRecentFolders] = useState<RecentStaticFolder[]>(() =>
-    loadRecentFolders(),
+  // Remembered Static Folders state + pagination (daemon-owned SavedTargets)
+  const savedStaticFolders = useMemo(
+    () => savedTargets.filter((t) => t.kind === "static"),
+    [savedTargets],
   );
   const [folderInput, setFolderInput] = useState("");
   const [folderSpa, setFolderSpa] = useState(true);
   const [folderQuery, setFolderQuery] = useState("");
   const [folderPage, setFolderPage] = useState(1);
-  const [sharingPath, setSharingPath] = useState<string | null>(null);
+  const [sharingKey, setSharingKey] = useState<string | null>(null);
+  const [deleteFolderTarget, setDeleteFolderTarget] = useState<SavedTarget | null>(null);
 
   useEffect(() => {
     setMainTab(initialTab);
   }, [initialTab]);
-
-  useEffect(() => {
-    return subscribeRecentFolders(() => setRecentFolders(loadRecentFolders()));
-  }, []);
 
   // Reset pagination whenever filters change
   useEffect(() => {
@@ -196,14 +256,15 @@ export function TunnelsPage({
 
   const filteredServices = useMemo(() => {
     const q = svcQuery.trim().toLowerCase();
-    return services.filter((svc) => {
+    const matched = services.filter((svc) => {
       const srcKey = (svc.source || "local").toLowerCase();
       if (svcSource !== "all" && srcKey !== svcSource) return false;
       if (!q) return true;
-      return `${svc.name} ${svc.source} ${svc.port ?? ""} ${svc.target_url} ${svc.hint ?? ""}`
+      return `${svc.name} ${svc.source} ${svc.port ?? ""} ${svc.target_url} ${svc.hint ?? ""} ${svc.path ?? ""}`
         .toLowerCase()
         .includes(q);
     });
+    return sortDiscoveredServices(matched);
   }, [services, svcQuery, svcSource]);
 
   const svcTotalPages = Math.max(1, Math.ceil(filteredServices.length / PAGE_SIZE));
@@ -217,11 +278,12 @@ export function TunnelsPage({
   // Filtered & paginated Static Folders
   const filteredFolders = useMemo(() => {
     const q = folderQuery.trim().toLowerCase();
-    if (!q) return recentFolders;
-    return recentFolders.filter(
-      (f) => f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q),
+    if (!q) return savedStaticFolders;
+    return savedStaticFolders.filter(
+      (f) =>
+        (f.name ?? "").toLowerCase().includes(q) || f.target.toLowerCase().includes(q),
     );
-  }, [recentFolders, folderQuery]);
+  }, [savedStaticFolders, folderQuery]);
 
   const folderTotalPages = Math.max(1, Math.ceil(filteredFolders.length / PAGE_SIZE));
   const safeFolderPage = Math.min(folderPage, folderTotalPages);
@@ -232,21 +294,34 @@ export function TunnelsPage({
   );
 
   const findMatchingTunnel = (svc: DiscoveredService): ManagedTunnel | undefined =>
-    tunnels.find(
-      (t) =>
-        (svc.port != null &&
-          (t.local_target.endsWith(`:${svc.port}`) || t.local_target === String(svc.port))) ||
-        t.local_target === svc.target_url,
-    );
+    tunnels.find((t) => matchesServiceTunnel(svc, t));
+
+  const resolveSavedForService = (svc: DiscoveredService): SavedTarget | null =>
+    svc.saved_target ??
+    (svc.target_key ? savedTargets.find((t) => t.target_key === svc.target_key) : undefined) ??
+    null;
 
   const handleExposeService = async (svc: DiscoveredService) => {
+    if (svc.paused) return;
     setExposingSvcId(svc.id);
     try {
-      const targetUrl = svc.port ? `127.0.0.1:${svc.port}` : svc.target_url;
-      const tunnel = await ipc.startHttpTunnel({
-        name: svc.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
-        target: targetUrl,
-      });
+      const saved = resolveSavedForService(svc);
+      let tunnel: ManagedTunnel;
+      if (saved) {
+        tunnel = await ipc.startSavedTarget(saved.id);
+      } else {
+        const targetUrl =
+          svc.target_url.trim() || (svc.port != null ? `127.0.0.1:${svc.port}` : "");
+        if (!targetUrl) {
+          toast.error("Service is missing a local target URL.");
+          return;
+        }
+        tunnel = await ipc.startHttpTunnel({
+          name: svc.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
+          target: targetUrl,
+          apply_saved: true,
+        });
+      }
       toast.success(`Exposed ${svc.name} → ${tunnel.public_urls[0] ?? ""}`);
       onTunnelStarted(tunnel);
       setMainTab("active");
@@ -266,7 +341,7 @@ export function TunnelsPage({
       toast.error("Choose a folder path to share.");
       return;
     }
-    setSharingPath(clean);
+    setSharingKey(clean);
     try {
       const spa = opts?.spa ?? folderSpa;
       const dirListing = opts?.dirListing ?? false;
@@ -275,15 +350,29 @@ export function TunnelsPage({
         name: opts?.name ?? null,
         spa,
         dir_listing: dirListing,
+        save_target: true,
       });
-      setRecentFolders(recordRecentFolder(clean, { name: opts?.name, spa, dirListing }));
       toast.success(`Shared ${tunnel.public_urls[0] ?? tunnel.name}`);
       onTunnelStarted(tunnel);
       setMainTab("active");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSharingPath(null);
+      setSharingKey(null);
+    }
+  };
+
+  const handleStartSavedFolder = async (folder: SavedTarget) => {
+    setSharingKey(folder.id);
+    try {
+      const tunnel = await ipc.startSavedTarget(folder.id);
+      toast.success(`Shared ${tunnel.public_urls[0] ?? folder.name}`);
+      onTunnelStarted(tunnel);
+      setMainTab("active");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSharingKey(null);
     }
   };
 
@@ -320,7 +409,7 @@ export function TunnelsPage({
               id: "folders",
               label: "Static",
               icon: <FolderOpenIcon weight={mainTab === "folders" ? "duotone" : "regular"} />,
-              count: recentFolders.length,
+              count: savedStaticFolders.length,
             },
           ]}
           trailing={
@@ -372,13 +461,13 @@ export function TunnelsPage({
                       Detected ({services.length})
                     </Button>
                   ) : null}
-                  {recentFolders.length > 0 ? (
+                  {savedStaticFolders.length > 0 ? (
                     <Button
                       size="sm"
                       variant="outline"
                       onClick={() => setMainTab("folders")}
                     >
-                      Static ({recentFolders.length})
+                      Static ({savedStaticFolders.length})
                     </Button>
                   ) : null}
                 </div>
@@ -505,6 +594,34 @@ export function TunnelsPage({
                           onClick={() => onShowQr(primaryUrl, active.name)}
                         >
                           <QrCodeIcon size={15} />
+                        </Button>
+                      ) : null}
+                      {active.kind !== "stack" ? (
+                        <Button
+                          size="icon-sm"
+                          variant="outline"
+                          title="Configure saved settings"
+                          onClick={() => {
+                            const matchedSaved =
+                              savedTargets.find(
+                                (t) =>
+                                  (active.saved_target_id && t.id === active.saved_target_id) ||
+                                  t.target === active.local_target,
+                              ) ?? null;
+                            const drawerMode =
+                              active.kind === "static_folder"
+                                ? "static"
+                                : active.kind === "tcp"
+                                  ? "tcp"
+                                  : "http";
+                            onNewTunnel(drawerMode, active.local_target, {
+                              savedTarget: matchedSaved,
+                              defaultRemember: true,
+                              isRunning: true,
+                            });
+                          }}
+                        >
+                          <SlidersHorizontalIcon size={15} />
                         </Button>
                       ) : null}
                       <Button
@@ -716,147 +833,203 @@ export function TunnelsPage({
               <SearchInput
                 value={svcQuery}
                 onChange={setSvcQuery}
-                placeholder="Search service, port, or framework…"
+                placeholder="Search service, port, or path…"
                 wrapperClassName="w-full sm:w-72"
               />
             </div>
 
-            <SectionCard
-              flush
-              icon={<CpuIcon weight="duotone" />}
-              title="Detected Local Services"
-              description="Local dev servers and containers running on this machine."
-              badge={
-                <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
-                  {filteredServices.length} found
-                </Badge>
-              }
-            >
-              {pagedServices.length === 0 ? (
-                <div className="p-8">
-                  <EmptyState
-                    compact
-                    filtered={svcSource !== "all" || Boolean(svcQuery.trim())}
-                    illustration={<FeatureIllustration name="tunnels" size="md" />}
-                    title={
-                      svcSource !== "all" || svcQuery.trim()
-                        ? "No matching services"
-                        : "No local services detected"
-                    }
-                    description={
-                      svcSource !== "all" || svcQuery.trim()
-                        ? "Adjust your source filter or search term."
-                        : "Start a local dev server (Vite, Next.js, Laravel, Docker) and click Rescan to expose it in one click."
-                    }
-                    action={
-                      svcSource !== "all" || svcQuery.trim() ? (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            setSvcSource("all");
-                            setSvcQuery("");
-                          }}
+            {pagedServices.length === 0 ? (
+              <div className="rounded-2xl bg-card p-8">
+                <EmptyState
+                  compact
+                  filtered={svcSource !== "all" || Boolean(svcQuery.trim())}
+                  illustration={<FeatureIllustration name="tunnels" size="md" />}
+                  title={
+                    svcSource !== "all" || svcQuery.trim()
+                      ? "No matching services"
+                      : "No local services detected"
+                  }
+                  description={
+                    svcSource !== "all" || svcQuery.trim()
+                      ? "Adjust your source filter or search term."
+                      : "Start a local dev server (Vite, Next.js, Laravel, Docker) or register a site in Lerd, Yerd, Herd, Valet, DDEV, or LocalWP, then click Rescan."
+                  }
+                  action={
+                    svcSource !== "all" || svcQuery.trim() ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setSvcSource("all");
+                          setSvcQuery("");
+                        }}
+                      >
+                        Clear filters
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => onRefreshServices()}
+                      >
+                        <ArrowClockwiseIcon size={14} />
+                        Rescan
+                      </Button>
+                    )
+                  }
+                />
+              </div>
+            ) : (
+              <ResourceList>
+                {pagedServices.map((svc) => {
+                  const matched = findMatchingTunnel(svc);
+                  const saved = resolveSavedForService(svc);
+                  const portBased = isPortBasedSource(svc.source);
+                  const targetLabel =
+                    portBased && svc.port != null ? `localhost:${svc.port}` : svc.target_url;
+                  const showPortBadge =
+                    svc.port != null && (portBased || (svc.port !== 80 && svc.port !== 443));
+                  const isPaused = Boolean(svc.paused);
+                  const detail = svc.framework ?? extractServiceDetail(svc);
+                  const compactPath = formatCompactPath(svc.path);
+                  const subtitleParts = [targetLabel, detail, compactPath].filter(Boolean);
+                  const savedBadgeLabel = saved
+                    ? (saved.domain || saved.subdomain || "Saved")
+                    : null;
+                  return (
+                    <ResourceRow
+                      key={svc.id}
+                      leading={
+                        <div
+                          className={cn(
+                            "flex size-8 shrink-0 items-center justify-center rounded-lg",
+                            matched
+                              ? "bg-success-soft text-success"
+                              : isPaused
+                                ? "bg-surface-recessed text-text-muted opacity-60"
+                                : "bg-surface-recessed text-text-secondary",
+                          )}
                         >
-                          Clear filters
-                        </Button>
-                      ) : (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => onRefreshServices()}
-                        >
-                          <ArrowClockwiseIcon size={14} />
-                          Rescan
-                        </Button>
-                      )
-                    }
-                  />
-                </div>
-              ) : (
-                <ResourceList contained={false}>
-                  {pagedServices.map((svc) => {
-                    const matched = findMatchingTunnel(svc);
-                    const targetLabel = svc.port ? `localhost:${svc.port}` : svc.target_url;
-                    return (
-                      <ResourceRow
-                        key={svc.id}
-                        leading={
-                          <StatusDot
-                            status={matched ? "active" : "info"}
-                            pulse={Boolean(matched)}
-                          />
-                        }
-                        title={
-                          <>
-                            <span className="truncate">{svc.name}</span>
-                            {svc.source ? (
-                              <Badge variant="secondary" className="font-mono text-[10.5px]">
-                                {formatSourceLabel(svc.source)}
-                              </Badge>
-                            ) : null}
-                            {svc.port ? (
-                              <Badge variant="outline" className="font-mono text-[10.5px]">
-                                :{svc.port}
-                              </Badge>
-                            ) : null}
-                          </>
-                        }
-                        subtitle={
-                          <span className="font-mono">
-                            {targetLabel}
-                            {svc.hint ? ` · ${svc.hint}` : ""}
-                          </span>
-                        }
-                        actions={
-                          <div className="flex items-center gap-1.5">
-                            {matched ? (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="text-success hover:bg-success-soft hover:text-success"
-                                onClick={() => {
-                                  onSelectTunnel(matched.id);
-                                  setMainTab("active");
-                                }}
-                              >
-                                Exposed
-                                <ArrowRightIcon size={12} />
-                              </Button>
-                            ) : (
-                              <>
-                                <Button
-                                  size="icon-xs"
-                                  variant="ghost"
-                                  title="Configure tunnel options"
-                                  onClick={() =>
-                                    onNewTunnel(
-                                      "http",
-                                      svc.port ? String(svc.port) : svc.target_url,
-                                    )
-                                  }
-                                >
-                                  <SlidersHorizontalIcon size={14} />
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  disabled={exposingSvcId === svc.id}
-                                  onClick={() => void handleExposeService(svc)}
-                                >
-                                  <LightningIcon size={12} weight="fill" />
-                                  {exposingSvcId === svc.id ? "Starting…" : "Expose"}
-                                </Button>
-                              </>
-                            )}
-                          </div>
-                        }
-                      />
-                    );
-                  })}
-                </ResourceList>
-              )}
-            </SectionCard>
+                          {serviceLeadingIcon(svc)}
+                        </div>
+                      }
+                      title={
+                        <>
+                          <span className="truncate">{svc.name}</span>
+                          {svc.source ? (
+                            <Badge variant="secondary" className="font-mono text-[10.5px]">
+                              {formatSourceLabel(svc.source)}
+                            </Badge>
+                          ) : null}
+                          {!portBased && svc.tls ? (
+                            <Badge variant="outline" className="font-mono text-[10.5px]">
+                              HTTPS
+                            </Badge>
+                          ) : null}
+                          {showPortBadge ? (
+                            <Badge variant="outline" className="font-mono text-[10.5px]">
+                              :{svc.port}
+                            </Badge>
+                          ) : null}
+                          {savedBadgeLabel ? (
+                            <Badge
+                              variant="outline"
+                              className="border-brand-accent/40 bg-brand-accent/10 font-mono text-[10.5px] text-text-heading"
+                              title="Saved tunnel settings will be applied automatically"
+                            >
+                              {savedBadgeLabel}
+                            </Badge>
+                          ) : null}
+                          {isPaused ? (
+                            <Badge variant="outline" className="font-mono text-[10.5px] text-text-muted">
+                              Paused
+                            </Badge>
+                          ) : null}
+                        </>
+                      }
+                      subtitle={
+                        <span className="truncate font-mono" title={svc.path ?? svc.target_url}>
+                          {subtitleParts.join(" · ")}
+                        </span>
+                      }
+                      actions={
+                        <div className="flex items-center gap-1.5">
+                          {!isPaused && svc.target_url.startsWith("http") ? (
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title={`Open ${svc.target_url}`}
+                              onClick={() => void openExternalUrl(svc.target_url)}
+                            >
+                              <ArrowSquareOutIcon size={14} />
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            disabled={isPaused}
+                            title={
+                              isPaused
+                                ? "Site is paused — resume it before exposing"
+                                : saved
+                                  ? "Edit saved tunnel settings"
+                                  : "Configure tunnel options"
+                            }
+                            onClick={() =>
+                              onNewTunnel(
+                                "http",
+                                portBased && svc.port != null
+                                  ? String(svc.port)
+                                  : svc.target_url,
+                                {
+                                  source: svc.source,
+                                  savedTarget: saved,
+                                  defaultRemember: true,
+                                  isRunning: Boolean(matched),
+                                },
+                              )
+                            }
+                          >
+                            <SlidersHorizontalIcon size={14} />
+                          </Button>
+                          {matched ? (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-success hover:bg-success-soft hover:text-success"
+                              onClick={() => {
+                                onSelectTunnel(matched.id);
+                                setMainTab("active");
+                              }}
+                            >
+                              Exposed
+                              <ArrowRightIcon size={12} />
+                            </Button>
+                          ) : (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={exposingSvcId === svc.id || isPaused}
+                              title={
+                                isPaused
+                                  ? "Site is paused — resume it before exposing"
+                                  : saved
+                                    ? "Expose with saved settings"
+                                    : undefined
+                              }
+                              onClick={() => void handleExposeService(svc)}
+                            >
+                              <LightningIcon size={12} weight="fill" />
+                              {exposingSvcId === svc.id ? "Starting…" : "Expose"}
+                            </Button>
+                          )}
+                        </div>
+                      }
+                    />
+                  );
+                })}
+              </ResourceList>
+            )}
 
             {svcTotalPages > 1 ? (
               <div className="flex items-center justify-between rounded-2xl bg-card px-5 py-3 text-xs text-text-secondary">
@@ -941,18 +1114,18 @@ export function TunnelsPage({
                     </Button>
                     <button
                       type="submit"
-                      disabled={sharingPath !== null || !folderInput.trim()}
+                      disabled={sharingKey !== null || !folderInput.trim()}
                       className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-brand-accent px-3.5 text-xs font-semibold text-brand-accent-foreground transition-all hover:brightness-95 disabled:opacity-50"
                     >
                       <LightningIcon size={13} weight="fill" />
-                      <span>{sharingPath === folderInput.trim() ? "Sharing…" : "Share"}</span>
+                      <span>{sharingKey === folderInput.trim() ? "Sharing…" : "Share"}</span>
                     </button>
                   </InputGroupActions>
                 </InputGroup>
               </form>
             </SectionCard>
 
-            {recentFolders.length > 0 ? (
+            {savedStaticFolders.length > 0 ? (
               <div className="flex justify-end">
                 <SearchInput
                   value={folderQuery}
@@ -988,7 +1161,7 @@ export function TunnelsPage({
                     description={
                       folderQuery.trim()
                         ? "Try a different folder name or path."
-                        : "Choose a local folder above or drop a folder onto the menu bar popover — Telpora remembers it here for instant re-sharing."
+                        : "Choose a local folder above — Telpora remembers it here for instant re-sharing."
                     }
                     action={
                       folderQuery.trim() ? (
@@ -1016,11 +1189,18 @@ export function TunnelsPage({
                 <ResourceList contained={false}>
                   {pagedFolders.map((folder) => {
                     const liveTunnel = tunnels.find(
-                      (t) => t.kind === "static_folder" && t.local_target === folder.path,
+                      (t) =>
+                        t.kind === "static_folder" &&
+                        (t.saved_target_id === folder.id || t.local_target === folder.target),
                     );
+                    const folderLabel =
+                      folder.name ||
+                      folder.target.split(/[\\/]/).filter(Boolean).pop() ||
+                      folder.target;
+                    const customAddr = folder.domain || folder.subdomain;
                     return (
                       <ResourceRow
-                        key={folder.path}
+                        key={folder.id}
                         leading={
                           <FolderOpenIcon
                             size={17}
@@ -1034,29 +1214,55 @@ export function TunnelsPage({
                         }
                         title={
                           <>
-                            <span className="truncate">{folder.name}</span>
+                            <span className="truncate">{folderLabel}</span>
                             {folder.spa ? (
                               <Badge variant="secondary" className="text-[10px]">
                                 SPA
                               </Badge>
                             ) : null}
-                            {folder.dirListing ? (
+                            {folder.dir_listing ? (
                               <Badge variant="outline" className="text-[10px]">
                                 Dir Listing
+                              </Badge>
+                            ) : null}
+                            {customAddr ? (
+                              <Badge
+                                variant="outline"
+                                className="border-brand-accent/40 bg-brand-accent/10 font-mono text-[10px] text-text-heading"
+                              >
+                                {customAddr}
                               </Badge>
                             ) : null}
                           </>
                         }
                         subtitle={
                           <>
-                            <span className="truncate font-mono">{folder.path}</span>
-                            <span>·</span>
-                            <span>Shared {formatLastShared(folder.lastUsedAt)}</span>
+                            <span className="truncate font-mono">{folder.target}</span>
+                            {folder.last_used_at_ms ? (
+                              <>
+                                <span>·</span>
+                                <span>Shared {formatLastShared(folder.last_used_at_ms)}</span>
+                              </>
+                            ) : null}
                           </>
                         }
                         actions={
                           <div className="flex items-center gap-1.5">
-                            <CopyButton value={folder.path} size="icon-xs" />
+                            <CopyButton value={folder.target} size="icon-xs" />
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title="Configure folder tunnel"
+                              onClick={() =>
+                                onNewTunnel("static", folder.target, {
+                                  savedTarget: folder,
+                                  defaultRemember: true,
+                                  isRunning: Boolean(liveTunnel),
+                                })
+                              }
+                            >
+                              <SlidersHorizontalIcon size={14} />
+                            </Button>
                             {liveTunnel ? (
                               <Button
                                 size="xs"
@@ -1071,38 +1277,22 @@ export function TunnelsPage({
                                 <ArrowRightIcon size={12} />
                               </Button>
                             ) : (
-                              <>
-                                <Button
-                                  size="icon-xs"
-                                  variant="ghost"
-                                  title="Configure folder tunnel"
-                                  onClick={() => onNewTunnel("static", folder.path)}
-                                >
-                                  <SlidersHorizontalIcon size={14} />
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  disabled={sharingPath === folder.path}
-                                  onClick={() =>
-                                    void handleShareFolder(folder.path, {
-                                      name: folder.name,
-                                      spa: folder.spa,
-                                      dirListing: folder.dirListing,
-                                    })
-                                  }
-                                >
-                                  <LightningIcon size={12} weight="fill" />
-                                  {sharingPath === folder.path ? "Sharing…" : "Share"}
-                                </Button>
-                              </>
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={sharingKey === folder.id}
+                                onClick={() => void handleStartSavedFolder(folder)}
+                              >
+                                <LightningIcon size={12} weight="fill" />
+                                {sharingKey === folder.id ? "Sharing…" : "Share"}
+                              </Button>
                             )}
                             <Button
                               size="icon-xs"
                               variant="ghost"
-                              title="Remove from history"
+                              title="Forget saved folder"
                               className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
-                              onClick={() => setRecentFolders(removeRecentFolder(folder.path))}
+                              onClick={() => setDeleteFolderTarget(folder)}
                             >
                               <TrashIcon size={14} />
                             </Button>
@@ -1146,6 +1336,32 @@ export function TunnelsPage({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={deleteFolderTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteFolderTarget(null);
+        }}
+        variant="destructive"
+        title="Forget saved static folder?"
+        description={
+          deleteFolderTarget
+            ? `Saved settings and credentials for ${deleteFolderTarget.name || deleteFolderTarget.target} (${deleteFolderTarget.target}) will be removed. Local files are not affected.`
+            : ""
+        }
+        confirmLabel="Forget"
+        onConfirm={async () => {
+          const target = deleteFolderTarget;
+          setDeleteFolderTarget(null);
+          if (!target) return;
+          try {
+            await ipc.deleteSavedTarget(target.id);
+            toast.success(`Forgot ${target.name || target.target}`);
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : String(err));
+          }
+        }}
+      />
     </div>
   );
 }

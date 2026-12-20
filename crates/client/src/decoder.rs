@@ -516,7 +516,8 @@ impl DecoderRegistry {
     }
 }
 
-fn validate_spec(spec: &WebhookDecoderSpec) -> Result<()> {
+/// Validates a decoder specification's required fields and matchers (shared with `toml_lint`).
+pub fn validate_decoder_spec(spec: &WebhookDecoderSpec) -> Result<()> {
     if spec.name.trim().is_empty() {
         return Err(Error::Decoder("decoder 'name' must not be empty".into()));
     }
@@ -535,7 +536,8 @@ fn validate_spec(spec: &WebhookDecoderSpec) -> Result<()> {
     Ok(())
 }
 
-fn sanitize_decoder_filename(name: &str) -> Result<String> {
+/// Validates and normalizes a decoder slug (`1..=64` ASCII `[a-z0-9_-]`, shared with `toml_lint`).
+pub fn validate_decoder_name(name: &str) -> Result<String> {
     let trimmed = name.trim().to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.len() > 64
@@ -548,6 +550,14 @@ fn sanitize_decoder_filename(name: &str) -> Result<String> {
         ));
     }
     Ok(trimmed)
+}
+
+fn validate_spec(spec: &WebhookDecoderSpec) -> Result<()> {
+    validate_decoder_spec(spec)
+}
+
+fn sanitize_decoder_filename(name: &str) -> Result<String> {
+    validate_decoder_name(name)
 }
 
 fn find_header<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
