@@ -19,7 +19,6 @@ import {
   SlidersHorizontalIcon,
   StopCircleIcon,
   TerminalWindowIcon,
-  TrashIcon,
   WaveformIcon,
 } from "@phosphor-icons/react";
 import type {
@@ -32,14 +31,10 @@ import {
   AlertBanner,
   Badge,
   Button,
-  ConfirmDialog,
   CopyButton,
   EmptyState,
   FeatureIllustration,
   FilterGroup,
-  Input,
-  InputGroup,
-  InputGroupActions,
   KeyValueList,
   MasterDetailLayout,
   MethodBadge,
@@ -47,17 +42,15 @@ import {
   ResourceList,
   ResourceRow,
   SearchInput,
-  SectionCard,
   StatusBadge,
   StatusDot,
-  Switch,
   UnderlineTabs,
   cn,
   toast,
 } from "@telpora/ui";
+import { StaticFoldersTab } from "../components/tunnels/static-folders-tab";
 import { formatDuration } from "../lib/format";
-import { ipc, openExternalUrl, pickFolderDialog } from "../lib/ipc";
-import { isWindows } from "../lib/platform";
+import { ipc, openExternalUrl } from "../lib/ipc";
 import {
   extractServiceDetail,
   formatCompactPath,
@@ -105,17 +98,6 @@ function tunnelTone(status: string) {
   if (status === "connected") return "active" as const;
   if (status === "reconnecting") return "warning" as const;
   return "inactive" as const;
-}
-
-function formatLastShared(ts: number): string {
-  const diff = Math.max(0, Date.now() - ts);
-  const mins = Math.floor(diff / 60_000);
-  if (mins < 1) return "Just now";
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  const days = Math.floor(hrs / 24);
-  return `${days}d ago`;
 }
 
 function serviceLeadingIcon(svc: DiscoveredService) {
@@ -189,17 +171,11 @@ export function TunnelsPage({
   const [scanning, setScanning] = useState(false);
   const [exposingSvcId, setExposingSvcId] = useState<string | null>(null);
 
-  // Remembered Static Folders state + pagination (daemon-owned SavedTargets)
+  // Static Folders (daemon-owned SavedTargets)
   const savedStaticFolders = useMemo(
     () => savedTargets.filter((t) => t.kind === "static"),
     [savedTargets],
   );
-  const [folderInput, setFolderInput] = useState("");
-  const [folderSpa, setFolderSpa] = useState(true);
-  const [folderQuery, setFolderQuery] = useState("");
-  const [folderPage, setFolderPage] = useState(1);
-  const [sharingKey, setSharingKey] = useState<string | null>(null);
-  const [deleteFolderTarget, setDeleteFolderTarget] = useState<SavedTarget | null>(null);
 
   useEffect(() => {
     setMainTab(initialTab);
@@ -209,10 +185,6 @@ export function TunnelsPage({
   useEffect(() => {
     setSvcPage(1);
   }, [svcQuery, svcSource]);
-
-  useEffect(() => {
-    setFolderPage(1);
-  }, [folderQuery]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -275,24 +247,6 @@ export function TunnelsPage({
     [filteredServices, safeSvcPage],
   );
 
-  // Filtered & paginated Static Folders
-  const filteredFolders = useMemo(() => {
-    const q = folderQuery.trim().toLowerCase();
-    if (!q) return savedStaticFolders;
-    return savedStaticFolders.filter(
-      (f) =>
-        (f.name ?? "").toLowerCase().includes(q) || f.target.toLowerCase().includes(q),
-    );
-  }, [savedStaticFolders, folderQuery]);
-
-  const folderTotalPages = Math.max(1, Math.ceil(filteredFolders.length / PAGE_SIZE));
-  const safeFolderPage = Math.min(folderPage, folderTotalPages);
-  const pagedFolders = useMemo(
-    () =>
-      filteredFolders.slice((safeFolderPage - 1) * PAGE_SIZE, safeFolderPage * PAGE_SIZE),
-    [filteredFolders, safeFolderPage],
-  );
-
   const findMatchingTunnel = (svc: DiscoveredService): ManagedTunnel | undefined =>
     tunnels.find((t) => matchesServiceTunnel(svc, t));
 
@@ -329,57 +283,6 @@ export function TunnelsPage({
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setExposingSvcId(null);
-    }
-  };
-
-  const handleShareFolder = async (
-    path: string,
-    opts?: { name?: string; spa?: boolean; dirListing?: boolean },
-  ) => {
-    const clean = path.trim();
-    if (!clean) {
-      toast.error("Choose a folder path to share.");
-      return;
-    }
-    setSharingKey(clean);
-    try {
-      const spa = opts?.spa ?? folderSpa;
-      const dirListing = opts?.dirListing ?? false;
-      const tunnel = await ipc.startStaticFolderTunnel({
-        folder_path: clean,
-        name: opts?.name ?? null,
-        spa,
-        dir_listing: dirListing,
-        save_target: true,
-      });
-      toast.success(`Shared ${tunnel.public_urls[0] ?? tunnel.name}`);
-      onTunnelStarted(tunnel);
-      setMainTab("active");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSharingKey(null);
-    }
-  };
-
-  const handleStartSavedFolder = async (folder: SavedTarget) => {
-    setSharingKey(folder.id);
-    try {
-      const tunnel = await ipc.startSavedTarget(folder.id);
-      toast.success(`Shared ${tunnel.public_urls[0] ?? folder.name}`);
-      onTunnelStarted(tunnel);
-      setMainTab("active");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSharingKey(null);
-    }
-  };
-
-  const handleBrowseNewFolder = async () => {
-    const picked = await pickFolderDialog("Choose static folder to share");
-    if (picked) {
-      setFolderInput(picked);
     }
   };
 
@@ -1070,298 +973,20 @@ export function TunnelsPage({
           </div>
         </div>
       ) : (
-        /* Tab 3: Remembered Static Folders */
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-          <div className="mx-auto max-w-[1040px] space-y-5">
-            {/* Share a New Static Folder with Connected InputGroup */}
-            <SectionCard
-              icon={<FolderOpenIcon weight="duotone" />}
-              iconTone="accent"
-              title="Share a Static Folder"
-              description="Serve any local build output (dist, build, public) over HTTPS. Shared folders are remembered below for 1-click re-sharing."
-              actions={
-                <label className="flex cursor-pointer items-center gap-2 text-xs text-text-secondary select-none">
-                  <span>SPA Fallback</span>
-                  <Switch size="sm" checked={folderSpa} onCheckedChange={setFolderSpa} />
-                </label>
-              }
-            >
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void handleShareFolder(folderInput, { spa: folderSpa });
-                }}
-              >
-                <InputGroup>
-                  <Input
-                    type="text"
-                    value={folderInput}
-                    onChange={(e) => setFolderInput(e.target.value)}
-                    placeholder={
-                      isWindows ? "C:\\Projects\\my-app\\dist" : "/Users/you/projects/my-app/dist"
-                    }
-                    className="font-mono text-[13px]"
-                  />
-                  <InputGroupActions>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="secondary"
-                      onClick={() => void handleBrowseNewFolder()}
-                    >
-                      <FolderOpenIcon size={14} />
-                      Browse…
-                    </Button>
-                    <button
-                      type="submit"
-                      disabled={sharingKey !== null || !folderInput.trim()}
-                      className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-brand-accent px-3.5 text-xs font-semibold text-brand-accent-foreground transition-all hover:brightness-95 disabled:opacity-50"
-                    >
-                      <LightningIcon size={13} weight="fill" />
-                      <span>{sharingKey === folderInput.trim() ? "Sharing…" : "Share"}</span>
-                    </button>
-                  </InputGroupActions>
-                </InputGroup>
-              </form>
-            </SectionCard>
-
-            {savedStaticFolders.length > 0 ? (
-              <div className="flex justify-end">
-                <SearchInput
-                  value={folderQuery}
-                  onChange={setFolderQuery}
-                  placeholder="Filter remembered folders…"
-                  wrapperClassName="w-full sm:w-72"
-                />
-              </div>
-            ) : null}
-
-            <SectionCard
-              flush
-              icon={<FolderOpenIcon weight="duotone" />}
-              title="Remembered Static Folders"
-              description="Folders you have shared previously on this machine."
-              badge={
-                <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
-                  {filteredFolders.length} saved
-                </Badge>
-              }
-            >
-              {pagedFolders.length === 0 ? (
-                <div className="p-8">
-                  <EmptyState
-                    compact
-                    filtered={Boolean(folderQuery.trim())}
-                    illustration={<FeatureIllustration name="tunnels" size="md" />}
-                    title={
-                      folderQuery.trim()
-                        ? "No matching folders"
-                        : "No remembered static folders yet"
-                    }
-                    description={
-                      folderQuery.trim()
-                        ? "Try a different folder name or path."
-                        : "Choose a local folder above — Telpora remembers it here for instant re-sharing."
-                    }
-                    action={
-                      folderQuery.trim() ? (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => setFolderQuery("")}
-                        >
-                          Clear search
-                        </Button>
-                      ) : (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => void handleBrowseNewFolder()}
-                        >
-                          <FolderOpenIcon size={14} />
-                          Browse Folder…
-                        </Button>
-                      )
-                    }
-                  />
-                </div>
-              ) : (
-                <ResourceList contained={false}>
-                  {pagedFolders.map((folder) => {
-                    const liveTunnel = tunnels.find(
-                      (t) =>
-                        t.kind === "static_folder" &&
-                        (t.saved_target_id === folder.id || t.local_target === folder.target),
-                    );
-                    const folderLabel =
-                      folder.name ||
-                      folder.target.split(/[\\/]/).filter(Boolean).pop() ||
-                      folder.target;
-                    const customAddr = folder.domain || folder.subdomain;
-                    return (
-                      <ResourceRow
-                        key={folder.id}
-                        leading={
-                          <FolderOpenIcon
-                            size={17}
-                            weight="duotone"
-                            className={
-                              liveTunnel
-                                ? "text-foreground dark:text-brand-accent"
-                                : "text-text-secondary"
-                            }
-                          />
-                        }
-                        title={
-                          <>
-                            <span className="truncate">{folderLabel}</span>
-                            {folder.spa ? (
-                              <Badge variant="secondary" className="text-[10px]">
-                                SPA
-                              </Badge>
-                            ) : null}
-                            {folder.dir_listing ? (
-                              <Badge variant="outline" className="text-[10px]">
-                                Dir Listing
-                              </Badge>
-                            ) : null}
-                            {customAddr ? (
-                              <Badge
-                                variant="outline"
-                                className="border-brand-accent/40 bg-brand-accent/10 font-mono text-[10px] text-text-heading"
-                              >
-                                {customAddr}
-                              </Badge>
-                            ) : null}
-                          </>
-                        }
-                        subtitle={
-                          <>
-                            <span className="truncate font-mono">{folder.target}</span>
-                            {folder.last_used_at_ms ? (
-                              <>
-                                <span>·</span>
-                                <span>Shared {formatLastShared(folder.last_used_at_ms)}</span>
-                              </>
-                            ) : null}
-                          </>
-                        }
-                        actions={
-                          <div className="flex items-center gap-1.5">
-                            <CopyButton value={folder.target} size="icon-xs" />
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              title="Configure folder tunnel"
-                              onClick={() =>
-                                onNewTunnel("static", folder.target, {
-                                  savedTarget: folder,
-                                  defaultRemember: true,
-                                  isRunning: Boolean(liveTunnel),
-                                })
-                              }
-                            >
-                              <SlidersHorizontalIcon size={14} />
-                            </Button>
-                            {liveTunnel ? (
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                className="text-success hover:bg-success-soft hover:text-success"
-                                onClick={() => {
-                                  onSelectTunnel(liveTunnel.id);
-                                  setMainTab("active");
-                                }}
-                              >
-                                Live
-                                <ArrowRightIcon size={12} />
-                              </Button>
-                            ) : (
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                disabled={sharingKey === folder.id}
-                                onClick={() => void handleStartSavedFolder(folder)}
-                              >
-                                <LightningIcon size={12} weight="fill" />
-                                {sharingKey === folder.id ? "Sharing…" : "Share"}
-                              </Button>
-                            )}
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              title="Forget saved folder"
-                              className="text-text-muted hover:bg-destructive-soft hover:text-destructive"
-                              onClick={() => setDeleteFolderTarget(folder)}
-                            >
-                              <TrashIcon size={14} />
-                            </Button>
-                          </div>
-                        }
-                      />
-                    );
-                  })}
-                </ResourceList>
-              )}
-            </SectionCard>
-
-            {folderTotalPages > 1 ? (
-              <div className="flex items-center justify-between rounded-2xl bg-card px-5 py-3 text-xs text-text-secondary">
-                <span className="tabular-nums">
-                  Page <strong className="text-text-heading">{safeFolderPage}</strong> of{" "}
-                  <strong className="text-text-heading">{folderTotalPages}</strong>
-                </span>
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={safeFolderPage <= 1}
-                    onClick={() => setFolderPage((p) => Math.max(1, p - 1))}
-                  >
-                    <CaretLeftIcon size={14} />
-                    Previous
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={safeFolderPage >= folderTotalPages}
-                    onClick={() => setFolderPage((p) => Math.min(folderTotalPages, p + 1))}
-                  >
-                    Next
-                    <CaretRightIcon size={14} />
-                  </Button>
-                </div>
-              </div>
-            ) : null}
-          </div>
-        </div>
+        <StaticFoldersTab
+          folders={savedStaticFolders}
+          tunnels={tunnels}
+          onTunnelStarted={(tunnel) => {
+            onTunnelStarted(tunnel);
+            setMainTab("active");
+          }}
+          onSelectLiveTunnel={(tunnelId) => {
+            onSelectTunnel(tunnelId);
+            setMainTab("active");
+          }}
+          onConfigureFolder={onNewTunnel}
+        />
       )}
-
-      <ConfirmDialog
-        open={deleteFolderTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setDeleteFolderTarget(null);
-        }}
-        variant="destructive"
-        title="Forget saved static folder?"
-        description={
-          deleteFolderTarget
-            ? `Saved settings and credentials for ${deleteFolderTarget.name || deleteFolderTarget.target} (${deleteFolderTarget.target}) will be removed. Local files are not affected.`
-            : ""
-        }
-        confirmLabel="Forget"
-        onConfirm={async () => {
-          const target = deleteFolderTarget;
-          setDeleteFolderTarget(null);
-          if (!target) return;
-          try {
-            await ipc.deleteSavedTarget(target.id);
-            toast.success(`Forgot ${target.name || target.target}`);
-          } catch (err) {
-            toast.error(err instanceof Error ? err.message : String(err));
-          }
-        }}
-      />
     </div>
   );
 }
