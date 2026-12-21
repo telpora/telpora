@@ -29,6 +29,33 @@ fn default_true() -> bool {
     true
 }
 
+/// Normalizes a region's advertised `ws_url` (or bare `https://` edge URL) into
+/// a canonical WebSocket connect endpoint ending with `telpora_protocol::CONNECT_PATH`.
+pub fn normalize_region_ws_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("region ws_url is empty".to_owned());
+    }
+    let mut parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("invalid region ws_url '{trimmed}': {e}"))?;
+    let ws_scheme = match parsed.scheme() {
+        "wss" | "https" => "wss",
+        "ws" | "http" => "ws",
+        other => {
+            return Err(format!("unsupported region ws_url scheme '{other}'"));
+        }
+    };
+    parsed
+        .set_scheme(ws_scheme)
+        .map_err(|()| "failed converting region URL scheme to ws/wss".to_owned())?;
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        parsed.set_path(telpora_protocol::CONNECT_PATH);
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.to_string())
+}
+
 fn derive_probe_url(ws_url: &str) -> String {
     if let Ok(mut parsed) = url::Url::parse(ws_url) {
         let scheme = match parsed.scheme() {
@@ -36,7 +63,7 @@ fn derive_probe_url(ws_url: &str) -> String {
             _ => "https",
         };
         if parsed.set_scheme(scheme).is_ok() {
-            parsed.set_path("/metrics");
+            parsed.set_path("/healthz");
             parsed.set_query(None);
             parsed.set_fragment(None);
             return parsed.to_string();

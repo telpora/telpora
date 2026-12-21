@@ -554,11 +554,9 @@ impl TunnelManager {
 
         let selected_region = if profile.edition == Edition::Cloud && req.edge_url.is_none() {
             let (resolved_ws, resolved_region) =
-                resolve_cloud_region(&profile, req.region.as_deref(), &token).await;
-            if let Some(ws) = resolved_ws {
-                ws_url = ws;
-            }
-            resolved_region
+                resolve_cloud_region(&profile, req.region.as_deref(), &token).await?;
+            ws_url = resolved_ws;
+            Some(resolved_region)
         } else {
             None
         };
@@ -719,11 +717,9 @@ impl TunnelManager {
         let local_target = Arc::new(LocalTarget::parse(&effective_target, false)?);
         let selected_region = if profile.edition == Edition::Cloud && req.edge_url.is_none() {
             let (resolved_ws, resolved_region) =
-                resolve_cloud_region(&profile, req.region.as_deref(), &token).await;
-            if let Some(ws) = resolved_ws {
-                ws_url = ws;
-            }
-            resolved_region
+                resolve_cloud_region(&profile, req.region.as_deref(), &token).await?;
+            ws_url = resolved_ws;
+            Some(resolved_region)
         } else {
             None
         };
@@ -912,11 +908,9 @@ impl TunnelManager {
 
         let selected_region = if profile.edition == Edition::Cloud && req.edge_url.is_none() {
             let (resolved_ws, resolved_region) =
-                resolve_cloud_region(&profile, req.config.region.as_deref(), &token).await;
-            if let Some(ws) = resolved_ws {
-                ws_url = ws;
-            }
-            resolved_region
+                resolve_cloud_region(&profile, req.config.region.as_deref(), &token).await?;
+            ws_url = resolved_ws;
+            Some(resolved_region)
         } else {
             None
         };
@@ -1182,39 +1176,74 @@ async fn resolve_cloud_region(
     profile: &Profile,
     requested_region: Option<&str>,
     token: &str,
-) -> (Option<String>, Option<String>) {
-    let Ok(client) = DiscoveryClient::new() else {
-        return (None, requested_region.map(str::to_owned));
-    };
+) -> Result<(String, String), String> {
+    let client = DiscoveryClient::new()
+        .map_err(|e| format!("failed to initialize region discovery client: {e}"))?;
     let requested = requested_region
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or(profile.default_region.as_deref());
-    let Ok(regions) = client.regions(&profile.server_url, Some(token)).await else {
-        return (None, requested.map(str::to_owned));
-    };
+    let regions = client
+        .regions(&profile.server_url, Some(token))
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to fetch cloud edge regions from {}: {e}",
+                profile.server_url
+            )
+        })?;
+
+    if regions.is_empty() {
+        return Err(format!(
+            "no cloud edge regions are currently configured for profile '{}'",
+            profile.name
+        ));
+    }
+
     if let Some(slug) = requested
         && !slug.eq_ignore_ascii_case("auto")
     {
-        if let Some(found) = regions.iter().find(|r| r.slug.eq_ignore_ascii_case(slug)) {
-            let ws = if found.ws_url.trim().is_empty() {
-                profile.websocket_connect_url().ok()
-            } else {
-                Some(found.ws_url.clone())
-            };
-            return (ws, Some(found.slug.clone()));
-        }
-        return (None, Some(slug.to_owned()));
+        let found = regions
+            .iter()
+            .find(|r| r.slug.eq_ignore_ascii_case(slug))
+            .ok_or_else(|| {
+                let available = regions
+                    .iter()
+                    .map(|r| r.slug.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "region '{slug}' was not found for profile '{}' (available: {available})",
+                    profile.name
+                )
+            })?;
+        let ws = crate::discovery::normalize_region_ws_url(&found.ws_url)?;
+        return Ok((ws, found.slug.clone()));
     }
+
     if let Some(best) = client.select_best_region(&regions).await {
-        let ws = if best.region.ws_url.trim().is_empty() {
-            profile.websocket_connect_url().ok()
-        } else {
-            Some(best.region.ws_url.clone())
-        };
-        return (ws, Some(best.region.slug));
+        let ws = crate::discovery::normalize_region_ws_url(&best.region.ws_url)?;
+        return Ok((ws, best.region.slug));
     }
-    (None, Some("auto".to_owned()))
+
+    // If RTT probes failed transiently (e.g. cold TLS or packet drop), fall back to
+    // the first healthy advertised region — NEVER to `app.telpora.com/_telpora/connect`.
+    if let Some(fallback) = regions
+        .iter()
+        .find(|r| r.healthy && !r.ws_url.trim().is_empty())
+    {
+        tracing::warn!(
+            region = %fallback.slug,
+            "all regional /healthz probes failed; falling back to first healthy region"
+        );
+        let ws = crate::discovery::normalize_region_ws_url(&fallback.ws_url)?;
+        return Ok((ws, fallback.slug.clone()));
+    }
+
+    Err(format!(
+        "no healthy cloud edge regions are currently reachable for profile '{}'",
+        profile.name
+    ))
 }
 
 /// Maximum tunnel TTL (30 days) to avoid `i64` overflow and Tokio timer panics.
@@ -1264,7 +1293,7 @@ fn validate_edge_url_override(profile: &Profile, edge_url: &str) -> Result<(), S
             profile.name
         ));
     }
-    // Allow exact host, subdomain of profile_host, or canonical *.edge.telpora.com / *.telpora.com
+    // Allow exact host, subdomain of profile_host, or canonical *.ingress.telpora.com / *.telpora.com
     // when profile_host is a telpora.com host (never naive 2-label split on .co.uk / .fly.dev).
     if host == profile_host
         || host.ends_with(&format!(".{profile_host}"))
@@ -1373,7 +1402,7 @@ mod batch_c4_tests {
         assert!(
             validate_edge_url_override(
                 &cloud_profile,
-                "wss://us-east.edge.telpora.com/_telpora/connect"
+                "wss://us-east.ingress.telpora.com/_telpora/connect"
             )
             .is_ok()
         );

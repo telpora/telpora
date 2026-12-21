@@ -249,7 +249,7 @@ fn deserializes_cloud_region_payload_with_ws_url_and_no_probe_url() {
             "id": "01a25286-7dd5-79be-a1c2-586e90413952",
             "slug": "sin",
             "name": "Singapore",
-            "ws_url": "wss://sin.edge.telpora.com/_telpora/connect",
+            "ws_url": "wss://sin.ingress.telpora.com/_telpora/connect",
             "drain_status": "active",
             "max_pinned_capacity": 500,
             "active_count": 0,
@@ -263,8 +263,25 @@ fn deserializes_cloud_region_payload_with_ws_url_and_no_probe_url() {
     assert_eq!(regions[0].slug, "sin");
     assert_eq!(
         regions[0].ws_url,
-        "wss://sin.edge.telpora.com/_telpora/connect"
+        "wss://sin.ingress.telpora.com/_telpora/connect"
     );
     assert!(regions[0].healthy);
     assert_eq!(regions[0].probe_url, "");
+}
+
+#[test]
+fn normalizes_bare_https_region_url_to_wss_connect_path() {
+    assert_eq!(
+        telpora_client::discovery::normalize_region_ws_url("https://sin.ingress.telpora.com")
+            .unwrap(),
+        "wss://sin.ingress.telpora.com/_telpora/connect"
+    );
+    assert_eq!(
+        telpora_client::discovery::normalize_region_ws_url(
+            "wss://sin.ingress.telpora.com/_telpora/connect"
+        )
+        .unwrap(),
+        "wss://sin.ingress.telpora.com/_telpora/connect"
+    );
+    assert!(telpora_client::discovery::normalize_region_ws_url("").is_err());
 }
