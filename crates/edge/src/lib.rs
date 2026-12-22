@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod fallback;
+pub mod limits;
 pub mod meter;
 pub mod policy;
 pub mod pool;
@@ -14,6 +15,7 @@ pub mod transport;
 
 pub use client::Client;
 pub use fallback::{DefaultFallback, Fallback, OfflineReason};
+pub use limits::RuntimeLimits;
 pub use meter::{Meter, MeterSnapshot};
 pub use policy::PolicyDenied;
 pub use pool::{

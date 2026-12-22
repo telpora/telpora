@@ -102,8 +102,10 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
             return self.fallback.handle(&host, req, reason).await;
         };
 
+        let runtime_limits = binding.session.limits.snapshot();
+
         // Enforce per-session RPM rate limit when configured.
-        if let Some(max_rpm) = binding.session.grant.limits.max_requests_per_min {
+        if let Some(max_rpm) = runtime_limits.max_requests_per_min {
             match self
                 .pool
                 .store()
@@ -129,7 +131,7 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
 
         // Evaluate HMAC policy if configured (buffers body up to payload cap),
         // or enforce `max_payload_bytes` and meter `bytes_in` for all non-HMAC requests.
-        let max_payload_bytes = binding.session.grant.limits.max_payload_bytes;
+        let max_payload_bytes = runtime_limits.max_payload_bytes;
         if let Some(limit) = max_payload_bytes
             && let Some(content_length) = req
                 .headers()
