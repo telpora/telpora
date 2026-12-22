@@ -251,7 +251,7 @@ export function TokensPage() {
                   description={
                     <>
                       Sign in from Telpora Desktop or run{" "}
-                      <code className="font-mono text-text-heading">telpora login</code> to
+                      <code className="font-mono text-text-heading">telpora auth login</code> to
                       authorize a device.
                     </>
                   }

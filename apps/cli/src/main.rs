@@ -104,7 +104,7 @@ fn main() -> ExitCode {
         match telpora_cli::cli::run().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("error: {err}");
+                telpora_cli::ui::error(&err);
                 ExitCode::FAILURE
             }
         }

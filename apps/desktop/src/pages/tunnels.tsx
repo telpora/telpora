@@ -423,7 +423,9 @@ export function TunnelsPage({
                             }
                             subtitle={
                               <span className="truncate font-mono text-[11px]">
-                                {tunnel.local_target}
+                                {tunnel.local_https_detected
+                                  ? `Sharing ${tunnel.local_target} (local HTTPS detected)`
+                                  : tunnel.local_target}
                               </span>
                             }
                             status={<ProtocolBadge protocol={tunnel.kind} />}

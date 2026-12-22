@@ -1193,6 +1193,46 @@ export function InspectorPage({
 
                 {detailTab === "request" ? (
                   <div className="space-y-4">
+                    {(selected.proxy_rewrites ?? []).filter((rw) => rw.phase === "request").length >
+                    0 ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-medium text-text-secondary">
+                            Proxy Rewrites (
+                            {
+                              (selected.proxy_rewrites ?? []).filter((rw) => rw.phase === "request")
+                                .length
+                            }
+                            )
+                          </span>
+                          <span className="text-[11px] text-text-muted">Original → Rewritten</span>
+                        </div>
+                        <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested font-mono text-xs">
+                          {(selected.proxy_rewrites ?? [])
+                            .filter((rw) => rw.phase === "request")
+                            .map((rw, idx) => (
+                              <div key={`${rw.name}-${idx}`} className="space-y-1 px-4 py-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-text-heading">{rw.name}</span>
+                                  <span className="rounded bg-surface-recessed px-1.5 py-0.5 font-sans text-[10.5px] text-text-secondary">
+                                    {rw.reason}
+                                  </span>
+                                </div>
+                                {rw.original != null ? (
+                                  <div className="break-all text-text-muted line-through">
+                                    − {rw.original}
+                                  </div>
+                                ) : null}
+                                {rw.rewritten != null ? (
+                                  <div className="break-all text-success">+ {rw.rewritten}</div>
+                                ) : (
+                                  <div className="text-[11px] text-warning italic">(removed)</div>
+                                )}
+                              </div>
+                            ))}
+                        </div>
+                      </div>
+                    ) : null}
                     <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
                       {filterHeaders(selected.request_headers).map(([k, v], i) => (
                         <div
@@ -1222,6 +1262,49 @@ export function InspectorPage({
                   </div>
                 ) : detailTab === "response" ? (
                   <div className="space-y-4">
+                    {(selected.proxy_rewrites ?? []).filter((rw) => rw.phase === "response")
+                      .length > 0 ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-medium text-text-secondary">
+                            Proxy Rewrites (
+                            {
+                              (selected.proxy_rewrites ?? []).filter(
+                                (rw) => rw.phase === "response",
+                              ).length
+                            }
+                            )
+                          </span>
+                          <span className="text-[11px] text-text-muted">Original → Rewritten</span>
+                        </div>
+                        <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested font-mono text-xs">
+                          {(selected.proxy_rewrites ?? [])
+                            .filter((rw) => rw.phase === "response")
+                            .map((rw, idx) => (
+                              <div key={`${rw.name}-${idx}`} className="space-y-1 px-4 py-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-text-heading">
+                                    {rw.target === "body" ? `Body: ${rw.name}` : rw.name}
+                                  </span>
+                                  <span className="rounded bg-surface-recessed px-1.5 py-0.5 font-sans text-[10.5px] text-text-secondary">
+                                    {rw.reason}
+                                  </span>
+                                </div>
+                                {rw.original != null ? (
+                                  <div className="break-all text-text-muted line-through">
+                                    − {rw.original}
+                                  </div>
+                                ) : null}
+                                {rw.rewritten != null ? (
+                                  <div className="break-all text-success">+ {rw.rewritten}</div>
+                                ) : (
+                                  <div className="text-[11px] text-warning italic">(removed)</div>
+                                )}
+                              </div>
+                            ))}
+                        </div>
+                      </div>
+                    ) : null}
                     <div className="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested">
                       {filterHeaders(selected.response_headers).map(([k, v], i) => (
                         <div

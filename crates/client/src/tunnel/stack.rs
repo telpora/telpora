@@ -120,29 +120,39 @@ pub async fn compile_project_stack(
         }
 
         let host_header = HostHeaderMode::parse(cfg.host_header.as_deref());
-        let default_target = Arc::new(
-            LocalTarget::parse_with_options(
-                &effective_target,
-                host_header.clone(),
-                req_headers.clone(),
-                resp_headers.clone(),
-                cfg.prevent_cors,
-            )
-            .map_err(|e| format!("tunnels.{key}: {e}"))?,
-        );
+        let explicit_host_header = cfg
+            .host_header
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let effective_proxy =
+            crate::tunnel::config::ProxyConfig::resolve(&project.proxy, cfg.proxy.as_ref(), None);
+        let mut parsed_default = LocalTarget::parse_with_proxy(
+            &effective_target,
+            host_header.clone(),
+            explicit_host_header,
+            req_headers.clone(),
+            resp_headers.clone(),
+            cfg.prevent_cors,
+            effective_proxy.clone(),
+        )
+        .map_err(|e| format!("tunnels.{key}: {e}"))?;
+        parsed_default.probe_local_https_if_auto().await;
+        let default_target = Arc::new(parsed_default);
 
         let mut path_routes = Vec::new();
         for (idx, r) in cfg.routes.iter().enumerate() {
-            let rt_target = Arc::new(
-                LocalTarget::parse_with_options(
-                    &r.target,
-                    host_header.clone(),
-                    req_headers.clone(),
-                    resp_headers.clone(),
-                    cfg.prevent_cors,
-                )
-                .map_err(|e| format!("tunnels.{key}.routes[{idx}]: {e}"))?,
-            );
+            let mut parsed_rt = LocalTarget::parse_with_proxy(
+                &r.target,
+                host_header.clone(),
+                explicit_host_header,
+                req_headers.clone(),
+                resp_headers.clone(),
+                cfg.prevent_cors,
+                effective_proxy.clone(),
+            )
+            .map_err(|e| format!("tunnels.{key}.routes[{idx}]: {e}"))?;
+            parsed_rt.probe_local_https_if_auto().await;
+            let rt_target = Arc::new(parsed_rt);
             path_routes.push(LocalPathRoute {
                 prefix: r.prefix.trim().to_owned(),
                 target: rt_target,
@@ -165,6 +175,9 @@ pub async fn compile_project_stack(
                 scope_key: format!("stack:{key}"),
                 default_target,
                 path_routes,
+                tunnel_id: format!("stack:{key}"),
+                cwd: base_dir.map(|p| p.display().to_string()),
+                warning_sink: None,
             },
         );
     }

@@ -14,6 +14,13 @@ use telpora_client::tunnel::config::ProjectConfig;
 
 #[derive(Debug, Subcommand)]
 pub enum StackAction {
+    /// Scaffold a `telpora.toml` file from a preset or auto-detect the current folder.
+    Init(InitArgs),
+    /// Browse, save, or delete Official, Workspace, and Local stack presets.
+    Preset {
+        #[command(subcommand)]
+        action: PresetAction,
+    },
     /// List all saved & file-linked stacks and their live running status.
     #[command(visible_alias = "list")]
     Ls,
@@ -88,7 +95,7 @@ pub enum PresetAction {
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Initialize `telpora.toml` from a preset slug (run `telpora preset ls` to browse).
+    /// Initialize `telpora.toml` from a preset slug (run `telpora stack preset ls` to browse).
     #[arg(long)]
     pub preset: Option<String>,
     /// Auto-detect local frameworks (Next.js, Laravel, Vite, Docker Compose, Rust) in the folder.
@@ -104,11 +111,23 @@ pub struct InitArgs {
 
 pub async fn run_stack_action(
     action: StackAction,
+    profile_override: Option<&str>,
     config_dir: &Path,
     json_out: bool,
 ) -> Result<(), String> {
+    match action {
+        StackAction::Init(args) => {
+            return run_init(args, profile_override, config_dir, json_out).await;
+        }
+        StackAction::Preset { action } => {
+            return run_preset_action(action, profile_override, config_dir, json_out).await;
+        }
+        _ => {}
+    }
+
     let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
     match action {
+        StackAction::Init(_) | StackAction::Preset { .. } => unreachable!(),
         StackAction::Ls => {
             let stacks = daemon.stacks_list().await?;
             let tunnels = daemon.tunnels_list().await.unwrap_or_default();
@@ -125,7 +144,7 @@ pub async fn run_stack_action(
             }
             if stacks.is_empty() {
                 println!(
-                    "No saved stacks. Run `telpora init --detect` or create one in Telpora Desktop."
+                    "No saved stacks. Run `telpora stack init --detect` or create one in Telpora Desktop."
                 );
                 return Ok(());
             }

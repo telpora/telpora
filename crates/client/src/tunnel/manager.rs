@@ -30,11 +30,12 @@ use crate::mcp::{DEFAULT_MCP_TUNNEL_TTL_SECS, McpPortPolicy, validate_mcp_target
 use crate::profile::{Profile, ProfileStore};
 use crate::static_server::{StaticServerHandle, StaticServerOptions, start_static_server};
 use crate::targets::{TargetSecretUpdates, validate_target_for_edition};
-use crate::tunnel::config::{ProjectConfig, TunnelPolicyConfig};
+use crate::tunnel::config::{ProjectConfig, ProxyConfig, ProxyConfigOverride, TunnelPolicyConfig};
 use crate::tunnel::forwarder::{
-    HostHeaderMode, LocalPathRoute, LocalTarget, TunnelRouteTable, parse_header_pair,
-    parse_route_pair,
+    HostHeaderMode, LocalPathRoute, LocalTarget, ProxyWarningSink, TunnelRouteTable,
+    parse_header_pair, parse_route_pair,
 };
+use crate::tunnel::proxy_warnings::ProxyWarningPayload;
 use crate::tunnel::stack::compile_project_stack;
 use crate::tunnel::{
     ReconnectPolicy, TokenProvider, TunnelConfig, TunnelEvent, TunnelHandle, connect_with_routing,
@@ -75,6 +76,15 @@ pub struct ManagedTunnelSnapshot {
     pub stack_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_target_id: Option<String>,
+    /// True when `local_https = "auto"` verified `:443` + TLS/CA handshake on a bare hostname (`D32`).
+    #[serde(default)]
+    pub local_https_detected: bool,
+    /// Populated when a local cert existed on disk but `:443`/TLS probe failed and fell back to HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_https_fallback_reason: Option<String>,
+    /// Effective resolved proxy configuration for this tunnel (`D32`).
+    #[serde(default, skip_serializing_if = "ProxyConfig::is_default")]
+    pub proxy: ProxyConfig,
 }
 
 /// Live push events emitted by [`TunnelManager`] whenever tunnel state changes.
@@ -94,6 +104,8 @@ pub enum TunnelManagerEvent {
         name: String,
         message: String,
     },
+    /// Once-per-project dismissible mixed-content proxy warning (`D32`).
+    ProxyWarning(ProxyWarningPayload),
 }
 
 /// Request payload to start a managed HTTP tunnel.
@@ -147,6 +159,9 @@ pub struct StartHttpTunnelRequest {
     /// Explicit override for `prevent_cors` (e.g. CLI `--no-prevent-cors` sets `Some(false)`).
     #[serde(default)]
     pub override_prevent_cors: Option<bool>,
+    /// Optional partial proxy configuration overrides (`D32`).
+    #[serde(default)]
+    pub proxy: ProxyConfigOverride,
 }
 
 /// Request payload to start a managed raw TCP tunnel.
@@ -224,6 +239,9 @@ pub struct StartStaticFolderRequest {
     /// Explicit override for `prevent_cors` (e.g. CLI `--no-prevent-cors` sets `Some(false)`).
     #[serde(default)]
     pub override_prevent_cors: Option<bool>,
+    /// Optional partial proxy configuration overrides (`D32`).
+    #[serde(default)]
+    pub proxy: ProxyConfigOverride,
 }
 
 /// Request payload to launch a `telpora.toml` multi-stack project.
@@ -243,6 +261,9 @@ pub struct StartStackRequest {
     pub edge_url: Option<String>,
     #[serde(default)]
     pub no_inbox_replay: bool,
+    /// Optional CLI proxy overrides applied on top of `[proxy]` and `[tunnels.<name>.proxy]` (`D32`).
+    #[serde(default)]
+    pub proxy_override: ProxyConfigOverride,
 }
 
 struct ManagedEntry {
@@ -263,6 +284,9 @@ pub struct TunnelManagerPaths {
     pub vite_journal_path: PathBuf,
 }
 
+/// Thread-safe predicate checking if a proxy warning dismiss key is persistently dismissed.
+pub type WarningDismissChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Manages all active local tunnels across multiple profiles inside `telporad`.
 #[derive(Clone)]
 pub struct TunnelManager {
@@ -271,6 +295,8 @@ pub struct TunnelManager {
     paths: TunnelManagerPaths,
     refresh: Arc<TokenRefreshCoordinator>,
     events_tx: broadcast::Sender<TunnelManagerEvent>,
+    emitted_warnings: Arc<RwLock<std::collections::HashSet<String>>>,
+    dismiss_checker: Option<WarningDismissChecker>,
 }
 
 impl TunnelManager {
@@ -287,6 +313,17 @@ impl TunnelManager {
         paths: TunnelManagerPaths,
         refresh: Arc<TokenRefreshCoordinator>,
     ) -> Self {
+        Self::with_refresh_and_dismiss_checker(inspector, paths, refresh, None)
+    }
+
+    /// Creates a new [`TunnelManager`] with a persistent warning dismissal checker (`D32`).
+    #[must_use]
+    pub fn with_refresh_and_dismiss_checker(
+        inspector: Inspector,
+        paths: TunnelManagerPaths,
+        refresh: Arc<TokenRefreshCoordinator>,
+        dismiss_checker: Option<WarningDismissChecker>,
+    ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
@@ -294,7 +331,40 @@ impl TunnelManager {
             paths,
             refresh,
             events_tx,
+            emitted_warnings: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            dismiss_checker,
         }
+    }
+
+    /// Clears in-memory emitted warning tracking for a key (or all keys) when reset.
+    pub fn clear_emitted_warning(&self, key: Option<&str>) {
+        if let Ok(mut guard) = self.emitted_warnings.write() {
+            match key {
+                Some(k) => {
+                    guard.remove(k);
+                }
+                None => guard.clear(),
+            }
+        }
+    }
+
+    fn make_warning_sink(&self) -> ProxyWarningSink {
+        let events_tx = self.events_tx.clone();
+        let emitted = Arc::clone(&self.emitted_warnings);
+        let dismiss_checker = self.dismiss_checker.clone();
+        Arc::new(move |warning: ProxyWarningPayload| {
+            if let Some(ref checker) = dismiss_checker
+                && checker(&warning.dismiss_key)
+            {
+                return;
+            }
+            if let Ok(mut guard) = emitted.write()
+                && !guard.insert(warning.dismiss_key.clone())
+            {
+                return;
+            }
+            let _ = events_tx.send(TunnelManagerEvent::ProxyWarning(warning));
+        })
     }
 
     /// Subscribes to real-time [`TunnelManagerEvent`] updates.
@@ -457,7 +527,7 @@ impl TunnelManager {
                         profile.name
                     ),
                     TunnelOrigin::User => format!(
-                        "no API token configured for profile '{}'; run `telpora login`",
+                        "no API token configured for profile '{}'; run `telpora auth login`",
                         profile.name
                     ),
                 })?;
@@ -525,13 +595,24 @@ impl TunnelManager {
         }
 
         let host_header = HostHeaderMode::parse(req.host_header.as_deref());
-        let default_target = Arc::new(LocalTarget::parse_with_options(
+        let explicit_host_header = req
+            .host_header
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let effective_proxy = ProxyConfig::default().apply_override(&req.proxy);
+        let mut parsed_default = LocalTarget::parse_with_proxy(
             &effective_target,
             host_header.clone(),
+            explicit_host_header,
             parsed_req_headers.clone(),
             parsed_resp_headers.clone(),
             req.prevent_cors,
-        )?);
+            effective_proxy.clone(),
+        )?;
+        parsed_default.probe_local_https_if_auto().await;
+        let local_https_detected = parsed_default.local_https_detected;
+        let local_https_fallback_reason = parsed_default.local_https_fallback_reason.clone();
+        let default_target = Arc::new(parsed_default);
 
         let mut path_routes = Vec::new();
         for raw in &req.routes {
@@ -539,13 +620,17 @@ impl TunnelManager {
             if req.origin == TunnelOrigin::Mcp {
                 let _ = self.enforce_mcp_target_guardrails(&route_target_str)?;
             }
-            let rt_target = Arc::new(LocalTarget::parse_with_options(
+            let mut parsed_rt = LocalTarget::parse_with_proxy(
                 &route_target_str,
                 host_header.clone(),
+                explicit_host_header,
                 parsed_req_headers.clone(),
                 parsed_resp_headers.clone(),
                 req.prevent_cors,
-            )?);
+                effective_proxy.clone(),
+            )?;
+            parsed_rt.probe_local_https_if_auto().await;
+            let rt_target = Arc::new(parsed_rt);
             path_routes.push(LocalPathRoute {
                 prefix,
                 target: rt_target,
@@ -586,6 +671,9 @@ impl TunnelManager {
                 scope_key: scope_key.clone(),
                 default_target: Arc::clone(&default_target),
                 path_routes,
+                tunnel_id: id.clone(),
+                cwd: req.cwd.clone(),
+                warning_sink: Some(self.make_warning_sink()),
             },
         );
 
@@ -681,6 +769,9 @@ impl TunnelManager {
             path_routes: req.routes,
             stack_id: None,
             saved_target_id: req.saved_target_id,
+            local_https_detected,
+            local_https_fallback_reason,
+            proxy: effective_proxy,
         };
 
         self.register_entry(
@@ -816,6 +907,9 @@ impl TunnelManager {
             path_routes: Vec::new(),
             stack_id: None,
             saved_target_id: req.saved_target_id,
+            local_https_detected: false,
+            local_https_fallback_reason: None,
+            proxy: ProxyConfig::default(),
         };
 
         self.register_entry(
@@ -898,13 +992,44 @@ impl TunnelManager {
             )
             .await?;
 
-        let compiled = compile_project_stack(
-            &req.config,
+        let mut effective_config = req.config.clone();
+        if !req.proxy_override.is_empty() {
+            effective_config.proxy = effective_config.proxy.apply_override(&req.proxy_override);
+            for t in effective_config.tunnels.values_mut() {
+                let mut merged = t.proxy.clone().unwrap_or_default();
+                if req.proxy_override.mode.is_some() {
+                    merged.mode = req.proxy_override.mode;
+                }
+                if req.proxy_override.local_https.is_some() {
+                    merged.local_https = req.proxy_override.local_https;
+                }
+                if req.proxy_override.rewrite_headers.is_some() {
+                    merged.rewrite_headers = req.proxy_override.rewrite_headers;
+                }
+                if req.proxy_override.rewrite_html.is_some() {
+                    merged.rewrite_html = req.proxy_override.rewrite_html;
+                }
+                if req.proxy_override.upgrade_insecure.is_some() {
+                    merged.upgrade_insecure = req.proxy_override.upgrade_insecure;
+                }
+                if req.proxy_override.warnings.is_some() {
+                    merged.warnings = req.proxy_override.warnings;
+                }
+                t.proxy = Some(merged);
+            }
+        }
+
+        let mut compiled = compile_project_stack(
+            &effective_config,
             profile.edition,
             req.no_inbox_replay,
             req.base_dir.as_deref().map(Path::new),
         )
         .await?;
+        let warning_sink = self.make_warning_sink();
+        for table in compiled.routing.values_mut() {
+            table.warning_sink = Some(Arc::clone(&warning_sink));
+        }
 
         let selected_region = if profile.edition == Edition::Cloud && req.edge_url.is_none() {
             let (resolved_ws, resolved_region) =
@@ -976,6 +1101,9 @@ impl TunnelManager {
             path_routes: Vec::new(),
             stack_id: req.stack_id,
             saved_target_id: None,
+            local_https_detected: false,
+            local_https_fallback_reason: None,
+            proxy: effective_config.proxy,
         };
 
         self.register_entry(
@@ -1045,7 +1173,7 @@ impl TunnelManager {
                                     name: watch_name.clone(),
                                     reason: reason.clone(),
                                 });
-                                manager.stop(&watch_id);
+                                manager.stop_silent(&watch_id);
                                 break;
                             }
                             Ok(TunnelEvent::Rejected(rej)) => {
@@ -1054,7 +1182,7 @@ impl TunnelManager {
                                     name: watch_name.clone(),
                                     message: rej.message.clone(),
                                 });
-                                manager.stop(&watch_id);
+                                manager.stop_silent(&watch_id);
                                 break;
                             }
                             Ok(_) => {}
@@ -1079,7 +1207,7 @@ impl TunnelManager {
                             name,
                             reason: format!("auto-closed after {secs}s TTL"),
                         });
-                        manager.stop(&id);
+                        manager.stop_silent(&id);
                     }
                 }
             });
@@ -1107,8 +1235,16 @@ impl TunnelManager {
         self.emit_updated();
     }
 
-    /// Stops a single tunnel by exact ID.
+    /// Stops a single tunnel by exact ID and broadcasts a `"stopped"` disconnect event.
     pub fn stop(&self, id: &str) -> bool {
+        self.stop_inner(id, Some("stopped"))
+    }
+
+    fn stop_silent(&self, id: &str) -> bool {
+        self.stop_inner(id, None)
+    }
+
+    fn stop_inner(&self, id: &str, disconnect_reason: Option<&str>) -> bool {
         let removed = self
             .inner
             .write()
@@ -1117,6 +1253,13 @@ impl TunnelManager {
         if let Some(entry) = removed {
             entry.cancel.cancel();
             entry.handle.shutdown();
+            if let Some(reason) = disconnect_reason {
+                let _ = self.events_tx.send(TunnelManagerEvent::Disconnected {
+                    id: entry.snapshot.id.clone(),
+                    name: entry.snapshot.name.clone(),
+                    reason: reason.to_owned(),
+                });
+            }
             self.emit_updated();
             true
         } else {
@@ -1148,6 +1291,11 @@ impl TunnelManager {
             .and_then(|mut guard| guard.remove(&target_id))?;
         removed.cancel.cancel();
         removed.handle.shutdown();
+        let _ = self.events_tx.send(TunnelManagerEvent::Disconnected {
+            id: removed.snapshot.id.clone(),
+            name: removed.snapshot.name.clone(),
+            reason: "stopped".to_owned(),
+        });
         self.emit_updated();
         Some(removed.snapshot)
     }
@@ -1162,6 +1310,11 @@ impl TunnelManager {
         for entry in drained {
             entry.cancel.cancel();
             entry.handle.shutdown();
+            let _ = self.events_tx.send(TunnelManagerEvent::Disconnected {
+                id: entry.snapshot.id.clone(),
+                name: entry.snapshot.name.clone(),
+                reason: "stopped".to_owned(),
+            });
         }
         self.emit_updated();
     }

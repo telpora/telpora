@@ -47,7 +47,7 @@ fn default_true() -> bool {
 }
 
 fn default_shortcut() -> String {
-    "CommandOrControl+Shift+T".to_owned()
+    "Alt+Shift+T".to_owned()
 }
 
 fn default_theme() -> String {
@@ -92,11 +92,16 @@ impl DesktopPrefs {
 
     #[must_use]
     pub fn load() -> Self {
-        let loaded = Self::path()
+        let mut loaded = Self::path()
             .ok()
             .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|raw| toml::from_str::<Self>(&raw).ok())
             .unwrap_or_default();
+        // Migrate legacy browser-conflicting default (`Cmd/Ctrl+Shift+T` = Reopen Closed Tab).
+        if loaded.global_shortcut.trim() == "CommandOrControl+Shift+T" {
+            loaded.global_shortcut = default_shortcut();
+            let _ = loaded.save();
+        }
         set_crash_reporting_enabled(loaded.crash_reporting);
         loaded
     }

@@ -72,6 +72,32 @@ pub fn render_tunnel_qr(url: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub async fn list_dismissed_proxy_warnings(
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let daemon = state.daemon().await?;
+    daemon.list_dismissed_warnings().await
+}
+
+#[tauri::command]
+pub async fn dismiss_proxy_warning(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<(), String> {
+    let daemon = state.daemon().await?;
+    daemon.dismiss_warning(&key).await
+}
+
+#[tauri::command]
+pub async fn reset_dismissed_proxy_warnings(
+    state: State<'_, AppState>,
+    key: Option<String>,
+) -> Result<(), String> {
+    let daemon = state.daemon().await?;
+    daemon.reset_dismissed_warnings(key.as_deref()).await
+}
+
+#[tauri::command]
 pub async fn list_saved_targets(
     state: State<'_, AppState>,
     kind: Option<TargetKind>,

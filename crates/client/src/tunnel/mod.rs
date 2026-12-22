@@ -5,6 +5,7 @@
 pub mod config;
 pub mod forwarder;
 pub mod manager;
+pub mod proxy_warnings;
 pub mod stack;
 
 use std::collections::HashMap;
@@ -478,6 +479,7 @@ async fn drive_session(
 
     let mut final_end = SessionEnd::Disconnected;
     let mut graceful_cancel = false;
+    let mut transport_ended = false;
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
@@ -516,14 +518,27 @@ async fn drive_session(
                     }
                     Some(Err(err)) => {
                         debug!(error = %err, "yamux connection error");
+                        transport_ended = true;
                         break;
                     }
                     None => {
                         debug!("yamux connection closed by edge");
+                        transport_ended = true;
                         break;
                     }
                 }
             }
+        }
+    }
+
+    if transport_ended {
+        // Give the spawned control-stream task a brief window to finish decoding any buffered
+        // `ControlFrame::Shutdown` or `ControlFrame::Reject` that arrived right before GoAway/EOF
+        // so server-initiated force-disconnects never fall through into the auto-reconnect loop.
+        if let Ok(Ok(end)) =
+            tokio::time::timeout(Duration::from_millis(200), &mut ctrl_end_rx).await
+        {
+            final_end = end;
         }
     }
 

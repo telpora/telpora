@@ -41,6 +41,9 @@ pub struct PersistedDaemonState {
     pub local_presets: Vec<StackPresetRecord>,
     #[serde(default)]
     pub saved_targets: Vec<SavedTarget>,
+    /// Persistently dismissed proxy warning keys (`D32`) so dismissed warnings never reappear.
+    #[serde(default)]
+    pub dismissed_warnings: HashSet<String>,
 }
 
 fn default_true_store() -> bool {
@@ -57,6 +60,7 @@ impl Default for PersistedDaemonState {
             saved_stacks: Vec::new(),
             local_presets: Vec::new(),
             saved_targets: Vec::new(),
+            dismissed_warnings: HashSet::new(),
         }
     }
 }
@@ -113,6 +117,53 @@ impl DaemonStateStore {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns `true` if the given proxy warning dismiss key has been persistently dismissed (`D32`).
+    #[must_use]
+    pub fn is_warning_dismissed(&self, key: &str) -> bool {
+        let guard = self.state.lock().expect("daemon store lock");
+        guard.dismissed_warnings.contains(key)
+    }
+
+    /// Lists all persistently dismissed warning keys (`D32`).
+    #[must_use]
+    pub fn list_dismissed_warnings(&self) -> Vec<String> {
+        let guard = self.state.lock().expect("daemon store lock");
+        let mut keys: Vec<String> = guard.dismissed_warnings.iter().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    /// Persistently dismisses a proxy warning key so it never reappears (`D32`).
+    pub fn dismiss_warning(&self, key: &str) -> Result<bool, String> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err("warning dismiss key must not be empty".to_owned());
+        }
+        let mut guard = self.state.lock().expect("daemon store lock");
+        let inserted = guard.dismissed_warnings.insert(trimmed.to_owned());
+        if inserted {
+            self.flush_locked(&guard)?;
+        }
+        Ok(inserted)
+    }
+
+    /// Removes a dismissed warning key (or all keys when `key.is_none()`) (`D32`).
+    pub fn reset_dismissed_warnings(&self, key: Option<&str>) -> Result<usize, String> {
+        let mut guard = self.state.lock().expect("daemon store lock");
+        let removed = match key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => usize::from(guard.dismissed_warnings.remove(k)),
+            None => {
+                let count = guard.dismissed_warnings.len();
+                guard.dismissed_warnings.clear();
+                count
+            }
+        };
+        if removed > 0 {
+            self.flush_locked(&guard)?;
+        }
+        Ok(removed)
     }
 
     fn flush_locked(&self, state: &PersistedDaemonState) -> Result<(), String> {

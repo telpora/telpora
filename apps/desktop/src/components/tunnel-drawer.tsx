@@ -28,6 +28,7 @@ import {
   PasswordInput,
   PortInput,
   SegmentedControl,
+  SelectInput,
   SettingRow,
   Sheet,
   Switch,
@@ -121,6 +122,12 @@ export function TunnelDrawer({
   const [requestHeaders, setRequestHeaders] = useState<KeyValuePair[]>([]);
   const [responseHeaders, setResponseHeaders] = useState<KeyValuePair[]>([]);
   const [preventCors, setPreventCors] = useState(false);
+  const [proxyMode, setProxyMode] = useState<"smart" | "passthrough">("smart");
+  const [localHttps, setLocalHttps] = useState<"auto" | "always" | "never">("auto");
+  const [rewriteHeaders, setRewriteHeaders] = useState(true);
+  const [rewriteHtml, setRewriteHtml] = useState(false);
+  const [upgradeInsecure, setUpgradeInsecure] = useState(false);
+  const [proxyWarnings, setProxyWarnings] = useState(true);
   const [noVite, setNoVite] = useState(false);
 
   // Policies & Secret clear flags (never echoes plaintext secrets)
@@ -407,6 +414,14 @@ export function TunnelDrawer({
           response_headers: formattedResHeaders,
           prevent_cors: preventCors,
           no_vite: noVite,
+          proxy: {
+            mode: proxyMode,
+            local_https: localHttps,
+            rewrite_headers: rewriteHeaders,
+            rewrite_html: rewriteHtml,
+            upgrade_insecure: upgradeInsecure,
+            warnings: proxyWarnings,
+          },
           policy,
           apply_saved: false,
           save_target: remember,
@@ -721,11 +736,73 @@ export function TunnelDrawer({
                 control={<Switch checked={preventCors} onCheckedChange={setPreventCors} />}
               />
               {mode === "http" ? (
-                <SettingRow
-                  title="Disable Vite Hot Reload Fix"
-                  description="Skip automatic public/hot rewriting for Laravel and Vite."
-                  control={<Switch checked={noVite} onCheckedChange={setNoVite} />}
-                />
+                <>
+                  <SettingRow
+                    title="Disable Vite Hot Reload Fix"
+                    description="Skip automatic public/hot rewriting for Laravel and Vite."
+                    control={<Switch checked={noVite} onCheckedChange={setNoVite} />}
+                  />
+                  <SettingRow
+                    title="Passthrough Mode"
+                    description="Forward requests and responses verbatim without header or body rewrites."
+                    control={
+                      <Switch
+                        checked={proxyMode === "passthrough"}
+                        onCheckedChange={(checked) =>
+                          setProxyMode(checked ? "passthrough" : "smart")
+                        }
+                      />
+                    }
+                  />
+                  {proxyMode === "smart" ? (
+                    <>
+                      <div className="px-4 py-3">
+                        <SelectInput
+                          label="Local HTTPS Detection"
+                          hint="Only applies to bare hostnames; explicit http:// is never overridden."
+                          value={localHttps}
+                          onChange={(v: string) =>
+                            setLocalHttps((v as "auto" | "always" | "never") || "auto")
+                          }
+                          options={[
+                            { value: "auto", label: "Auto (verify :443 + CA)" },
+                            { value: "always", label: "Always" },
+                            { value: "never", label: "Never" },
+                          ]}
+                        />
+                      </div>
+                      <SettingRow
+                        title="Rewrite Location / Link & Secure Cookies"
+                        description="Upgrade same-host Location/Link headers to HTTPS and add Set-Cookie: Secure (visible in Inspector)."
+                        control={
+                          <Switch checked={rewriteHeaders} onCheckedChange={setRewriteHeaders} />
+                        }
+                      />
+                      <SettingRow
+                        title="Rewrite HTML URLs (Opt-in)"
+                        description="Warning: may break signed URLs (e.g. URL::signedRoute()) and OAuth redirect_uri. Strips ETag; skips br/zstd."
+                        control={<Switch checked={rewriteHtml} onCheckedChange={setRewriteHtml} />}
+                      />
+                      <SettingRow
+                        title="Inject CSP upgrade-insecure-requests (Opt-in)"
+                        description="Adds upgrade-insecure-requests on HTML responses only when upstream omits CSP."
+                        control={
+                          <Switch
+                            checked={upgradeInsecure}
+                            onCheckedChange={setUpgradeInsecure}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title="Mixed-Content Fix Warnings"
+                        description="Show a once-per-project dismissible 1-line framework fix when HTTP assets are detected."
+                        control={
+                          <Switch checked={proxyWarnings} onCheckedChange={setProxyWarnings} />
+                        }
+                      />
+                    </>
+                  ) : null}
+                </>
               ) : null}
             </div>
           </div>

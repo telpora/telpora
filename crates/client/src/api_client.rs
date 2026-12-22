@@ -147,7 +147,7 @@ impl ControlPlaneApi {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| {
                 format!(
-                    "no API token stored for profile '{}'; run `telpora login`",
+                    "no API token stored for profile '{}'; run `telpora auth login`",
                     profile.name
                 )
             })?;

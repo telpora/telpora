@@ -42,6 +42,7 @@ fn make_exchange(path: &str, headers: Vec<(&str, &str)>, body: &str) -> Captured
         breakpoint_rule: None,
         ws_frames: Vec::new(),
         sse_events: Vec::new(),
+        proxy_rewrites: Vec::new(),
     }
 }
 

@@ -12,6 +12,7 @@ fn cli_locked_command_tree_parses_all_groups_and_aliases() {
             "share",
             "3000",
             "--qr",
+            "--copy",
             "--prevent-cors",
             "--save",
             "-d",
@@ -50,10 +51,17 @@ fn cli_locked_command_tree_parses_all_groups_and_aliases() {
             "10.0.0.0/8",
         ],
         &["telpora", "tcp", "5432", "--remote-port", "15432", "-d"],
-        &["telpora", "share-tcp", "127.0.0.1:6379"],
         &["telpora", "up", "--config", "telpora.toml", "-d"],
         &["telpora", "ls", "--json"],
         &["telpora", "list"],
+        &["telpora", "attach"],
+        &["telpora", "attach", "tun_123"],
+        &["telpora", "open"],
+        &["telpora", "open", "tun_123"],
+        &["telpora", "url"],
+        &["telpora", "url", "tun_123"],
+        &["telpora", "replay"],
+        &["telpora", "replay", "--last-5xx"],
         &["telpora", "stop", "--all"],
         &["telpora", "stop", "tun_123"],
         &["telpora", "status", "--json"],
@@ -61,14 +69,17 @@ fn cli_locked_command_tree_parses_all_groups_and_aliases() {
         &["telpora", "logs", "-n", "25"],
         &[
             "telpora",
+            "auth",
             "login",
             "--server",
             "http://127.0.0.1:8080",
             "--token",
             "tlp_srv_abc",
         ],
-        &["telpora", "logout", "--all"],
-        &["telpora", "whoami"],
+        &["telpora", "auth", "logout", "--all"],
+        &["telpora", "auth", "whoami"],
+        &["telpora", "auth", "token", "set", "--stdin", "--mcp"],
+        &["telpora", "auth", "token", "show", "--mcp"],
         &["telpora", "profile", "list"],
         &["telpora", "profile", "use", "local"],
         &[
@@ -82,13 +93,15 @@ fn cli_locked_command_tree_parses_all_groups_and_aliases() {
         ],
         &["telpora", "profile", "remove", "local"],
         &["telpora", "profile", "status"],
-        &["telpora", "token", "set", "--stdin", "--mcp"],
-        &["telpora", "token", "show", "--mcp"],
+        &["telpora", "workspace", "list"],
+        &["telpora", "workspace", "use", "acme"],
+        &["telpora", "stack", "init", "--detect"],
+        &["telpora", "stack", "ls"],
+        &["telpora", "stack", "preset", "ls"],
         &["telpora", "daemon", "run", "--inspector-port", "4040"],
         &["telpora", "daemon", "start"],
         &["telpora", "daemon", "stop"],
         &["telpora", "daemon", "restart"],
-        &["telpora", "daemon", "status"],
         &["telpora", "daemon", "install"],
         &["telpora", "daemon", "uninstall"],
         &["telpora", "mcp", "--read-only"],
@@ -104,7 +117,6 @@ fn cli_locked_command_tree_parses_all_groups_and_aliases() {
             "node",
             "server.js",
         ],
-        &["telpora", "mcp-expose", "--", "node", "server.js"],
         &[
             "telpora",
             "mcp",
@@ -120,10 +132,11 @@ fn cli_locked_command_tree_parses_all_groups_and_aliases() {
         &["telpora", "ai", "install-mcp", "cursor", "--read-only"],
         &["telpora", "ai", "uninstall-mcp", "cursor"],
         &["telpora", "ai", "install-skill", "--global"],
-        &["telpora", "regions"],
-        &["telpora", "decoders", "list"],
-        &["telpora", "decoders", "validate"],
-        &["telpora", "decoders", "reload"],
+        &["telpora", "config", "regions"],
+        &["telpora", "config", "decoder", "list"],
+        &["telpora", "config", "decoder", "validate"],
+        &["telpora", "config", "decoder", "reload"],
+        &["telpora", "config", "warning", "list"],
         &["telpora", "config", "path"],
         &["telpora", "config", "validate"],
         &[
@@ -162,6 +175,20 @@ fn cli_locked_command_tree_parses_all_groups_and_aliases() {
         forbidden.is_err(),
         "`telpora mcp --include-secrets` must be rejected"
     );
+
+    // D33 canonical tree invariants: removed duplicates/legacy top-level commands must be rejected.
+    for removed in [
+        &["telpora", "login"][..],
+        &["telpora", "daemon", "status"][..],
+        &["telpora", "mcp-expose", "--", "node"][..],
+        &["telpora", "share-tcp", "5432"][..],
+    ] {
+        assert!(
+            Cli::try_parse_from(removed).is_err(),
+            "removed command {:?} must be rejected",
+            removed
+        );
+    }
 }
 
 #[tokio::test]
@@ -260,9 +287,16 @@ async fn cli_commands_drive_live_daemon_profiles_policy_inspector_and_shutdown()
     let policy_after = daemon.mcp_policy_get().await.unwrap();
     assert!(policy_after.overrides.is_empty());
 
-    // Decoders list via CLI
-    let decoders =
-        Cli::try_parse_from(["telpora", "--config-dir", &cfg_str, "decoders", "list"]).unwrap();
+    // Decoders list via CLI (`telpora config decoder list`)
+    let decoders = Cli::try_parse_from([
+        "telpora",
+        "--config-dir",
+        &cfg_str,
+        "config",
+        "decoder",
+        "list",
+    ])
+    .unwrap();
     run_with_cli(decoders).await.unwrap();
 
     // Daemon stop via CLI triggers graceful shutdown

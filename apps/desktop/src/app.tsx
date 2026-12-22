@@ -29,6 +29,7 @@ import type {
   PausedRequest,
   ProfileRecord,
   ProfileSnapshot,
+  ProxyWarningPayload,
   SavedStack,
   SavedTarget,
   StackPresetRecord,
@@ -373,6 +374,53 @@ export function App() {
           ...prev,
         ].slice(0, 30),
       );
+    }).then((u) => unsubs.push(u));
+
+    void listenEvent<{ kind: string; target_id?: string }>("app://notification-clicked", (evt) => {
+      const target: NavState =
+        evt.kind === "breakpoint"
+          ? { view: "traffic", trafficTab: "paused" }
+          : evt.kind === "5xx"
+            ? { view: "traffic", trafficTab: "stream", inspectorEntryId: evt.target_id }
+            : evt.kind === "disconnect" && evt.target_id
+              ? { view: "tunnels", tunnelsTab: "active", tunnelId: evt.target_id }
+              : { view: "tunnels" };
+      setHistory((prev) => [...prev, target]);
+      setHistoryIdx((idx) => idx + 1);
+    }).then((u) => unsubs.push(u));
+
+    void listenEvent<ProxyWarningPayload>("proxy://warning", (w) => {
+      const notifId = `proxy-warn-${w.dismiss_key}`;
+      setNotifications((prev) => {
+        if (prev.some((n) => n.id === notifId)) return prev;
+        return [
+          {
+            id: notifId,
+            kind: "info" as const,
+            title: w.title,
+            body: `${w.file_hint}: ${w.fix_snippet} (${w.sample_url})`,
+            targetId: w.tunnel_id,
+            at: Date.now(),
+            read: false,
+            actions: [
+              {
+                label: "Copy 1-line fix",
+                onClick: () => {
+                  void navigator.clipboard?.writeText(w.fix_snippet);
+                },
+              },
+              {
+                label: "Dismiss forever",
+                onClick: () => {
+                  void ipc.dismissProxyWarning(w.dismiss_key).catch(() => {});
+                  setNotifications((curr) => curr.filter((n) => n.id !== notifId));
+                },
+              },
+            ],
+          },
+          ...prev,
+        ].slice(0, 30);
+      });
     }).then((u) => unsubs.push(u));
 
     return () => {

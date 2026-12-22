@@ -7,3 +7,4 @@ pub mod daemon_cmd;
 pub mod embed;
 pub mod mcp;
 pub mod stack_cmd;
+pub mod ui;

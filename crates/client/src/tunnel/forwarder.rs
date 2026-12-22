@@ -32,7 +32,6 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::Role as WsRole;
-use tokio_util::compat::Compat;
 use tracing::debug;
 use url::Url;
 use uuid::Uuid;
@@ -42,9 +41,11 @@ use crate::inspector::breakpoints::{
     RequestMatchCtx, ResponseMatchCtx, TimeoutAction, WsMatchCtx, prepare_inline_body,
 };
 use crate::inspector::{
-    CapturedExchange, Inspector, SseEventRecord, TrafficKind, WsDirection, WsFrameRecord,
-    now_unix_ms,
+    CapturedExchange, Inspector, ProxyRewritePhase, ProxyRewriteRecord, ProxyRewriteTarget,
+    SseEventRecord, TrafficKind, WsDirection, WsFrameRecord, now_unix_ms,
 };
+use crate::tunnel::config::{LocalHttpsMode, ProxyConfig, ProxyMode};
+use crate::tunnel::proxy_warnings::{ProxyWarningPayload, build_mixed_content_warning};
 
 /// How the local forwarder sets the HTTP `Host` header sent to localhost upstreams.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,21 +83,30 @@ pub struct LocalTarget {
     pub request_headers: Vec<(String, String)>,
     pub response_headers: Vec<(String, String)>,
     pub prevent_cors: bool,
+    pub proxy: ProxyConfig,
+    /// True when the user explicitly wrote `http://` or `https://` in the target string.
+    pub explicit_scheme: bool,
+    /// True when `local_https = "auto"` verified `:443` + TLS/CA handshake on a bare hostname.
+    pub local_https_detected: bool,
+    /// Populated when a local cert existed on disk but `:443`/TLS verification failed, so we stayed on HTTP.
+    pub local_https_fallback_reason: Option<String>,
 }
 
 impl LocalTarget {
     /// Parses a port (`3000`), `host:port`, hostname (`myapp.test`), or URL (`https://myapp.test`).
     pub fn parse(raw: &str, prevent_cors: bool) -> Result<Self, String> {
-        Self::parse_with_options(
+        Self::parse_with_proxy(
             raw,
             HostHeaderMode::Rewrite,
+            false,
             Vec::new(),
             Vec::new(),
             prevent_cors,
+            ProxyConfig::default(),
         )
     }
 
-    /// Parses a local target with explicit forwarding options.
+    /// Parses a local target with explicit forwarding options and default [`ProxyConfig`].
     pub fn parse_with_options(
         raw: &str,
         host_header: HostHeaderMode,
@@ -104,10 +114,44 @@ impl LocalTarget {
         response_headers: Vec<(String, String)>,
         prevent_cors: bool,
     ) -> Result<Self, String> {
+        Self::parse_with_proxy(
+            raw,
+            host_header,
+            true,
+            request_headers,
+            response_headers,
+            prevent_cors,
+            ProxyConfig::default(),
+        )
+    }
+
+    /// Parses a local target with explicit forwarding options and [`ProxyConfig`] (`D32`).
+    ///
+    /// - Explicit `http://` or `https://` is NEVER overridden by `local_https`.
+    /// - In `ProxyMode::Passthrough`, `host_header` defaults to `Preserve` unless explicitly specified.
+    /// - Bare hostnames in `LocalHttpsMode::Auto` start as `http://` until
+    ///   [`Self::probe_local_https_if_auto`] verifies `:443` reachability and Rust TLS/CA trust.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_with_proxy(
+        raw: &str,
+        host_header: HostHeaderMode,
+        explicit_host_header: bool,
+        request_headers: Vec<(String, String)>,
+        response_headers: Vec<(String, String)>,
+        prevent_cors: bool,
+        proxy: ProxyConfig,
+    ) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("local target must not be empty".to_owned());
         }
+
+        let effective_host_header = if proxy.mode == ProxyMode::Passthrough && !explicit_host_header
+        {
+            HostHeaderMode::Preserve
+        } else {
+            host_header
+        };
 
         // Plain port number (e.g. "3000") -> resolve dual-stack via `localhost` so both
         // IPv4 (127.0.0.1) and IPv6-only ([::1], e.g. Vite/Next.js/Node 18+) dev servers work.
@@ -119,10 +163,14 @@ impl LocalTarget {
                 scheme: "http".to_owned(),
                 host: "localhost".to_owned(),
                 port,
-                host_header,
+                host_header: effective_host_header,
                 request_headers,
                 response_headers,
                 prevent_cors,
+                proxy,
+                explicit_scheme: false,
+                local_https_detected: false,
+                local_https_fallback_reason: None,
             });
         }
 
@@ -132,16 +180,17 @@ impl LocalTarget {
             ));
         }
 
-        let candidate = if trimmed.contains("://") {
+        let explicit_scheme = trimmed.contains("://");
+        let candidate = if explicit_scheme {
             trimmed.to_owned()
         } else {
             let host_part = trimmed.split('/').next().unwrap_or(trimmed);
-            let scheme_prefix =
-                if !host_part.contains(':') && crate::detect::has_local_tls_cert(host_part) {
-                    "https"
-                } else {
-                    "http"
-                };
+            let is_bare_hostname = !host_part.contains(':');
+            let scheme_prefix = if is_bare_hostname && proxy.local_https == LocalHttpsMode::Always {
+                "https"
+            } else {
+                "http"
+            };
             format!("{scheme_prefix}://{trimmed}")
         };
 
@@ -163,11 +212,48 @@ impl LocalTarget {
             scheme,
             host,
             port,
-            host_header,
+            host_header: effective_host_header,
             request_headers,
             response_headers,
             prevent_cors,
+            proxy,
+            explicit_scheme,
+            local_https_detected: false,
+            local_https_fallback_reason: None,
         })
+    }
+
+    /// Probes `:443` reachability and Rust TLS/CA trust for bare hostnames when
+    /// `proxy.local_https == LocalHttpsMode::Auto` (and explicit `http://` was NOT given).
+    /// Upgrades to `https://<host>` only if both `:443` and TLS handshake succeed;
+    /// otherwise stays on `http://` and records `local_https_fallback_reason`.
+    pub async fn probe_local_https_if_auto(&mut self) {
+        if self.explicit_scheme
+            || self.proxy.mode == ProxyMode::Passthrough
+            || self.proxy.local_https != LocalHttpsMode::Auto
+            || self.scheme != "http"
+            || self.port != 80
+        {
+            return;
+        }
+        if !crate::detect::has_local_tls_cert(&self.host) {
+            return;
+        }
+        match probe_local_https(&self.host, 443, Duration::from_millis(350)).await {
+            Ok(()) => {
+                self.scheme = "https".to_owned();
+                self.port = 443;
+                self.local_https_detected = true;
+                self.local_https_fallback_reason = None;
+            }
+            Err(reason) => {
+                self.local_https_detected = false;
+                self.local_https_fallback_reason = Some(format!(
+                    "Local TLS cert found for {} but HTTPS probe on :443 failed ({reason}); staying on HTTP.",
+                    self.host
+                ));
+            }
+        }
     }
 
     /// Returns `host:port` string suitable for TCP connections and protocol `RouteRequest.target`.
@@ -224,23 +310,60 @@ pub struct LocalPathRoute {
     pub target: Arc<LocalTarget>,
 }
 
+/// Callback invoked when the local forwarder detects an actionable mixed-content warning (`D32`).
+pub type ProxyWarningSink = Arc<dyn Fn(ProxyWarningPayload) + Send + Sync>;
+
 /// Per-tunnel local routing table (default target + optional longest-prefix `--route` overrides).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TunnelRouteTable {
     pub scope_key: String,
     pub default_target: Arc<LocalTarget>,
     pub path_routes: Vec<LocalPathRoute>,
+    pub tunnel_id: String,
+    pub cwd: Option<String>,
+    pub warning_sink: Option<ProxyWarningSink>,
+}
+
+impl std::fmt::Debug for TunnelRouteTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelRouteTable")
+            .field("scope_key", &self.scope_key)
+            .field("default_target", &self.default_target)
+            .field("path_routes", &self.path_routes)
+            .field("tunnel_id", &self.tunnel_id)
+            .field("cwd", &self.cwd)
+            .field("warning_sink", &self.warning_sink.is_some())
+            .finish()
+    }
 }
 
 impl TunnelRouteTable {
     /// Creates a single-target routing table with no path overrides.
     #[must_use]
     pub fn single(scope_key: impl Into<String>, target: Arc<LocalTarget>) -> Self {
+        let scope = scope_key.into();
         Self {
-            scope_key: scope_key.into(),
+            tunnel_id: scope.clone(),
+            scope_key: scope,
             default_target: target,
             path_routes: Vec::new(),
+            cwd: None,
+            warning_sink: None,
         }
+    }
+
+    /// Attaches tunnel warning context (`tunnel_id`, optional project `cwd`, and warning sink).
+    #[must_use]
+    pub fn with_warning_context(
+        mut self,
+        tunnel_id: impl Into<String>,
+        cwd: Option<String>,
+        warning_sink: Option<ProxyWarningSink>,
+    ) -> Self {
+        self.tunnel_id = tunnel_id.into();
+        self.cwd = cwd;
+        self.warning_sink = warning_sink;
+        self
     }
 
     /// Resolves the best local target for `path` using longest-prefix matching.
@@ -376,13 +499,15 @@ fn sanitize_origin_path(raw: &str) -> Result<String, &'static str> {
 }
 
 /// Handles one incoming multiplexed Yamux data stream (HTTP, WebSocket, or Raw TCP).
-pub async fn handle_stream(
-    mut stream: Compat<yamux::Stream>,
+pub async fn handle_stream<S>(
+    mut stream: S,
     header: StreamHeader,
     table: TunnelRouteTable,
     inspector: Option<Inspector>,
     http_client: reqwest::Client,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     match header.kind {
         StreamKind::Tcp => {
             let addr = table.default_target.connect_addr();
@@ -558,6 +683,7 @@ async fn forward_http_request(
             breakpoint_rule: None,
             ws_frames: Vec::new(),
             sse_events: Vec::new(),
+            proxy_rewrites: Vec::new(),
         });
         return resp
             .body(full_body(body_bytes))
@@ -734,6 +860,7 @@ async fn forward_http_request(
                     breakpoint_rule: Some(bp_rule.name.clone()),
                     ws_frames: Vec::new(),
                     sse_events: Vec::new(),
+                    proxy_rewrites: Vec::new(),
                 });
                 return builder.body(full_body(body)).unwrap_or_else(|_| {
                     simple_response(StatusCode::BAD_GATEWAY, "bp respond err")
@@ -781,6 +908,7 @@ async fn forward_http_request(
         req_headers.clone()
     };
 
+    let mut proxy_rewrites: Vec<ProxyRewriteRecord> = Vec::new();
     let public_proto = resolve_public_proto(stream_header, &req_headers);
     let effective_host = target.effective_host_header(incoming_host.as_deref());
     let mut upstream_req = apply_upstream_headers(
@@ -792,6 +920,7 @@ async fn forward_http_request(
         public_proto,
         &upstream_req_headers,
         false,
+        &mut proxy_rewrites,
     );
     if !req_body.is_empty() {
         upstream_req = upstream_req.body(req_body.clone());
@@ -826,12 +955,29 @@ async fn forward_http_request(
     for (k, v) in &target.response_headers {
         resp_headers.push((k.clone(), v.clone()));
     }
+    let raw_link_mixed_sample = if target.proxy.mode == ProxyMode::Smart
+        && target.proxy.warnings
+        && public_proto == "https"
+    {
+        incoming_host
+            .as_deref()
+            .and_then(|pub_host| find_mixed_content_in_headers(&resp_headers, pub_host))
+    } else {
+        None
+    };
     rewrite_response_headers(
         &mut resp_headers,
         &target,
         &effective_host,
         incoming_host.as_deref(),
         public_proto,
+        &mut proxy_rewrites,
+    );
+    maybe_inject_upgrade_insecure_csp(
+        &mut resp_headers,
+        &target,
+        public_proto,
+        &mut proxy_rewrites,
     );
 
     let is_sse = resp_headers.iter().any(|(k, v)| {
@@ -867,6 +1013,7 @@ async fn forward_http_request(
                 breakpoint_rule: breakpoint_rule_name.clone(),
                 ws_frames: Vec::new(),
                 sse_events: Vec::new(),
+                proxy_rewrites: proxy_rewrites.clone(),
             });
         }
 
@@ -945,6 +1092,41 @@ async fn forward_http_request(
                     "local upstream connection reset mid-response",
                 );
             }
+        }
+    }
+
+    // 5C. Mixed-content warning detection & opt-in same-host HTML rewrite (never on SSE).
+    if target.proxy.mode == ProxyMode::Smart && public_proto == "https" {
+        let mixed_sample = raw_link_mixed_sample.or_else(|| {
+            if target.proxy.warnings
+                && is_html_response(&resp_headers)
+                && resp_bytes.len() <= MAX_HTML_REWRITE_BYTES
+                && let Some(pub_host) = incoming_host.as_deref()
+            {
+                find_mixed_content_in_html(&resp_headers, &resp_bytes, pub_host)
+            } else {
+                None
+            }
+        });
+        if let (Some(sample_url), Some(sink)) = (mixed_sample, table.warning_sink.as_ref()) {
+            let warning = build_mixed_content_warning(
+                &table.tunnel_id,
+                table.cwd.as_deref(),
+                &target.host,
+                &resp_headers,
+                &sample_url,
+            );
+            sink(warning);
+        }
+        if target.proxy.rewrite_html
+            && let Some(pub_host) = incoming_host.as_deref()
+        {
+            maybe_rewrite_same_host_html(
+                &mut resp_headers,
+                &mut resp_bytes,
+                pub_host,
+                &mut proxy_rewrites,
+            );
         }
     }
 
@@ -1144,6 +1326,7 @@ async fn forward_http_request(
                         breakpoint_rule: Some(rule_name),
                         ws_frames: Vec::new(),
                         sse_events: Vec::new(),
+                        proxy_rewrites: proxy_rewrites.clone(),
                     });
                     return simple_response(sc, &msg);
                 }
@@ -1180,6 +1363,7 @@ async fn forward_http_request(
             breakpoint_rule: breakpoint_rule_name,
             ws_frames: Vec::new(),
             sse_events: Vec::new(),
+            proxy_rewrites,
         });
     }
 
@@ -1290,10 +1474,52 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
         .map(|(_, v)| v.as_str())
 }
 
+const MAX_HTML_REWRITE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Verifies BOTH TCP `:port` reachability AND a valid TLS/CA handshake using the
+/// same local-dev CA configuration as [`build_local_http_client`].
+pub async fn probe_local_https(host: &str, port: u16, timeout: Duration) -> Result<(), String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout)
+        .timeout(timeout);
+    let local_certs = load_local_dev_reqwest_certs();
+    if !local_certs.is_empty() {
+        builder = builder.tls_certs_merge(local_certs);
+    }
+    if allow_insecure_local_tls() {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("TLS probe client build error: {e}"))?;
+    let host_fmt = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let url = if port == 443 {
+        format!("https://{host_fmt}/")
+    } else {
+        format!("https://{host_fmt}:{port}/")
+    };
+    client
+        .head(&url)
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 fn resolve_public_proto(
     stream_header: &StreamHeader,
     req_headers: &[(String, String)],
 ) -> &'static str {
+    // Edge-verified TLS SNI takes precedence so a visitor cannot spoof `X-Forwarded-Proto: http`
+    // to downgrade an HTTPS tunnel.
+    if stream_header.tls_sni.is_some() {
+        return "https";
+    }
     if let Some(xfp) = find_header(req_headers, "x-forwarded-proto") {
         let lower = xfp
             .split(',')
@@ -1308,15 +1534,84 @@ fn resolve_public_proto(
             return "http";
         }
     }
-    if stream_header.tls_sni.is_some() {
-        return "https";
-    }
     if let Some(origin) = find_header(req_headers, "origin")
         && origin.trim().to_ascii_lowercase().starts_with("https://")
     {
         return "https";
     }
     "http"
+}
+
+fn is_spoofable_forwarded_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("forwarded")
+        || name.eq_ignore_ascii_case("x-forwarded-for")
+        || name.eq_ignore_ascii_case("x-forwarded-proto")
+        || name.eq_ignore_ascii_case("x-forwarded-host")
+        || name.eq_ignore_ascii_case("x-forwarded-port")
+        || name.eq_ignore_ascii_case("x-forwarded-ssl")
+}
+
+/// Formats an RFC 7239 `Forwarded` header value, quoting IPv6 `for` addresses (`for="[...]"` )
+/// and quoting `host` values containing `:` per RFC 7239 §6.
+#[must_use]
+pub fn format_rfc7239_forwarded(
+    client_ip: &str,
+    pub_host: Option<&str>,
+    public_proto: &str,
+) -> String {
+    let mut parts = Vec::with_capacity(3);
+    let ip = client_ip.trim();
+    if !ip.is_empty() {
+        if ip.contains(':') {
+            let bare = ip.trim_start_matches('[').trim_end_matches(']');
+            parts.push(format!("for=\"[{bare}]\""));
+        } else {
+            parts.push(format!("for={ip}"));
+        }
+    }
+    if let Some(host) = pub_host.map(str::trim).filter(|h| !h.is_empty()) {
+        if host.contains(':') {
+            parts.push(format!("host=\"{host}\""));
+        } else {
+            parts.push(format!("host={host}"));
+        }
+    }
+    parts.push(format!("proto={public_proto}"));
+    parts.join(";")
+}
+
+fn record_header_change(
+    rewrites: &mut Vec<ProxyRewriteRecord>,
+    phase: ProxyRewritePhase,
+    name: &str,
+    original: Option<String>,
+    rewritten: Option<String>,
+    reason: &str,
+) {
+    if original == rewritten {
+        return;
+    }
+    rewrites.push(ProxyRewriteRecord {
+        phase,
+        target: ProxyRewriteTarget::Header,
+        name: name.to_owned(),
+        original,
+        rewritten,
+        reason: reason.to_owned(),
+    });
+}
+
+fn find_header_joined(headers: &[(String, String)], name: &str) -> Option<String> {
+    let vals: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.join(", "))
+    }
 }
 
 fn extract_host_port(authority: &str, default_port: &str) -> String {
@@ -1353,33 +1648,143 @@ fn apply_upstream_headers(
     public_proto: &str,
     req_headers: &[(String, String)],
     preserve_ws_upgrade: bool,
+    proxy_rewrites: &mut Vec<ProxyRewriteRecord>,
 ) -> reqwest::RequestBuilder {
     builder = builder.header("host", effective_host);
 
-    if let Some(pub_host) = incoming_host
-        && !pub_host.eq_ignore_ascii_case(effective_host)
-        && !has_header(req_headers, "x-forwarded-host")
-    {
-        builder = builder.header("x-forwarded-host", pub_host);
+    if target.proxy.mode == ProxyMode::Passthrough {
+        for (k, v) in req_headers {
+            if is_hop_by_hop_or_host(k, preserve_ws_upgrade) {
+                continue;
+            }
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        for (k, v) in &target.request_headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        return builder;
     }
-    if !has_header(req_headers, "x-forwarded-proto") {
-        builder = builder.header("x-forwarded-proto", public_proto);
-    }
-    if let Some(pub_host) = incoming_host
-        && !has_header(req_headers, "x-forwarded-port")
-    {
-        let default_port = if public_proto == "https" { "443" } else { "80" };
-        builder = builder.header(
-            "x-forwarded-port",
-            extract_host_port(pub_host, default_port),
+
+    // Smart mode: strip all incoming spoofable forwarded headers and replace with trusted values.
+    let orig_forwarded = find_header_joined(req_headers, "forwarded");
+    let orig_xff = find_header_joined(req_headers, "x-forwarded-for");
+    let orig_xfp = find_header_joined(req_headers, "x-forwarded-proto");
+    let orig_xfh = find_header_joined(req_headers, "x-forwarded-host");
+    let orig_xfport = find_header_joined(req_headers, "x-forwarded-port");
+    let orig_xfssl = find_header_joined(req_headers, "x-forwarded-ssl");
+
+    let forwarded_val =
+        format_rfc7239_forwarded(&stream_header.client_ip, incoming_host, public_proto);
+    builder = builder.header("forwarded", &forwarded_val);
+    record_header_change(
+        proxy_rewrites,
+        ProxyRewritePhase::Request,
+        "forwarded",
+        orig_forwarded,
+        Some(forwarded_val),
+        "trusted RFC 7239 Forwarded",
+    );
+
+    let trusted_ip = stream_header.client_ip.trim();
+    if !trusted_ip.is_empty() {
+        builder = builder.header("x-forwarded-for", trusted_ip);
+        record_header_change(
+            proxy_rewrites,
+            ProxyRewritePhase::Request,
+            "x-forwarded-for",
+            orig_xff,
+            Some(trusted_ip.to_owned()),
+            "trusted client IP (spoof stripped)",
+        );
+    } else if let Some(spoofed) = orig_xff {
+        record_header_change(
+            proxy_rewrites,
+            ProxyRewritePhase::Request,
+            "x-forwarded-for",
+            Some(spoofed),
+            None,
+            "stripped spoofed header",
         );
     }
-    if !stream_header.client_ip.trim().is_empty() && !has_header(req_headers, "x-forwarded-for") {
-        builder = builder.header("x-forwarded-for", stream_header.client_ip.trim());
+
+    builder = builder.header("x-forwarded-proto", public_proto);
+    record_header_change(
+        proxy_rewrites,
+        ProxyRewritePhase::Request,
+        "x-forwarded-proto",
+        orig_xfp,
+        Some(public_proto.to_owned()),
+        "trusted public scheme",
+    );
+
+    if public_proto == "https" {
+        builder = builder.header("x-forwarded-ssl", "on");
+        record_header_change(
+            proxy_rewrites,
+            ProxyRewritePhase::Request,
+            "x-forwarded-ssl",
+            orig_xfssl,
+            Some("on".to_owned()),
+            "trusted public scheme",
+        );
+    } else if let Some(spoofed) = orig_xfssl {
+        record_header_change(
+            proxy_rewrites,
+            ProxyRewritePhase::Request,
+            "x-forwarded-ssl",
+            Some(spoofed),
+            None,
+            "stripped spoofed header",
+        );
+    }
+
+    if let Some(pub_host) = incoming_host {
+        builder = builder.header("x-forwarded-host", pub_host);
+        record_header_change(
+            proxy_rewrites,
+            ProxyRewritePhase::Request,
+            "x-forwarded-host",
+            orig_xfh,
+            Some(pub_host.to_owned()),
+            "trusted public host",
+        );
+
+        let default_port = if public_proto == "https" { "443" } else { "80" };
+        let port_val = extract_host_port(pub_host, default_port);
+        builder = builder.header("x-forwarded-port", &port_val);
+        record_header_change(
+            proxy_rewrites,
+            ProxyRewritePhase::Request,
+            "x-forwarded-port",
+            orig_xfport,
+            Some(port_val),
+            "trusted public port",
+        );
+    } else {
+        if let Some(spoofed) = orig_xfh {
+            record_header_change(
+                proxy_rewrites,
+                ProxyRewritePhase::Request,
+                "x-forwarded-host",
+                Some(spoofed),
+                None,
+                "stripped spoofed header",
+            );
+        }
+        if let Some(spoofed) = orig_xfport {
+            record_header_change(
+                proxy_rewrites,
+                ProxyRewritePhase::Request,
+                "x-forwarded-port",
+                Some(spoofed),
+                None,
+                "stripped spoofed header",
+            );
+        }
     }
 
     for (k, v) in req_headers {
-        if is_hop_by_hop_or_host(k, preserve_ws_upgrade) {
+        if is_hop_by_hop_or_host(k, preserve_ws_upgrade) || is_spoofable_forwarded_header(k) {
             continue;
         }
         builder = builder.header(k.as_str(), v.as_str());
@@ -1396,13 +1801,22 @@ fn rewrite_response_headers(
     effective_host: &str,
     incoming_host: Option<&str>,
     public_proto: &str,
+    proxy_rewrites: &mut Vec<ProxyRewriteRecord>,
 ) {
-    let Some(pub_host) = incoming_host.filter(|h| !h.eq_ignore_ascii_case(effective_host)) else {
+    if target.proxy.mode == ProxyMode::Passthrough || !target.proxy.rewrite_headers {
+        return;
+    }
+    let Some(pub_host) = incoming_host else {
         return;
     };
+    let host_changed = !pub_host.eq_ignore_ascii_case(effective_host);
+    if !host_changed && public_proto != "https" {
+        return;
+    }
 
     let target_host = target.host.to_ascii_lowercase();
     let eff_hostname = extract_hostname(effective_host).to_ascii_lowercase();
+    let pub_hostname = extract_hostname(pub_host).to_ascii_lowercase();
     let matches_local_host = |candidate: &str| -> bool {
         let lower = candidate
             .trim()
@@ -1410,18 +1824,342 @@ fn rewrite_response_headers(
             .to_ascii_lowercase();
         lower == target_host || (!eff_hostname.is_empty() && lower == eff_hostname)
     };
+    let matches_location_host = |candidate: &str| -> bool {
+        let lower = candidate
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        matches_local_host(&lower) || (public_proto == "https" && lower == pub_hostname)
+    };
 
     for (k, v) in resp_headers.iter_mut() {
         if k.eq_ignore_ascii_case("location") {
-            if let Some(rewritten) =
-                rewrite_location_value(v, &matches_local_host, target.port, public_proto, pub_host)
+            if let Some(rewritten) = rewrite_location_value(
+                v,
+                &matches_location_host,
+                target.port,
+                public_proto,
+                pub_host,
+            ) && rewritten != *v
             {
-                *v = rewritten;
+                let original = v.clone();
+                *v = rewritten.clone();
+                record_header_change(
+                    proxy_rewrites,
+                    ProxyRewritePhase::Response,
+                    "location",
+                    Some(original),
+                    Some(rewritten),
+                    "same-host redirect upgrade",
+                );
+            }
+        } else if k.eq_ignore_ascii_case("link") && public_proto == "https" {
+            if let Some(rewritten) = rewrite_link_header_value(v, pub_host)
+                && rewritten != *v
+            {
+                let original = v.clone();
+                *v = rewritten.clone();
+                record_header_change(
+                    proxy_rewrites,
+                    ProxyRewritePhase::Response,
+                    "link",
+                    Some(original),
+                    Some(rewritten),
+                    "same-host Link preload upgrade",
+                );
             }
         } else if k.eq_ignore_ascii_case("set-cookie") {
-            *v = strip_local_cookie_domain(v, &matches_local_host);
+            let original = v.clone();
+            let mut updated = if host_changed {
+                strip_local_cookie_domain(v, &matches_local_host)
+            } else {
+                v.clone()
+            };
+            if public_proto == "https" {
+                updated = ensure_cookie_secure(&updated);
+            }
+            if updated != original {
+                *v = updated.clone();
+                record_header_change(
+                    proxy_rewrites,
+                    ProxyRewritePhase::Response,
+                    "set-cookie",
+                    Some(original),
+                    Some(updated),
+                    if public_proto == "https" {
+                        "ensure Secure cookie over HTTPS"
+                    } else {
+                        "strip local cookie domain"
+                    },
+                );
+            }
         }
     }
+}
+
+/// Rewrites `<http://<pub_host>/...>` entries in an HTTP `Link` header to `https://<pub_host>/...`
+/// without touching external domains or already-HTTPS URLs.
+fn rewrite_link_header_value(raw: &str, pub_host: &str) -> Option<String> {
+    let prefix = format!("http://{pub_host}");
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut changed = false;
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut rest = raw;
+
+    while let Some(open_idx) = rest.find('<') {
+        out.push_str(&rest[..=open_idx]);
+        rest = &rest[open_idx + 1..];
+        let Some(close_idx) = rest.find('>') else {
+            out.push_str(rest);
+            rest = "";
+            break;
+        };
+        let url_part = &rest[..close_idx];
+        let trimmed = url_part.trim();
+        let trimmed_lower = trimmed.to_ascii_lowercase();
+        if trimmed_lower.starts_with(&prefix_lower) {
+            let after = &trimmed[prefix.len()..];
+            let valid_boundary = after.is_empty()
+                || after.starts_with('/')
+                || after.starts_with('?')
+                || after.starts_with('#');
+            if valid_boundary {
+                out.push_str("https://");
+                out.push_str(pub_host);
+                out.push_str(after);
+                changed = true;
+            } else {
+                out.push_str(url_part);
+            }
+        } else {
+            out.push_str(url_part);
+        }
+        out.push('>');
+        rest = &rest[close_idx + 1..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+fn ensure_cookie_secure(raw: &str) -> String {
+    let has_secure = raw
+        .split(';')
+        .skip(1)
+        .any(|attr| attr.trim().eq_ignore_ascii_case("secure"));
+    if has_secure {
+        raw.to_owned()
+    } else {
+        format!("{}; Secure", raw.trim_end_matches(';').trim_end())
+    }
+}
+
+fn is_html_response(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("text/html")
+    })
+}
+
+fn maybe_inject_upgrade_insecure_csp(
+    resp_headers: &mut Vec<(String, String)>,
+    target: &LocalTarget,
+    public_proto: &str,
+    proxy_rewrites: &mut Vec<ProxyRewriteRecord>,
+) {
+    if target.proxy.mode != ProxyMode::Smart
+        || !target.proxy.upgrade_insecure
+        || public_proto != "https"
+        || !is_html_response(resp_headers)
+        || has_header(resp_headers, "content-security-policy")
+    {
+        return;
+    }
+    let val = "upgrade-insecure-requests".to_owned();
+    resp_headers.push(("content-security-policy".to_owned(), val.clone()));
+    record_header_change(
+        proxy_rewrites,
+        ProxyRewritePhase::Response,
+        "content-security-policy",
+        None,
+        Some(val),
+        "opt-in upgrade_insecure CSP",
+    );
+}
+
+fn maybe_rewrite_same_host_html(
+    resp_headers: &mut Vec<(String, String)>,
+    resp_bytes: &mut Vec<u8>,
+    pub_host: &str,
+    proxy_rewrites: &mut Vec<ProxyRewriteRecord>,
+) {
+    if !is_html_response(resp_headers)
+        || resp_bytes.is_empty()
+        || resp_bytes.len() > MAX_HTML_REWRITE_BYTES
+    {
+        return;
+    }
+
+    let encoding = find_header(resp_headers, "content-encoding")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity");
+
+    let (working_bytes, was_decompressed) = match encoding.as_deref() {
+        None => (resp_bytes.clone(), false),
+        Some("gzip" | "x-gzip" | "deflate") => {
+            let Some((decoded, _)) = try_decompress_body(resp_headers, resp_bytes) else {
+                return; // Decompression failed -> skip cleanly, never corrupt body.
+            };
+            if decoded.len() > MAX_HTML_REWRITE_BYTES {
+                return;
+            }
+            (decoded, true)
+        }
+        Some(_) => {
+            // Unsupported encoding (e.g. br, zstd) -> skip cleanly, never corrupt body.
+            return;
+        }
+    };
+
+    let Ok(html) = std::str::from_utf8(&working_bytes) else {
+        return;
+    };
+
+    let (rewritten_html, count, sample_before, sample_after) =
+        replace_same_host_insecure_urls(html, pub_host);
+    if count == 0 {
+        return;
+    }
+
+    *resp_bytes = rewritten_html.into_bytes();
+    normalize_content_length(resp_headers, resp_bytes.len(), was_decompressed);
+
+    // Strip stale ETag after body mutation so caches never validate against pre-rewrite bytes.
+    if let Some(orig_etag) = find_header_joined(resp_headers, "etag") {
+        resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("etag"));
+        record_header_change(
+            proxy_rewrites,
+            ProxyRewritePhase::Response,
+            "etag",
+            Some(orig_etag),
+            None,
+            "stripped stale ETag after HTML rewrite",
+        );
+    }
+
+    proxy_rewrites.push(ProxyRewriteRecord {
+        phase: ProxyRewritePhase::Response,
+        target: ProxyRewriteTarget::Body,
+        name: format!("html ({count} URL{})", if count == 1 { "" } else { "s" }),
+        original: sample_before,
+        rewritten: sample_after,
+        reason: "opt-in rewrite_html (same-host)".to_owned(),
+    });
+}
+
+fn replace_same_host_insecure_urls(
+    html: &str,
+    pub_host: &str,
+) -> (String, usize, Option<String>, Option<String>) {
+    let http_needle = format!("http://{pub_host}");
+    let ws_needle = format!("ws://{pub_host}");
+    let (step1, c1, b1, a1) =
+        replace_scheme_prefix(html, &http_needle, &format!("https://{pub_host}"));
+    let (step2, c2, b2, a2) =
+        replace_scheme_prefix(&step1, &ws_needle, &format!("wss://{pub_host}"));
+    (step2, c1 + c2, b1.or(b2), a1.or(a2))
+}
+
+fn replace_scheme_prefix(
+    input: &str,
+    needle: &str,
+    replacement: &str,
+) -> (String, usize, Option<String>, Option<String>) {
+    let needle_lower = needle.to_ascii_lowercase();
+    let input_lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut count = 0usize;
+    let mut sample_before: Option<String> = None;
+    let mut sample_after: Option<String> = None;
+    let mut cursor = 0usize;
+
+    while let Some(rel) = input_lower[cursor..].find(&needle_lower) {
+        let idx = cursor + rel;
+        let end = idx + needle.len();
+        let next_ch = input[end..].chars().next();
+        let valid_boundary = matches!(
+            next_ch,
+            None | Some('/' | '"' | '\'' | ')' | '>' | ' ' | '\t' | '\r' | '\n' | '?' | '#')
+        );
+        out.push_str(&input[cursor..idx]);
+        if valid_boundary {
+            out.push_str(replacement);
+            count += 1;
+            if sample_before.is_none() {
+                sample_before = Some(needle.to_owned());
+                sample_after = Some(replacement.to_owned());
+            }
+        } else {
+            out.push_str(&input[idx..end]);
+        }
+        cursor = end;
+    }
+    out.push_str(&input[cursor..]);
+    (out, count, sample_before, sample_after)
+}
+
+fn find_mixed_content_in_headers(headers: &[(String, String)], pub_host: &str) -> Option<String> {
+    let needle = format!("http://{pub_host}").to_ascii_lowercase();
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("link") {
+            continue;
+        }
+        if let Some(url) = extract_first_matching_url(v, &needle) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn find_mixed_content_in_html(
+    headers: &[(String, String)],
+    raw: &[u8],
+    pub_host: &str,
+) -> Option<String> {
+    let needle = format!("http://{pub_host}").to_ascii_lowercase();
+    let encoding = find_header(headers, "content-encoding")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity");
+    let decoded;
+    let slice = match encoding.as_deref() {
+        None => raw,
+        Some("gzip" | "x-gzip" | "deflate") => {
+            decoded = try_decompress_body(headers, raw)?.0;
+            &decoded
+        }
+        Some(_) => return None,
+    };
+    let text = std::str::from_utf8(slice).ok()?;
+    extract_first_matching_url(text, &needle)
+}
+
+fn extract_first_matching_url(haystack: &str, needle_lower: &str) -> Option<String> {
+    let lower = haystack.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(needle_lower) {
+        let start = cursor + rel;
+        let end = start + needle_lower.len();
+        let next_ch = haystack[end..].chars().next();
+        if matches!(
+            next_ch,
+            None | Some('/' | '"' | '\'' | ')' | '>' | ' ' | '\t' | '\r' | '\n' | '?' | '#')
+        ) {
+            let tail_end = haystack[start..]
+                .find(['"', '\'', '>', ')', ' ', '\t', '\r', '\n', '<'])
+                .map_or(haystack.len(), |i| start + i);
+            return Some(haystack[start..tail_end].to_owned());
+        }
+        cursor = end;
+    }
+    None
 }
 
 fn rewrite_location_value<F>(
@@ -1636,6 +2374,7 @@ async fn forward_ws_request(
         req_headers.clone()
     };
 
+    let mut proxy_rewrites: Vec<ProxyRewriteRecord> = Vec::new();
     let public_proto = resolve_public_proto(stream_header, &req_headers);
     let effective_host = target.effective_host_header(incoming_host.as_deref());
     let upstream_req = apply_upstream_headers(
@@ -1647,6 +2386,7 @@ async fn forward_ws_request(
         public_proto,
         &upstream_ws_headers,
         true,
+        &mut proxy_rewrites,
     );
 
     let upstream_resp = match upstream_req.send().await {
@@ -1684,6 +2424,7 @@ async fn forward_ws_request(
         &effective_host,
         incoming_host.as_deref(),
         public_proto,
+        &mut proxy_rewrites,
     );
 
     if status != StatusCode::SWITCHING_PROTOCOLS {
@@ -1702,6 +2443,7 @@ async fn forward_ws_request(
         host: incoming_host,
         request_headers: req_headers,
         response_headers: resp_headers,
+        proxy_rewrites,
     };
 
     tokio::spawn(async move {
@@ -1735,6 +2477,7 @@ struct WsCaptureMeta {
     host: Option<String>,
     request_headers: Vec<(String, String)>,
     response_headers: Vec<(String, String)>,
+    proxy_rewrites: Vec<ProxyRewriteRecord>,
 }
 
 /// Proxies a WebSocket (`101`) upgraded stream while recording an inspector entry and
@@ -1776,6 +2519,7 @@ async fn proxy_upgraded_ws_with_tap<D, U>(
         breakpoint_rule: None,
         ws_frames: Vec::new(),
         sse_events: Vec::new(),
+        proxy_rewrites: meta.proxy_rewrites.clone(),
     });
 
     if intercept_ws {

@@ -44,11 +44,31 @@ pub struct SessionHandle {
     pub limits: Arc<RuntimeLimits>,
     pub cancel: CancellationToken,
     pub force_close: Arc<AtomicBool>,
+    pub force_close_reason: Arc<std::sync::Mutex<Option<String>>>,
     pub expires_at: Option<tokio::time::Instant>,
     open_tx: mpsc::Sender<oneshot::Sender<Result<yamux::Stream, Error>>>,
 }
 
 impl SessionHandle {
+    /// Marks this session as server-terminated with a specific reason and cancels its driver.
+    pub fn trigger_force_close(&self, reason: impl Into<String>) {
+        if let Ok(mut guard) = self.force_close_reason.lock() {
+            *guard = Some(reason.into());
+        }
+        self.force_close.store(true, Ordering::Release);
+        self.cancel.cancel();
+    }
+
+    /// Returns the server-initiated close reason, defaulting to `"disconnected_by_server"`.
+    #[must_use]
+    pub fn force_close_reason_or_default(&self) -> String {
+        self.force_close_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "disconnected_by_server".to_owned())
+    }
     /// Opens a fresh multiplexed Yamux stream and writes `header` onto it.
     pub async fn open_stream(&self, header: &StreamHeader) -> Result<TunnelStream, Error> {
         if self.cancel.is_cancelled() {
@@ -303,6 +323,7 @@ impl<S: Store> Pool<S> {
             }
 
             let force_close = Arc::new(AtomicBool::new(false));
+            let force_close_reason = Arc::new(std::sync::Mutex::new(None));
             let handle = SessionHandle {
                 conn_id,
                 grant: Arc::clone(&grant),
@@ -311,6 +332,7 @@ impl<S: Store> Pool<S> {
                 limits,
                 cancel: cancel.clone(),
                 force_close,
+                force_close_reason,
                 expires_at,
                 open_tx,
             };
@@ -593,6 +615,18 @@ impl<S: Store> Pool<S> {
 
     /// Immediately cancels and removes a live (or held) session and releases its route locks.
     pub async fn force_disconnect(&self, session_id: Uuid) -> Option<Grant> {
+        self.force_disconnect_with_reason(session_id, "disconnected_by_server")
+            .await
+    }
+
+    /// Immediately cancels and removes a live (or held) session with an explicit reason
+    /// propagated to the client via `ControlFrame::Shutdown`.
+    pub async fn force_disconnect_with_reason(
+        &self,
+        session_id: Uuid,
+        reason: impl Into<String>,
+    ) -> Option<Grant> {
+        let reason = reason.into();
         let removed_grant = {
             let mut inner = self.inner.write().await;
             let active = inner.sessions.remove(&session_id);
@@ -608,8 +642,7 @@ impl<S: Store> Pool<S> {
                 .or_else(|| held.map(|h| h.grant));
 
             if let Some(s) = active {
-                s.force_close.store(true, Ordering::Release);
-                s.cancel.cancel();
+                s.trigger_force_close(reason);
             }
 
             if let Some(g) = &grant {

@@ -37,6 +37,15 @@ export interface WebhookDecode {
   fields?: Record<string, string>;
 }
 
+export interface ProxyRewriteRecord {
+  phase: "request" | "response";
+  target: "header" | "body";
+  name: string;
+  original?: string | null;
+  rewritten?: string | null;
+  reason: string;
+}
+
 export interface CapturedRequest {
   id: string;
   routeId: string;
@@ -62,6 +71,7 @@ export interface CapturedRequest {
   breakpointRule: string | null;
   wsFrames: WsFrameRecord[];
   sseEvents: SseEventRecord[];
+  proxyRewrites: ProxyRewriteRecord[];
   replayedFrom: string | null;
 }
 
@@ -409,6 +419,9 @@ export function normalizeRequest(raw: unknown): CapturedRequest | null {
     breakpointRule: typeof r.breakpoint_rule === "string" ? r.breakpoint_rule : null,
     wsFrames: Array.isArray(r.ws_frames) ? (r.ws_frames as WsFrameRecord[]) : [],
     sseEvents: Array.isArray(r.sse_events) ? (r.sse_events as SseEventRecord[]) : [],
+    proxyRewrites: Array.isArray(r.proxy_rewrites)
+      ? (r.proxy_rewrites as ProxyRewriteRecord[])
+      : [],
     replayedFrom,
   };
 }

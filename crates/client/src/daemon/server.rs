@@ -25,13 +25,14 @@ use crate::daemon::client::DaemonClient;
 use crate::daemon::protocol::{
     BreakpointsGlobalStatus, CaptureToggleRequest, CloudUrlResponse, ConfirmMcpPortRequest,
     ConnectionAuthState, DaemonEvent, DaemonHealthResponse, DaemonMetadata, DecoderSaveRequest,
-    DecoderTestRequest, DeletePresetQuery, DetectFolderStackRequest, DiffRequest, ExportResponse,
-    HEADER_DAEMON_TOKEN, LinkStackFileRequest, ListPresetsQuery, ListTargetsQuery,
-    McpPolicySnapshot, McpPortOverrideView, OkResponse, PausedCapturesResponse, ProfileRecord,
-    ProfileSnapshot, ProvisionMcpTokenRequest, ResolveAllBreakpointsRequest,
-    ResolveAllBreakpointsResponse, ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest,
-    SaveStackRequest, SaveTargetRequest, StackEnvResponse, StartSavedTargetRequest,
-    StopByQueryRequest, StopByQueryResponse, SwitchWorkspaceRequest, WorkspacesResponse,
+    DecoderTestRequest, DeletePresetQuery, DetectFolderStackRequest, DiffRequest,
+    DismissWarningRequest, DismissedWarningsResponse, ExportResponse, HEADER_DAEMON_TOKEN,
+    LinkStackFileRequest, ListPresetsQuery, ListTargetsQuery, McpPolicySnapshot,
+    McpPortOverrideView, OkResponse, PausedCapturesResponse, ProfileRecord, ProfileSnapshot,
+    ProvisionMcpTokenRequest, ResolveAllBreakpointsRequest, ResolveAllBreakpointsResponse,
+    ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest, SaveStackRequest,
+    SaveTargetRequest, StackEnvResponse, StartSavedTargetRequest, StopByQueryRequest,
+    StopByQueryResponse, SwitchWorkspaceRequest, WorkspacesResponse,
 };
 use crate::daemon::refresh::{TokenRefreshCoordinator, TokenResolveError};
 use crate::daemon::store::DaemonStateStore;
@@ -303,7 +304,8 @@ impl DaemonServerHandle {
 
         let refresh = Arc::new(TokenRefreshCoordinator::new());
 
-        let tunnels = TunnelManager::with_refresh(
+        let store_for_dismiss = Arc::clone(&store);
+        let tunnels = TunnelManager::with_refresh_and_dismiss_checker(
             inspector.clone(),
             TunnelManagerPaths {
                 profiles_path: profiles_path.clone(),
@@ -313,6 +315,9 @@ impl DaemonServerHandle {
                 vite_journal_path,
             },
             Arc::clone(&refresh),
+            Some(Arc::new(move |key: &str| {
+                store_for_dismiss.is_warning_dismissed(key)
+            })),
         );
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -424,6 +429,16 @@ impl DaemonServerHandle {
                             );
                         }
                         TunnelManagerEvent::Updated { .. } => {}
+                        TunnelManagerEvent::ProxyWarning(w) => {
+                            append_log_to(
+                                &log_p,
+                                "WARN",
+                                &format!(
+                                    "Proxy warning ({}) on {}: {} ({})",
+                                    w.framework, w.sample_url, w.fix_snippet, w.file_hint
+                                ),
+                            );
+                        }
                     }
                     let _ = tx.send(DaemonEvent::Tunnel(evt));
                 }
@@ -749,11 +764,77 @@ fn build_daemon_router(runtime: Arc<DaemonRuntime>) -> Router {
             "/v1/presets/{id}",
             patch(api_presets_update).delete(api_presets_delete),
         )
+        // Dismissible Proxy Warnings (D32)
+        .route("/v1/warnings/dismissed", get(api_warnings_dismissed_list))
+        .route(
+            "/v1/warnings/dismiss",
+            post(api_warnings_dismiss).delete(api_warnings_reset_all),
+        )
+        .route("/v1/warnings/dismiss/{key}", delete(api_warnings_reset_one))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&runtime),
             verify_daemon_token,
         ))
         .with_state(runtime)
+}
+
+async fn api_warnings_dismissed_list(State(rt): State<Arc<DaemonRuntime>>) -> impl IntoResponse {
+    Json(DismissedWarningsResponse {
+        keys: rt.store.list_dismissed_warnings(),
+    })
+}
+
+async fn api_warnings_dismiss(
+    State(rt): State<Arc<DaemonRuntime>>,
+    Json(req): Json<DismissWarningRequest>,
+) -> impl IntoResponse {
+    match rt.store.dismiss_warning(&req.key) {
+        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_warnings_reset_one(
+    State(rt): State<Arc<DaemonRuntime>>,
+    axum::extract::Path(key): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    match rt.store.reset_dismissed_warnings(Some(&key)) {
+        Ok(removed) => {
+            rt.tunnels.clear_emitted_warning(Some(&key));
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "removed": removed })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_warnings_reset_all(State(rt): State<Arc<DaemonRuntime>>) -> impl IntoResponse {
+    match rt.store.reset_dismissed_warnings(None) {
+        Ok(removed) => {
+            rt.tunnels.clear_emitted_warning(None);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "removed": removed })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 async fn verify_daemon_token(
@@ -2399,6 +2480,7 @@ async fn api_targets_start(
                     saved_target_id: Some(saved.id.clone()),
                     secret_updates: TargetSecretUpdates::default(),
                     override_prevent_cors: None,
+                    proxy: Default::default(),
                 })
                 .await
         }
@@ -2425,6 +2507,7 @@ async fn api_targets_start(
                     override_spa: None,
                     override_dir_listing: None,
                     override_prevent_cors: None,
+                    proxy: Default::default(),
                 })
                 .await
         }
@@ -2747,6 +2830,7 @@ async fn api_stacks_start(
         file_path: stack.file_path.clone(),
         edge_url: None,
         no_inbox_replay: false,
+        proxy_override: Default::default(),
     };
 
     match rt.tunnels.start_stack(req).await {

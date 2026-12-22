@@ -404,7 +404,7 @@ async fn tool_start_tunnel(state: &Arc<McpState>, args: Value) -> Result<Value, 
         .resolve_token(&state.config.profile, TokenSlot::Mcp, &ws_url)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| {
-            "no MCP token configured in the dedicated MCP Keychain slot (run `telpora login --mcp`)"
+            "no MCP token configured in the dedicated MCP Keychain slot (run `telpora auth login --mcp`)"
                 .to_owned()
         })?;
 

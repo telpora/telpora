@@ -24,12 +24,13 @@ use crate::daemon::daemon_dir;
 use crate::daemon::protocol::{
     BreakpointsGlobalStatus, CaptureToggleRequest, CloudUrlResponse, ConfirmMcpPortRequest,
     DaemonEvent, DaemonHealthResponse, DaemonMetadata, DecoderSaveRequest, DecoderTestRequest,
-    DetectFolderStackRequest, DiffRequest, ExportResponse, HEADER_DAEMON_TOKEN,
-    LinkStackFileRequest, McpPolicySnapshot, OkResponse, PausedCapturesResponse, ProfileRecord,
-    ProfileSnapshot, ProvisionMcpTokenRequest, ResolveAllBreakpointsRequest,
-    ResolveAllBreakpointsResponse, ResolveBreakpointRequest, SavePresetRequest, SaveProfileRequest,
-    SaveStackRequest, SaveTargetRequest, StackEnvResponse, StartSavedTargetRequest,
-    StopByQueryRequest, StopByQueryResponse, SwitchWorkspaceRequest, WorkspacesResponse,
+    DetectFolderStackRequest, DiffRequest, DismissWarningRequest, DismissedWarningsResponse,
+    ExportResponse, HEADER_DAEMON_TOKEN, LinkStackFileRequest, McpPolicySnapshot, OkResponse,
+    PausedCapturesResponse, ProfileRecord, ProfileSnapshot, ProvisionMcpTokenRequest,
+    ResolveAllBreakpointsRequest, ResolveAllBreakpointsResponse, ResolveBreakpointRequest,
+    SavePresetRequest, SaveProfileRequest, SaveStackRequest, SaveTargetRequest, StackEnvResponse,
+    StartSavedTargetRequest, StopByQueryRequest, StopByQueryResponse, SwitchWorkspaceRequest,
+    WorkspacesResponse,
 };
 use crate::decoder::DecoderSummary;
 use crate::detect::services::DiscoveredService;
@@ -574,6 +575,37 @@ impl DaemonClient {
             Some(payload),
         )
         .await
+    }
+
+    pub async fn list_dismissed_warnings(&self) -> Result<Vec<String>, String> {
+        let resp: DismissedWarningsResponse = self
+            .request_json::<(), _>(Method::GET, "/v1/warnings/dismissed", None)
+            .await?;
+        Ok(resp.keys)
+    }
+
+    pub async fn dismiss_warning(&self, key: &str) -> Result<(), String> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                "/v1/warnings/dismiss",
+                Some(&DismissWarningRequest {
+                    key: key.to_owned(),
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reset_dismissed_warnings(&self, key: Option<&str>) -> Result<(), String> {
+        let path = match key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => format!("/v1/warnings/dismiss/{}", urlencoding_simple(k)),
+            None => "/v1/warnings/dismiss".to_owned(),
+        };
+        let _: serde_json::Value = self
+            .request_json::<(), _>(Method::DELETE, &path, None)
+            .await?;
+        Ok(())
     }
 
     pub async fn inspector_export(&self, id: Uuid, format: &str) -> Result<ExportResponse, String> {

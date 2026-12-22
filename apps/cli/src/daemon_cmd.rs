@@ -11,9 +11,10 @@ use telpora_client::daemon::client::DaemonClient;
 use telpora_client::daemon::server::{
     DEFAULT_INSPECTOR_PORT, DaemonServerHandle, DaemonStartOptions,
 };
-use telpora_client::daemon::service::{install_service, service_status, uninstall_service};
+use telpora_client::daemon::service::{install_service, uninstall_service};
 
 use crate::embed::inspector_spa_router;
+use crate::ui;
 
 #[derive(Debug, Subcommand)]
 pub enum DaemonAction {
@@ -32,8 +33,6 @@ pub enum DaemonAction {
     Stop,
     /// Restart the background `telporad` daemon.
     Restart,
-    /// Print live daemon health, PID, uptime, active tunnel count, and OS service status.
-    Status,
     /// Install & start `telporad` as a user OS background service (launchd / systemd / schtasks).
     Install,
     /// Stop & remove the user OS background service for `telporad`.
@@ -70,19 +69,25 @@ pub async fn run_daemon_action(
             Ok(())
         }
         DaemonAction::Start => {
+            let spinner = ui::Spinner::start("Starting telporad...", json_out);
             let client = DaemonClient::ensure_running_in(config_dir, None).await?;
             let health = client.health().await?;
+            spinner.finish_and_clear();
             if json_out {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&health).map_err(|e| e.to_string())?
                 );
             } else {
-                println!(
-                    "telporad running (pid {}, inspector: {})",
-                    health.pid,
-                    health.inspector_url.as_deref().unwrap_or("disabled")
-                );
+                let insp = health
+                    .inspector_url
+                    .as_deref()
+                    .map(ui::link)
+                    .unwrap_or_else(|| "disabled".to_owned());
+                ui::success(&format!(
+                    "telporad running (pid {}, inspector: {insp})",
+                    health.pid
+                ));
             }
             Ok(())
         }
@@ -92,16 +97,17 @@ pub async fn run_daemon_action(
                 if json_out {
                     println!("{}", json!({ "stopped": true }));
                 } else {
-                    println!("telporad stopped.");
+                    ui::success("telporad stopped.");
                 }
             } else if json_out {
                 println!("{}", json!({ "stopped": false, "reason": "not running" }));
             } else {
-                println!("telporad is not running.");
+                ui::info("telporad is not running.");
             }
             Ok(())
         }
         DaemonAction::Restart => {
+            let spinner = ui::Spinner::start("Restarting telporad...", json_out);
             if let Some(client) = DaemonClient::try_connect_in(config_dir).await? {
                 let _ = client.shutdown().await;
                 let lock_path = config_dir.join("telporad.lock");
@@ -119,69 +125,22 @@ pub async fn run_daemon_action(
             }
             let client = DaemonClient::ensure_running_in(config_dir, None).await?;
             let health = client.health().await?;
+            spinner.finish_and_clear();
             if json_out {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&health).map_err(|e| e.to_string())?
                 );
             } else {
-                println!(
-                    "telporad restarted (pid {}, inspector: {})",
-                    health.pid,
-                    health.inspector_url.as_deref().unwrap_or("disabled")
-                );
-            }
-            Ok(())
-        }
-        DaemonAction::Status => {
-            let svc = service_status().ok();
-            let health = match DaemonClient::try_connect_in(config_dir).await? {
-                Some(client) => client.health().await.ok(),
-                None => None,
-            };
-            if json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "running": health.is_some(),
-                        "health": health,
-                        "service": svc,
-                    }))
-                    .map_err(|e| e.to_string())?
-                );
-            } else {
-                match health {
-                    Some(h) => {
-                        println!("Daemon:        running (pid {}, v{})", h.pid, h.version);
-                        println!("Uptime:        {}s", h.uptime_secs);
-                        println!(
-                            "Tunnels:       {} active / {} total",
-                            h.active_tunnels, h.total_tunnels
-                        );
-                        println!(
-                            "Inspector:     {}",
-                            h.inspector_url.as_deref().unwrap_or("disabled")
-                        );
-                        println!(
-                            "Active profile:{}",
-                            h.active_profile.as_deref().unwrap_or("(none)")
-                        );
-                        println!("Log file:      {}", h.log_path);
-                    }
-                    None => println!("Daemon:        stopped"),
-                }
-                if let Some(s) = svc {
-                    println!(
-                        "OS service:    {} ({}, {})",
-                        if s.installed {
-                            "installed"
-                        } else {
-                            "not installed"
-                        },
-                        s.platform,
-                        s.unit_path
-                    );
-                }
+                let insp = health
+                    .inspector_url
+                    .as_deref()
+                    .map(ui::link)
+                    .unwrap_or_else(|| "disabled".to_owned());
+                ui::success(&format!(
+                    "telporad restarted (pid {}, inspector: {insp})",
+                    health.pid
+                ));
             }
             Ok(())
         }
@@ -193,10 +152,10 @@ pub async fn run_daemon_action(
                     serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
                 );
             } else {
-                println!(
+                ui::success(&format!(
                     "Installed OS background service ({}) at {}",
                     status.platform, status.unit_path
-                );
+                ));
             }
             Ok(())
         }
@@ -208,7 +167,10 @@ pub async fn run_daemon_action(
                     serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
                 );
             } else {
-                println!("Removed OS background service ({}).", status.platform);
+                ui::success(&format!(
+                    "Removed OS background service ({}).",
+                    status.platform
+                ));
             }
             Ok(())
         }
@@ -230,14 +192,11 @@ pub async fn run_ls(config_dir: &Path, json_out: bool) -> Result<(), String> {
     }
 
     if tunnels.is_empty() {
-        println!("No active tunnels.");
+        ui::info("No active tunnels.");
         return Ok(());
     }
 
-    println!(
-        "{:<18} {:<10} {:<10} {:<10} {:<24} PUBLIC URL(S)",
-        "ID", "PROFILE", "KIND", "STATUS", "TARGET"
-    );
+    let mut table = ui::Table::new(&["ID", "Profile", "Kind", "Status", "Target", "Public URL(s)"]);
     for t in tunnels {
         let origin_tag = if format!("{:?}", t.origin).eq_ignore_ascii_case("mcp") {
             " [MCP]"
@@ -247,13 +206,22 @@ pub async fn run_ls(config_dir: &Path, json_out: bool) -> Result<(), String> {
         let urls = if t.public_urls.is_empty() {
             "-".to_owned()
         } else {
-            t.public_urls.join(", ")
+            t.public_urls
+                .iter()
+                .map(|u| ui::link(u))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
-        println!(
-            "{:<18} {:<10} {:<10} {:<10} {:<24} {}{}",
-            t.id, t.profile, t.kind, t.status, t.local_target, urls, origin_tag
-        );
+        table.add_row(vec![
+            t.id,
+            t.profile,
+            t.kind,
+            ui::status_badge(&t.status),
+            t.local_target,
+            format!("{urls}{origin_tag}"),
+        ]);
     }
+    table.print();
     Ok(())
 }
 
@@ -270,7 +238,7 @@ pub async fn run_stop(
                 json!({ "stopped": false, "reason": "daemon not running" })
             );
         } else {
-            println!("No running daemon or active tunnels.");
+            ui::info("No running daemon or active tunnels.");
         }
         return Ok(());
     };
@@ -280,7 +248,7 @@ pub async fn run_stop(
         if json_out {
             println!("{}", json!({ "stopped_all": true }));
         } else {
-            println!("Stopped all active tunnels.");
+            ui::success("Stopped all active tunnels.");
         }
         return Ok(());
     }
@@ -294,9 +262,9 @@ pub async fn run_stop(
         );
     } else if res.stopped {
         if let Some(t) = res.tunnel {
-            println!("Stopped tunnel '{}' ({}).", t.name, t.id);
+            ui::success(&format!("Stopped tunnel '{}' ({}).", t.name, t.id));
         } else {
-            println!("Stopped tunnel matching '{query}'.");
+            ui::success(&format!("Stopped tunnel matching '{query}'."));
         }
     } else {
         return Err(format!("no active tunnel matched '{query}'"));

@@ -180,12 +180,89 @@ pub fn stack_schema() -> TomlEditorSchema {
                         &[],
                     ),
                     key_spec(
+                        "proxy",
+                        TomlKeyType::Table,
+                        "Project-wide local proxy behavior defaults ([proxy]).",
+                        false,
+                        None,
+                        None,
+                        &[],
+                    ),
+                    key_spec(
                         "tunnels",
                         TomlKeyType::Table,
                         "Map of named tunnel entries ([tunnels.<name>]).",
                         true,
                         None,
                         None,
+                        &[],
+                    ),
+                ],
+            },
+            TomlSectionSpec {
+                pattern: "proxy".to_owned(),
+                label: "[proxy]".to_owned(),
+                description: "Project-wide local proxy behavior defaults (overridable per tunnel or CLI)."
+                    .to_owned(),
+                snippet: Some(
+                    "[proxy]\nmode = \"smart\"\nlocal_https = \"auto\"\nrewrite_headers = true\nrewrite_html = false\nupgrade_insecure = false\nwarnings = true"
+                        .to_owned(),
+                ),
+                allow_dynamic_keys: false,
+                strict_unknown_keys: true,
+                keys: vec![
+                    key_spec(
+                        "mode",
+                        TomlKeyType::String,
+                        "Proxy mode: \"smart\" (default) or \"passthrough\" (forward verbatim).",
+                        false,
+                        Some("\"smart\""),
+                        Some("\"smart\""),
+                        &["smart", "passthrough"],
+                    ),
+                    key_spec(
+                        "local_https",
+                        TomlKeyType::String,
+                        "Local HTTPS auto-detection for bare hostnames: \"auto\", \"always\", or \"never\".",
+                        false,
+                        Some("\"auto\""),
+                        Some("\"auto\""),
+                        &["auto", "always", "never"],
+                    ),
+                    key_spec(
+                        "rewrite_headers",
+                        TomlKeyType::Boolean,
+                        "Upgrade same-host Location/Link headers to https:// and add Set-Cookie: Secure.",
+                        false,
+                        Some("true"),
+                        Some("true"),
+                        &[],
+                    ),
+                    key_spec(
+                        "rewrite_html",
+                        TomlKeyType::Boolean,
+                        "Opt-in same-host HTML URL rewrite (may break signed URLs & OAuth redirect_uri).",
+                        false,
+                        Some("false"),
+                        Some("false"),
+                        &[],
+                    ),
+                    key_spec(
+                        "upgrade_insecure",
+                        TomlKeyType::Boolean,
+                        "Opt-in CSP upgrade-insecure-requests injection when upstream omits CSP.",
+                        false,
+                        Some("false"),
+                        Some("false"),
+                        &[],
+                    ),
+                    key_spec(
+                        "warnings",
+                        TomlKeyType::Boolean,
+                        "Emit once-per-project dismissible mixed-content fix warnings.",
+                        false,
+                        Some("true"),
+                        Some("true"),
                         &[],
                     ),
                 ],
@@ -323,6 +400,80 @@ pub fn stack_schema() -> TomlEditorSchema {
                         false,
                         None,
                         None,
+                        &[],
+                    ),
+                    key_spec(
+                        "proxy",
+                        TomlKeyType::Table,
+                        "Per-tunnel partial proxy overrides ([tunnels.<name>.proxy]).",
+                        false,
+                        None,
+                        None,
+                        &[],
+                    ),
+                ],
+            },
+            TomlSectionSpec {
+                pattern: "tunnels.*.proxy".to_owned(),
+                label: "[tunnels.<name>.proxy]".to_owned(),
+                description: "Per-tunnel partial proxy overrides (unset keys inherit from [proxy])."
+                    .to_owned(),
+                snippet: Some("[tunnels.web.proxy]\nrewrite_html = true".to_owned()),
+                allow_dynamic_keys: false,
+                strict_unknown_keys: true,
+                keys: vec![
+                    key_spec(
+                        "mode",
+                        TomlKeyType::String,
+                        "Override proxy mode: \"smart\" or \"passthrough\".",
+                        false,
+                        None,
+                        Some("\"passthrough\""),
+                        &["smart", "passthrough"],
+                    ),
+                    key_spec(
+                        "local_https",
+                        TomlKeyType::String,
+                        "Override local HTTPS detection: \"auto\", \"always\", or \"never\".",
+                        false,
+                        None,
+                        Some("\"never\""),
+                        &["auto", "always", "never"],
+                    ),
+                    key_spec(
+                        "rewrite_headers",
+                        TomlKeyType::Boolean,
+                        "Override same-host Location/Link + Set-Cookie: Secure rewrites.",
+                        false,
+                        None,
+                        Some("false"),
+                        &[],
+                    ),
+                    key_spec(
+                        "rewrite_html",
+                        TomlKeyType::Boolean,
+                        "Opt-in same-host HTML URL rewrite (may break signed URLs & OAuth redirect_uri).",
+                        false,
+                        None,
+                        Some("true"),
+                        &[],
+                    ),
+                    key_spec(
+                        "upgrade_insecure",
+                        TomlKeyType::Boolean,
+                        "Opt-in CSP upgrade-insecure-requests injection when upstream omits CSP.",
+                        false,
+                        None,
+                        Some("true"),
+                        &[],
+                    ),
+                    key_spec(
+                        "warnings",
+                        TomlKeyType::Boolean,
+                        "Override once-per-project dismissible mixed-content fix warnings.",
+                        false,
+                        None,
+                        Some("false"),
                         &[],
                     ),
                 ],
@@ -982,6 +1133,13 @@ fn validate_stack_table(root: &SpannedTable, preset_mode: bool, out: &mut LintCo
     let root_sec = find_section(&schema, "");
     check_table_keys(root, root_sec, out);
 
+    let root_proxy_sec = find_section(&schema, "proxy");
+    if let Some(proxy_val) = get_table_entry(root, "proxy")
+        && let Some(p_tbl) = proxy_val.get_ref().as_table()
+    {
+        check_table_keys(p_tbl, root_proxy_sec, out);
+    }
+
     let Some(tunnels_val) = get_table_entry(root, "tunnels") else {
         out.push(
             0..0,
@@ -1012,6 +1170,7 @@ fn validate_stack_table(root: &SpannedTable, preset_mode: bool, out: &mut LintCo
     let req_set_sec = find_section(&schema, "tunnels.*.headers.request_set");
     let res_set_sec = find_section(&schema, "tunnels.*.headers.response_set");
     let policy_sec = find_section(&schema, "tunnels.*.policy");
+    let tunnel_proxy_sec = find_section(&schema, "tunnels.*.proxy");
 
     for (t_key, t_val) in tunnels_tbl {
         if t_key.get_ref().trim().is_empty() {
@@ -1117,6 +1276,7 @@ fn validate_stack_table(root: &SpannedTable, preset_mode: bool, out: &mut LintCo
                 "prevent_cors",
                 "routes",
                 "headers",
+                "proxy",
             ] {
                 if let Some((k, _)) = get_table_kv(t_tbl, http_only) {
                     out.push(
@@ -1213,6 +1373,13 @@ fn validate_stack_table(root: &SpannedTable, preset_mode: bool, out: &mut LintCo
         {
             check_table_keys(p_tbl, policy_sec, out);
             validate_policy_table(p_tbl, preset_mode, out);
+        }
+
+        // per-tunnel proxy overrides (strict unknown keys)
+        if let Some(proxy_val) = get_table_entry(t_tbl, "proxy")
+            && let Some(p_tbl) = proxy_val.get_ref().as_table()
+        {
+            check_table_keys(p_tbl, tunnel_proxy_sec, out);
         }
     }
 }

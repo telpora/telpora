@@ -53,10 +53,75 @@ export const STACK_TOML_SCHEMA: TomlEditorSchema = {
           "example": "\"sgp\""
         },
         {
+          "key": "proxy",
+          "type": "table",
+          "description": "Project-wide local proxy behavior defaults ([proxy])."
+        },
+        {
           "key": "tunnels",
           "type": "table",
           "description": "Map of named tunnel entries ([tunnels.<name>]).",
           "required": true
+        }
+      ]
+    },
+    {
+      "pattern": "proxy",
+      "label": "[proxy]",
+      "description": "Project-wide local proxy behavior defaults (overridable per tunnel or CLI).",
+      "snippet": "[proxy]\nmode = \"smart\"\nlocal_https = \"auto\"\nrewrite_headers = true\nrewrite_html = false\nupgrade_insecure = false\nwarnings = true",
+      "strict_unknown_keys": true,
+      "keys": [
+        {
+          "key": "mode",
+          "type": "string",
+          "description": "Proxy mode: \"smart\" (default) or \"passthrough\" (forward verbatim).",
+          "default_value": "\"smart\"",
+          "example": "\"smart\"",
+          "values": [
+            "smart",
+            "passthrough"
+          ]
+        },
+        {
+          "key": "local_https",
+          "type": "string",
+          "description": "Local HTTPS auto-detection for bare hostnames: \"auto\", \"always\", or \"never\".",
+          "default_value": "\"auto\"",
+          "example": "\"auto\"",
+          "values": [
+            "auto",
+            "always",
+            "never"
+          ]
+        },
+        {
+          "key": "rewrite_headers",
+          "type": "boolean",
+          "description": "Upgrade same-host Location/Link headers to https:// and add Set-Cookie: Secure.",
+          "default_value": "true",
+          "example": "true"
+        },
+        {
+          "key": "rewrite_html",
+          "type": "boolean",
+          "description": "Opt-in same-host HTML URL rewrite (may break signed URLs & OAuth redirect_uri).",
+          "default_value": "false",
+          "example": "false"
+        },
+        {
+          "key": "upgrade_insecure",
+          "type": "boolean",
+          "description": "Opt-in CSP upgrade-insecure-requests injection when upstream omits CSP.",
+          "default_value": "false",
+          "example": "false"
+        },
+        {
+          "key": "warnings",
+          "type": "boolean",
+          "description": "Emit once-per-project dismissible mixed-content fix warnings.",
+          "default_value": "true",
+          "example": "true"
         }
       ]
     },
@@ -160,6 +225,65 @@ export const STACK_TOML_SCHEMA: TomlEditorSchema = {
           "key": "policy",
           "type": "table",
           "description": "Edge access & security policies ([tunnels.<name>.policy])."
+        },
+        {
+          "key": "proxy",
+          "type": "table",
+          "description": "Per-tunnel partial proxy overrides ([tunnels.<name>.proxy])."
+        }
+      ]
+    },
+    {
+      "pattern": "tunnels.*.proxy",
+      "label": "[tunnels.<name>.proxy]",
+      "description": "Per-tunnel partial proxy overrides (unset keys inherit from [proxy]).",
+      "snippet": "[tunnels.web.proxy]\nrewrite_html = true",
+      "strict_unknown_keys": true,
+      "keys": [
+        {
+          "key": "mode",
+          "type": "string",
+          "description": "Override proxy mode: \"smart\" or \"passthrough\".",
+          "example": "\"passthrough\"",
+          "values": [
+            "smart",
+            "passthrough"
+          ]
+        },
+        {
+          "key": "local_https",
+          "type": "string",
+          "description": "Override local HTTPS detection: \"auto\", \"always\", or \"never\".",
+          "example": "\"never\"",
+          "values": [
+            "auto",
+            "always",
+            "never"
+          ]
+        },
+        {
+          "key": "rewrite_headers",
+          "type": "boolean",
+          "description": "Override same-host Location/Link + Set-Cookie: Secure rewrites.",
+          "example": "false"
+        },
+        {
+          "key": "rewrite_html",
+          "type": "boolean",
+          "description": "Opt-in same-host HTML URL rewrite (may break signed URLs & OAuth redirect_uri).",
+          "example": "true"
+        },
+        {
+          "key": "upgrade_insecure",
+          "type": "boolean",
+          "description": "Opt-in CSP upgrade-insecure-requests injection when upstream omits CSP.",
+          "example": "true"
+        },
+        {
+          "key": "warnings",
+          "type": "boolean",
+          "description": "Override once-per-project dismissible mixed-content fix warnings.",
+          "example": "false"
         }
       ]
     },

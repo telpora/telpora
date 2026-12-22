@@ -3,6 +3,46 @@ import type { Capabilities, Edition, Whoami } from "./protocol.js";
 export type TrafficKind = "http" | "web_socket" | "sse";
 export type WsDirection = "client_to_server" | "server_to_client";
 export type TunnelOrigin = "user" | "mcp";
+export type ProxyMode = "smart" | "passthrough";
+export type LocalHttpsMode = "auto" | "always" | "never";
+
+export interface ProxyConfig {
+  mode: ProxyMode;
+  local_https: LocalHttpsMode;
+  rewrite_headers: boolean;
+  rewrite_html: boolean;
+  upgrade_insecure: boolean;
+  warnings: boolean;
+}
+
+export interface ProxyConfigOverride {
+  mode?: ProxyMode | null;
+  local_https?: LocalHttpsMode | null;
+  rewrite_headers?: boolean | null;
+  rewrite_html?: boolean | null;
+  upgrade_insecure?: boolean | null;
+  warnings?: boolean | null;
+}
+
+export interface ProxyRewriteRecord {
+  phase: "request" | "response";
+  target: "header" | "body";
+  name: string;
+  original?: string | null;
+  rewritten?: string | null;
+  reason: string;
+}
+
+export interface ProxyWarningPayload {
+  id: string;
+  tunnel_id: string;
+  dismiss_key: string;
+  framework: string;
+  title: string;
+  fix_snippet: string;
+  file_hint: string;
+  sample_url: string;
+}
 
 export interface WsFrameRecord {
   seq: number;
@@ -54,6 +94,7 @@ export interface CapturedExchange {
   breakpoint_rule?: string | null;
   ws_frames: WsFrameRecord[];
   sse_events: SseEventRecord[];
+  proxy_rewrites?: ProxyRewriteRecord[];
 }
 
 export interface ManagedTunnel {
@@ -74,6 +115,9 @@ export interface ManagedTunnel {
   path_routes: string[];
   stack_id?: string | null;
   saved_target_id?: string | null;
+  local_https_detected?: boolean;
+  local_https_fallback_reason?: string | null;
+  proxy?: ProxyConfig;
 }
 
 export interface DaemonHealth {

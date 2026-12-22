@@ -25,6 +25,7 @@ import type {
   RegionInfo,
   RuleMatchPreview,
   SaveTargetInput,
+  ProxyConfigOverride,
   SavedStack,
   SavedTarget,
   ServiceStatus,
@@ -103,6 +104,7 @@ export interface StartHttpTunnelInput {
   source?: string | null;
   saved_target_id?: string | null;
   secret_updates?: TargetSecretUpdates;
+  proxy?: ProxyConfigOverride;
   policy?: {
     allow_cidrs?: string[];
     deny_cidrs?: string[];
@@ -326,6 +328,10 @@ export const ipc = {
   stopAllTunnels: () => call<void>("stop_all_tunnels"),
   discoverLocalServices: () => call<DiscoveredService[]>("discover_local_services"),
   renderTunnelQr: (url: string) => call<string>("render_tunnel_qr", { url }),
+  listDismissedProxyWarnings: () => call<string[]>("list_dismissed_proxy_warnings"),
+  dismissProxyWarning: (key: string) => call<void>("dismiss_proxy_warning", { key }),
+  resetDismissedProxyWarnings: (key?: string | null) =>
+    call<void>("reset_dismissed_proxy_warnings", { key: key ?? null }),
   listSavedTargets: (kind?: TargetKind | null) =>
     call<SavedTarget[]>("list_saved_targets", { kind: kind ?? null }),
   saveTarget: (request: SaveTargetInput) => call<SavedTarget>("save_target", { request }),

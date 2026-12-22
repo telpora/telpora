@@ -200,6 +200,18 @@ pub struct DiffRequest {
     pub right_id: Uuid,
 }
 
+/// Request payload for `POST /v1/warnings/dismiss` (`D32`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DismissWarningRequest {
+    pub key: String,
+}
+
+/// Response payload for `GET /v1/warnings/dismissed` (`D32`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DismissedWarningsResponse {
+    pub keys: Vec<String>,
+}
+
 /// Request payload for `POST /v1/inspector/capture`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureToggleRequest {

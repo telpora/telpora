@@ -159,6 +159,9 @@ async fn forwarder_enforces_path_routes_mocks_breakpoints_diff_and_7_exporters()
                 prefix: "/api".into(),
                 target: api_target,
             }],
+            tunnel_id: "rt_main".into(),
+            cwd: None,
+            warning_sink: None,
         },
     );
 

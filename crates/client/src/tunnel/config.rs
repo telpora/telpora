@@ -19,8 +19,186 @@ pub struct ProjectConfig {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+    /// Project-wide local proxy behavior defaults (`[proxy]`, D32).
+    #[serde(default, skip_serializing_if = "ProxyConfig::is_default")]
+    pub proxy: ProxyConfig,
     #[serde(default)]
     pub tunnels: BTreeMap<String, TunnelConfigEntry>,
+}
+
+/// Master proxy mode for local HTTP forwarding (`D32`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    /// Standard transparent proxy behavior with configurable rewrites & Inspector provenance.
+    #[default]
+    Smart,
+    /// Forward HTTP requests/responses verbatim without injecting or rewriting headers/bodies.
+    Passthrough,
+}
+
+impl ProxyMode {
+    /// Parses CLI/config string (`"smart"` | `"passthrough"`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "smart" => Ok(Self::Smart),
+            "passthrough" => Ok(Self::Passthrough),
+            other => Err(format!(
+                "invalid proxy.mode '{other}'; expected 'smart' or 'passthrough'"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Passthrough => "passthrough",
+        }
+    }
+}
+
+/// Local upstream HTTPS resolution mode for bare hostnames (`D32`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalHttpsMode {
+    /// Upgrade bare hostnames to `https://` only when cert + `:443` + TLS/CA probe succeed.
+    /// Explicit `http://` targets are never overridden.
+    #[default]
+    Auto,
+    /// Always prefer `https://` for bare hostnames (explicit `http://` is still respected).
+    Always,
+    /// Never auto-upgrade bare hostnames to `https://`.
+    Never,
+}
+
+impl LocalHttpsMode {
+    /// Parses CLI/config string (`"auto"` | `"always"` | `"never"`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            other => Err(format!(
+                "invalid proxy.local_https '{other}'; expected 'auto', 'always', or 'never'"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// Resolved local proxy behavior configuration (`[proxy]`, D32).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    /// Master switch: `"smart"` (default) or `"passthrough"`.
+    #[serde(default)]
+    pub mode: ProxyMode,
+    /// Local HTTPS detection for bare hostnames: `"auto"` (default) | `"always"` | `"never"`.
+    #[serde(default)]
+    pub local_https: LocalHttpsMode,
+    /// Upgrade same-host `Location`/`Link` headers to `https://` and add `Set-Cookie: Secure`.
+    #[serde(default = "default_true")]
+    pub rewrite_headers: bool,
+    /// Opt-in same-host `http://`/`ws://` HTML body rewrite (may break signed URLs & OAuth).
+    #[serde(default)]
+    pub rewrite_html: bool,
+    /// Opt-in `Content-Security-Policy: upgrade-insecure-requests` injection when upstream omits CSP.
+    #[serde(default)]
+    pub upgrade_insecure: bool,
+    /// Emit once-per-project dismissible mixed-content fix warnings.
+    #[serde(default = "default_true")]
+    pub warnings: bool,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            mode: ProxyMode::Smart,
+            local_https: LocalHttpsMode::Auto,
+            rewrite_headers: true,
+            rewrite_html: false,
+            upgrade_insecure: false,
+            warnings: true,
+        }
+    }
+}
+
+impl ProxyConfig {
+    /// Returns `true` when all fields match [`Self::default()`].
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Merges a partial [`ProxyConfigOverride`] on top of `self`.
+    #[must_use]
+    pub fn apply_override(&self, ov: &ProxyConfigOverride) -> Self {
+        Self {
+            mode: ov.mode.unwrap_or(self.mode),
+            local_https: ov.local_https.unwrap_or(self.local_https),
+            rewrite_headers: ov.rewrite_headers.unwrap_or(self.rewrite_headers),
+            rewrite_html: ov.rewrite_html.unwrap_or(self.rewrite_html),
+            upgrade_insecure: ov.upgrade_insecure.unwrap_or(self.upgrade_insecure),
+            warnings: ov.warnings.unwrap_or(self.warnings),
+        }
+    }
+
+    /// Resolves effective proxy config with strict precedence:
+    /// `CLI overrides > tunnel [tunnels.<name>.proxy] > project [proxy] > defaults`.
+    #[must_use]
+    pub fn resolve(
+        project: &Self,
+        tunnel: Option<&ProxyConfigOverride>,
+        cli: Option<&ProxyConfigOverride>,
+    ) -> Self {
+        let mut effective = project.clone();
+        if let Some(t) = tunnel {
+            effective = effective.apply_override(t);
+        }
+        if let Some(c) = cli {
+            effective = effective.apply_override(c);
+        }
+        effective
+    }
+}
+
+/// Strictly partial proxy override where every field is `Option<T>` (`[tunnels.<name>.proxy]` & CLI).
+/// Setting a single field inherits all other fields from `[proxy]` without clobbering them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfigOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ProxyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_https: Option<LocalHttpsMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_headers: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_html: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_insecure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<bool>,
+}
+
+impl ProxyConfigOverride {
+    /// Returns `true` when no override field is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_none()
+            && self.local_https.is_none()
+            && self.rewrite_headers.is_none()
+            && self.rewrite_html.is_none()
+            && self.upgrade_insecure.is_none()
+            && self.warnings.is_none()
+    }
 }
 
 /// A single tunnel entry inside `[tunnels.<key>]` in `telpora.toml`.
@@ -65,6 +243,9 @@ pub struct TunnelConfigEntry {
     /// Edge policy configuration attached to this tunnel.
     #[serde(default)]
     pub policy: TunnelPolicyConfig,
+    /// Optional per-tunnel partial proxy overrides (`[tunnels.<name>.proxy]`, D32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfigOverride>,
 }
 
 fn default_kind() -> String {

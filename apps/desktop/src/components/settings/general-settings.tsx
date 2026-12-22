@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowClockwiseIcon,
+  ArrowCounterClockwiseIcon,
   CheckIcon,
   CopyIcon,
   FolderOpenIcon,
@@ -28,7 +29,12 @@ import {
   type DesktopPrefs,
   type UpdateCheckResult,
 } from "../../lib/ipc";
-import { isMac } from "../../lib/platform";
+import {
+  DEFAULT_GLOBAL_SHORTCUT,
+  formatShortcutParts,
+  isMac,
+  keyboardEventToShortcut,
+} from "../../lib/platform";
 import type { ThemePreference } from "../../lib/theme";
 
 const THEME_OPTIONS: Array<{ value: ThemePreference; label: string }> = [
@@ -36,6 +42,130 @@ const THEME_OPTIONS: Array<{ value: ThemePreference; label: string }> = [
   { value: "dark", label: "Dark" },
   { value: "system", label: "System" },
 ];
+
+function ShortcutKeycaps({ shortcut }: { shortcut: string }) {
+  const parts = formatShortcutParts(shortcut);
+  if (parts.length === 0) {
+    return <span className="text-xs text-text-muted">Not set</span>;
+  }
+  return (
+    <span className="inline-flex items-center gap-0.5">
+      {parts.map((part, idx) => (
+        <kbd
+          key={`${part}-${idx}`}
+          className="inline-flex min-w-[22px] items-center justify-center rounded-md border border-border-subtle bg-surface-recessed px-1.5 py-0.5 font-mono text-[12px] font-medium leading-none text-text-heading shadow-[0_1px_0_rgba(0,0,0,0.06)]"
+        >
+          {part}
+        </kbd>
+      ))}
+    </span>
+  );
+}
+
+function ShortcutRecorder({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (next: string) => Promise<void>;
+}) {
+  const [recording, setRecording] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!recording) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === "Escape") {
+        setRecording(false);
+        return;
+      }
+
+      if ((e.key === "Backspace" || e.key === "Delete") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setRecording(false);
+        setSaving(true);
+        void onChange("")
+          .then(() => toast.success("Global shortcut disabled."))
+          .catch((err) => toast.error(String(err)))
+          .finally(() => setSaving(false));
+        return;
+      }
+
+      const combo = keyboardEventToShortcut(e);
+      if (!combo) return;
+
+      setRecording(false);
+      setSaving(true);
+      void onChange(combo)
+        .then(() => {
+          const label = formatShortcutParts(combo).join(isMac ? "" : "+");
+          toast.success(`Global shortcut updated to ${label}.`);
+        })
+        .catch((err) => toast.error(String(err)))
+        .finally(() => setSaving(false));
+    };
+
+    const handleBlur = () => setRecording(false);
+
+    window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("blur", handleBlur);
+    };
+  }, [recording, onChange]);
+
+  const isCustom = value.trim() !== DEFAULT_GLOBAL_SHORTCUT;
+
+  return (
+    <div className="flex items-center gap-1.5">
+      <button
+        ref={btnRef}
+        type="button"
+        disabled={saving}
+        onClick={() => setRecording((r) => !r)}
+        title={
+          recording
+            ? "Press your new shortcut (Esc to cancel, Backspace to clear)"
+            : "Click to record a new global shortcut"
+        }
+        className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-all ${
+          recording
+            ? "border-brand-accent bg-brand-accent/10 text-text-heading ring-2 ring-brand-accent/30"
+            : "border-border-subtle bg-background hover:bg-surface-hover"
+        }`}
+      >
+        {recording ? (
+          <span className="animate-pulse font-medium text-text-heading">Press keys…</span>
+        ) : (
+          <ShortcutKeycaps shortcut={value} />
+        )}
+      </button>
+      {isCustom ? (
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          disabled={saving}
+          title={`Reset to default (${formatShortcutParts(DEFAULT_GLOBAL_SHORTCUT).join(isMac ? "" : "+")})`}
+          aria-label="Reset global shortcut to default"
+          onClick={() => {
+            setSaving(true);
+            void onChange(DEFAULT_GLOBAL_SHORTCUT)
+              .then(() => toast.success("Global shortcut reset to default."))
+              .catch((err) => toast.error(String(err)))
+              .finally(() => setSaving(false));
+          }}
+        >
+          <ArrowCounterClockwiseIcon size={13} />
+        </Button>
+      ) : null}
+    </div>
+  );
+}
 
 function ThemePreview({ mode }: { mode: "light" | "dark" }) {
   const isDark = mode === "dark";
@@ -249,6 +379,16 @@ export function GeneralSettings({
           />
           {prefs ? (
             <>
+              <SettingRow
+                title="Global Shortcut"
+                description={`Toggle Telpora from anywhere. Click to remap, or press ${isMac ? "⌫" : "Backspace"} while recording to disable.`}
+                control={
+                  <ShortcutRecorder
+                    value={prefs.global_shortcut}
+                    onChange={(next) => onUpdatePrefs({ global_shortcut: next })}
+                  />
+                }
+              />
               <SettingRow
                 title="Desktop Notifications"
                 description="Notify on paused breakpoints, 5xx spikes, and unexpected disconnects."

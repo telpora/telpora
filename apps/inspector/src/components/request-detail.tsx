@@ -18,7 +18,12 @@ import {
   ReplayIcon,
   SparklesIcon,
 } from "../icons";
-import type { CapturedRequest, ExportFormat, HeaderEntry } from "../types";
+import type {
+  CapturedRequest,
+  ExportFormat,
+  HeaderEntry,
+  ProxyRewriteRecord,
+} from "../types";
 import { ReplayEditor } from "./replay-editor";
 import { SseViewer } from "./sse-viewer";
 import { isAiDecoder } from "./webhook-badge";
@@ -96,6 +101,42 @@ function HeadersTable({ headers }: { headers: HeaderEntry[] }) {
         </tbody>
       </table>
     </div>
+  );
+}
+
+function ProxyRewritesPanel({ rewrites }: { rewrites: ProxyRewriteRecord[] }) {
+  if (rewrites.length === 0) return null;
+  return (
+    <section class="space-y-2">
+      <div class="flex items-center justify-between">
+        <h3 class="text-[11px] font-semibold tracking-wider text-text-muted uppercase">
+          Proxy Rewrites ({rewrites.length})
+        </h3>
+        <span class="text-[11px] text-text-muted">Original → Rewritten</span>
+      </div>
+      <div class="divide-y divide-border-subtle overflow-hidden rounded-xl bg-card-nested font-mono text-xs">
+        {rewrites.map((rw, idx) => (
+          <div key={`${rw.name}-${idx}`} class="space-y-1 px-3.5 py-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-medium text-text-heading">
+                {rw.target === "body" ? `Body: ${rw.name}` : rw.name}
+              </span>
+              <span class="rounded-md bg-surface-recessed px-1.5 py-0.5 font-sans text-[10.5px] text-text-secondary">
+                {rw.reason}
+              </span>
+            </div>
+            {rw.original != null && (
+              <div class="break-all text-text-muted line-through">− {rw.original}</div>
+            )}
+            {rw.rewritten != null ? (
+              <div class="break-all text-success">+ {rw.rewritten}</div>
+            ) : (
+              <div class="text-[11px] text-warning italic">(removed)</div>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -465,6 +506,10 @@ export function RequestDetail({
           <SseViewer events={request.sseEvents} />
         ) : (
           <>
+            <ProxyRewritesPanel
+              rewrites={request.proxyRewrites.filter((rw) => rw.phase === tab)}
+            />
+
             <section class="space-y-2">
               <h3 class="text-[11px] font-semibold tracking-wider text-text-muted uppercase">
                 {tab === "request" ? "Request Headers" : "Response Headers"}

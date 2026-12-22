@@ -89,7 +89,7 @@ export function DevicePage() {
             icon={<TerminalWindowIcon weight="duotone" />}
             iconTone="accent"
             title="Approve by Code"
-            description="Paste the 8-character code shown in your terminal after running telpora login."
+            description="Paste the 8-character code shown in your terminal after running telpora auth login."
           >
             <Form
               onSubmit={() => void handleApprove(manualCode)}
@@ -135,7 +135,7 @@ export function DevicePage() {
                   title="No pending device requests"
                   description={
                     <>
-                      Run <code className="font-mono text-text-heading">telpora login</code> on a
+                      Run <code className="font-mono text-text-heading">telpora auth login</code> on a
                       machine to initiate a device authorization request.
                     </>
                   }

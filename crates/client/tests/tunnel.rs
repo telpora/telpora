@@ -7,7 +7,7 @@ use axum::Router;
 use axum::routing::post;
 use telpora_client::detect::detect_ports;
 use telpora_client::inspector::Inspector;
-use telpora_client::tunnel::{ReconnectPolicy, TunnelConfig, connect};
+use telpora_client::tunnel::{ReconnectPolicy, TunnelConfig, TunnelEvent, connect};
 use telpora_edge::{Client, DefaultFallback, Error as EdgeError, Memory, Pool, Proxy};
 use telpora_protocol::{
     AuthRequest, CONNECT_PATH, CloseReport, Edition, Grant, Limits, Reject, RejectCode, Route,
@@ -201,4 +201,134 @@ async fn real_wss_yamux_tunnel_forwards_http_and_captures_in_inspector() {
     // 7. Graceful shutdown.
     handle.shutdown();
     assert!(handle.is_closed());
+}
+
+#[tokio::test]
+async fn force_disconnect_delivers_shutdown_reason_and_never_auto_reconnects() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingControlClient {
+        grant: Grant,
+        auth_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Client for CountingControlClient {
+        async fn authenticate(
+            &self,
+            _req: AuthRequest,
+        ) -> Result<Result<Grant, Reject>, EdgeError> {
+            self.auth_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Ok(self.grant.clone()))
+        }
+
+        async fn close(&self, _report: CloseReport) -> Result<(), EdgeError> {
+            Ok(())
+        }
+
+        async fn flush(&self, _batch: UsageFlush) -> Result<UsageFlushResponse, EdgeError> {
+            Ok(UsageFlushResponse::default())
+        }
+
+        async fn can_issue_tls(&self, _domain: &str) -> Result<bool, EdgeError> {
+            Ok(true)
+        }
+    }
+
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let grant = Grant {
+        session_id: Uuid::new_v4(),
+        edition: Edition::Server,
+        workspace_id: None,
+        reconnect_token: "rc_force_disconnect_test".into(),
+        grace_hold_secs: 15,
+        routes: vec![Route {
+            id: "rt_http".into(),
+            kind: RouteKind::Http,
+            host: Some("kick.local.test".into()),
+            port: None,
+            target: "127.0.0.1:9999".into(),
+            region: None,
+            policy: None,
+            extra: None,
+        }],
+        limits: Limits::default(),
+        update_notice: None,
+        extra: None,
+    };
+
+    let store = Arc::new(Memory::new());
+    let pool = Pool::new("edge-test", store);
+    let client = Arc::new(CountingControlClient {
+        grant: grant.clone(),
+        auth_calls: Arc::clone(&auth_calls),
+    });
+    let proxy = Proxy::new(pool.clone(), client, Arc::new(DefaultFallback));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr: SocketAddr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(edge_listener, proxy.into_router()).await;
+    });
+
+    let handle = connect(TunnelConfig {
+        edge_ws_url: format!("ws://{edge_addr}{CONNECT_PATH}"),
+        token: "tlp_srv_test_123".into(),
+        token_provider: None,
+        workspace_id: None,
+        client_version: "0.1.0".into(),
+        requested_region: None,
+        routes: vec![RouteRequest {
+            id: "rt_http".into(),
+            kind: RouteKind::Http,
+            subdomain: Some("kick".into()),
+            domain: Some("local.test".into()),
+            port: None,
+            target: "127.0.0.1:9999".into(),
+            policy: None,
+            extra: None,
+        }],
+        reconnect: ReconnectPolicy {
+            enabled: true,
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            max_attempts: Some(5),
+        },
+        inspector: None,
+    })
+    .await
+    .unwrap();
+
+    let mut events = handle.subscribe();
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+
+    // Server-side force disconnect with explicit reason.
+    pool.force_disconnect_with_reason(grant.session_id, "admin_force_disconnect")
+        .await;
+
+    // Client must receive TunnelEvent::Shutdown with the exact reason.
+    let shutdown_reason = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Ok(TunnelEvent::Shutdown(reason)) => return reason,
+                Ok(TunnelEvent::Reconnecting { .. }) => {
+                    panic!("client must NOT enter reconnect loop after force_disconnect")
+                }
+                Ok(_) => {}
+                Err(err) => panic!("event stream ended before Shutdown: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for TunnelEvent::Shutdown");
+
+    assert_eq!(shutdown_reason, "admin_force_disconnect");
+
+    // Wait well past several reconnect backoffs to confirm zero auto-reconnect attempts.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        auth_calls.load(Ordering::SeqCst),
+        1,
+        "client must not re-authenticate after server-initiated force_disconnect"
+    );
 }

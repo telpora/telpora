@@ -143,6 +143,36 @@ impl SkipBodyLogConfig {
     }
 }
 
+/// Phase in which the local forwarder applied a proxy rewrite (`D32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyRewritePhase {
+    Request,
+    Response,
+}
+
+/// Target element mutated by the local forwarder (`D32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyRewriteTarget {
+    Header,
+    Body,
+}
+
+/// Change-only provenance record for a single local proxy rewrite (`D32`).
+/// Never emitted for unchanged/no-op headers so Inspector payloads stay lean.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyRewriteRecord {
+    pub phase: ProxyRewritePhase,
+    pub target: ProxyRewriteTarget,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewritten: Option<String>,
+    pub reason: String,
+}
+
 /// A single captured HTTP/WS/SSE exchange stored in the inspector ring buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedExchange {
@@ -178,6 +208,9 @@ pub struct CapturedExchange {
     pub ws_frames: Vec<WsFrameRecord>,
     #[serde(default)]
     pub sse_events: Vec<SseEventRecord>,
+    /// Change-only list of request/response mutations performed by Telpora's local forwarder (`D32`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_rewrites: Vec<ProxyRewriteRecord>,
 }
 
 impl CapturedExchange {
@@ -881,6 +914,7 @@ impl Inspector {
             breakpoint_rule: None,
             ws_frames: Vec::new(),
             sse_events: Vec::new(),
+            proxy_rewrites: Vec::new(),
         };
 
         self.record(replayed.clone());

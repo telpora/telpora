@@ -10,10 +10,10 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, Rect, Wry};
 #[cfg(target_os = "macos")]
 use tauri::{LogicalPosition, LogicalSize, Monitor, WebviewWindow};
-use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_positioner::{Position, WindowExt};
 use telpora_client::cli_installer::install_bundled_cli;
 
+use crate::notify;
 use crate::state::AppState;
 
 const TRAY_ID: &str = "telpora-tray";
@@ -140,21 +140,21 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                                 let _ = handle_task.emit("cli://installed", true);
                             }
                             Ok(Err(err)) => {
-                                let _ = handle_task
-                                    .notification()
-                                    .builder()
-                                    .title("Telpora CLI Install Failed")
-                                    .body(&err)
-                                    .show();
+                                notify::send_urgent(
+                                    &handle_task,
+                                    notify::KIND_CLI_ERROR,
+                                    "Telpora CLI Install Failed",
+                                    &err,
+                                );
                                 show_main_window(&handle_task);
                             }
                             Err(err) => {
-                                let _ = handle_task
-                                    .notification()
-                                    .builder()
-                                    .title("Telpora CLI Install Failed")
-                                    .body(err.to_string())
-                                    .show();
+                                notify::send_urgent(
+                                    &handle_task,
+                                    notify::KIND_CLI_ERROR,
+                                    "Telpora CLI Install Failed",
+                                    &err.to_string(),
+                                );
                             }
                         }
                     });

@@ -7,6 +7,7 @@
 //! - Native macOS Vibrancy / Windows Mica-Acrylic + Menu Bar Tray Popover + Bundled CLI Sidecar.
 
 pub mod commands;
+pub mod notify;
 pub mod state;
 pub mod tray;
 
@@ -18,7 +19,6 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, Theme, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-use tauri_plugin_notification::NotificationExt;
 use telpora_client::cli_installer::detect_bundled_cli_path;
 use telpora_client::daemon::client::DaemonClient;
 use telpora_client::daemon::daemon_dir;
@@ -159,6 +159,7 @@ pub fn run() {
         )
         .setup(|app| {
             setup_tray(app.handle())?;
+            notify::setup_notifications(app.handle());
             let initial_theme = app
                 .try_state::<AppState>()
                 .map(|s| s.prefs().theme)
@@ -187,6 +188,9 @@ pub fn run() {
             commands::tunnels::stop_all_tunnels,
             commands::tunnels::discover_local_services,
             commands::tunnels::render_tunnel_qr,
+            commands::tunnels::list_dismissed_proxy_warnings,
+            commands::tunnels::dismiss_proxy_warning,
+            commands::tunnels::reset_dismissed_proxy_warnings,
             commands::tunnels::list_saved_targets,
             commands::tunnels::save_target,
             commands::tunnels::delete_saved_target,
@@ -498,7 +502,7 @@ fn register_global_shortcut(app: &AppHandle) {
     let shortcut = app
         .try_state::<AppState>()
         .map(|s| s.prefs().global_shortcut)
-        .unwrap_or_else(|| "CommandOrControl+Shift+T".to_owned());
+        .unwrap_or_else(|| "Alt+Shift+T".to_owned());
     if !shortcut.trim().is_empty() {
         let _ = app.global_shortcut().register(shortcut.as_str());
     }
@@ -545,21 +549,24 @@ fn spawn_daemon_event_bridge(app: AppHandle) {
                         let _ = app.emit("tunnels://updated", &tunnels);
                     }
                     DaemonEvent::Tunnel(TunnelManagerEvent::Disconnected { id, name, reason }) => {
-                        let _ = app.emit(
-                            "app://notification",
-                            json!({
-                                "kind": "disconnect",
-                                "title": format!("Tunnel '{name}' disconnected"),
-                                "body": reason,
-                                "target_id": id,
-                            }),
-                        );
-                        maybe_send_os_notification(
-                            &app,
-                            "disconnect",
-                            &format!("Tunnel '{name}' disconnected"),
-                            &reason,
-                        );
+                        if reason != "stopped" {
+                            let _ = app.emit(
+                                "app://notification",
+                                json!({
+                                    "kind": "disconnect",
+                                    "title": format!("Tunnel '{name}' disconnected"),
+                                    "body": reason,
+                                    "target_id": id,
+                                }),
+                            );
+                            notify::send(
+                                &app,
+                                notify::KIND_DISCONNECT,
+                                &format!("Tunnel '{name}'"),
+                                &reason,
+                                Some(&id),
+                            );
+                        }
                     }
                     DaemonEvent::Tunnel(TunnelManagerEvent::Error { id, name, message }) => {
                         let _ = app.emit(
@@ -571,6 +578,9 @@ fn spawn_daemon_event_bridge(app: AppHandle) {
                                 "target_id": id,
                             }),
                         );
+                    }
+                    DaemonEvent::Tunnel(TunnelManagerEvent::ProxyWarning(warning)) => {
+                        let _ = app.emit("proxy://warning", &warning);
                     }
                     DaemonEvent::Inspector(ref insp_evt) => {
                         let _ = app.emit("inspector://event", insp_evt);
@@ -610,7 +620,13 @@ fn spawn_daemon_event_bridge(app: AppHandle) {
                                         "target_id": paused.id,
                                     }),
                                 );
-                                maybe_send_os_notification(&app, "breakpoint", &title, &body);
+                                notify::send(
+                                    &app,
+                                    notify::KIND_BREAKPOINT,
+                                    &title,
+                                    &body,
+                                    Some(&paused.id),
+                                );
                             }
                             InspectorEvent::EntryRecorded { entry } if entry.status >= 500 => {
                                 let title = format!(
@@ -630,7 +646,14 @@ fn spawn_daemon_event_bridge(app: AppHandle) {
                                         "target_id": entry.id,
                                     }),
                                 );
-                                maybe_send_os_notification(&app, "5xx", &title, &body);
+                                let entry_id = entry.id.to_string();
+                                notify::send(
+                                    &app,
+                                    notify::KIND_5XX,
+                                    &title,
+                                    &body,
+                                    Some(&entry_id),
+                                );
                             }
                             _ => {}
                         }
@@ -663,34 +686,6 @@ fn spawn_daemon_event_bridge(app: AppHandle) {
     });
 }
 
-fn maybe_send_os_notification(app: &AppHandle, kind: &str, title: &str, body: &str) {
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    let prefs = state.prefs();
-    if !prefs.notifications_enabled {
-        return;
-    }
-    let allowed = match kind {
-        "5xx" => prefs.notify_5xx,
-        "breakpoint" => prefs.notify_breakpoints,
-        "disconnect" => prefs.notify_disconnects,
-        _ => true,
-    };
-    if !allowed {
-        return;
-    }
-
-    // Suppress redundant OS toast if the main Workbench is currently focused.
-    if let Some(main_win) = app.get_webview_window("main")
-        && main_win.is_focused().unwrap_or(false)
-    {
-        return;
-    }
-
-    let _ = app.notification().builder().title(title).body(body).show();
-}
-
 #[cfg(test)]
 mod tests {
     use crate::state::DesktopPrefs;
@@ -701,6 +696,6 @@ mod tests {
         assert!(prefs.notifications_enabled);
         assert!(prefs.notify_5xx);
         assert!(prefs.notify_breakpoints);
-        assert_eq!(prefs.global_shortcut, "CommandOrControl+Shift+T");
+        assert_eq!(prefs.global_shortcut, "Alt+Shift+T");
     }
 }

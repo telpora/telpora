@@ -346,8 +346,60 @@ pub async fn run_mcp_expose(
         println!("Press Ctrl+C to stop.");
     }
 
-    telpora_client::shutdown_signal().await;
-    let _ = daemon.tunnels_stop(&snap.id).await;
+    let mut stopped_externally = false;
+    if let Ok(mut rx) = daemon.subscribe_events().await {
+        loop {
+            tokio::select! {
+                () = telpora_client::shutdown_signal() => break,
+                maybe_evt = rx.recv() => {
+                    let Some(evt) = maybe_evt else {
+                        stopped_externally = true;
+                        break;
+                    };
+                    match evt {
+                        telpora_client::daemon::protocol::DaemonEvent::Tunnel(
+                            telpora_client::tunnel::manager::TunnelManagerEvent::Disconnected { id, reason, .. },
+                        ) if id == snap.id => {
+                            if !json_out {
+                                println!("\nMCP expose tunnel disconnected ({reason}).");
+                            }
+                            stopped_externally = true;
+                            break;
+                        }
+                        telpora_client::daemon::protocol::DaemonEvent::Tunnel(
+                            telpora_client::tunnel::manager::TunnelManagerEvent::Error { id, message, .. },
+                        ) if id == snap.id => {
+                            if !json_out {
+                                eprintln!("\nMCP expose tunnel error: {message}");
+                            }
+                            stopped_externally = true;
+                            break;
+                        }
+                        telpora_client::daemon::protocol::DaemonEvent::Tunnel(
+                            telpora_client::tunnel::manager::TunnelManagerEvent::Updated { tunnels },
+                        ) if !tunnels.iter().any(|t| t.id == snap.id) => {
+                            if !json_out {
+                                println!("\nMCP expose tunnel stopped.");
+                            }
+                            stopped_externally = true;
+                            break;
+                        }
+                        telpora_client::daemon::protocol::DaemonEvent::Shutdown => {
+                            stopped_externally = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    } else {
+        telpora_client::shutdown_signal().await;
+    }
+
+    if !stopped_externally {
+        let _ = daemon.tunnels_stop(&snap.id).await;
+    }
     bridge.shutdown();
     Ok(())
 }

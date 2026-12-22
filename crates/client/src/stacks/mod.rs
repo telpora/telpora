@@ -440,6 +440,7 @@ pub fn detect_project_stack(dir: &Path) -> Result<DetectedStack, String> {
         name: Some(folder_name.clone()),
         profile: None,
         region: None,
+        proxy: Default::default(),
         tunnels,
     };
     let toml = config.to_toml_string()?;
@@ -638,6 +639,7 @@ fn http_entry(target: &str, prevent_cors: bool, env_key: Option<&str>) -> Tunnel
         routes: Vec::new(),
         headers: TunnelHeadersConfig::default(),
         policy: TunnelPolicyConfig::default(),
+        proxy: None,
     }
 }
 
@@ -657,6 +659,7 @@ fn tcp_entry(target: &str, env_key: Option<&str>) -> TunnelConfigEntry {
         routes: Vec::new(),
         headers: TunnelHeadersConfig::default(),
         policy: TunnelPolicyConfig::default(),
+        proxy: None,
     }
 }
 

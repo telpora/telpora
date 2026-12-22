@@ -15,11 +15,14 @@ use telpora_client::discovery::DiscoveryClient;
 use telpora_client::inspector::{DEFAULT_INSPECTOR_CAPACITY, Inspector, InspectorEvent};
 use telpora_client::keychain::{FileFallback, Keychain, TokenSlot};
 use telpora_client::profile::{Profile, ProfileStore};
-use telpora_client::tunnel::config::{ProjectConfig, TunnelPolicyConfig};
+use telpora_client::tunnel::config::{
+    LocalHttpsMode, ProjectConfig, ProxyConfig, ProxyConfigOverride, ProxyMode, TunnelPolicyConfig,
+};
 use telpora_client::tunnel::forwarder::{HostHeaderMode, LocalTarget};
 use telpora_client::tunnel::manager::{
     ManagedTunnelSnapshot, StartHttpTunnelRequest, StartStackRequest, StartStaticFolderRequest,
-    StartTcpTunnelRequest, TunnelOrigin, profile_host_domain, render_qr_terminal,
+    StartTcpTunnelRequest, TunnelManagerEvent, TunnelOrigin, profile_host_domain,
+    render_qr_terminal,
 };
 use telpora_client::tunnel::{ReconnectPolicy, TunnelConfig, TunnelEvent};
 use telpora_client::updater::{apply_update, check_for_update};
@@ -27,18 +30,21 @@ use telpora_protocol::{Edition, RouteKind, RouteRequest};
 use tokio::net::TcpListener;
 
 use crate::ai_cmd::{
-    AiAction, DecodersAction, McpArgs, McpExposeArgs, run_ai_action, run_decoders_action, run_mcp,
-    run_mcp_expose,
+    AiAction, DecodersAction, McpArgs, run_ai_action, run_decoders_action, run_mcp,
 };
 use crate::daemon_cmd::{DaemonAction, run_daemon_action, run_inspect, run_logs, run_ls, run_stop};
 use crate::embed::inspector_router;
-use crate::stack_cmd::{
-    InitArgs, PresetAction, StackAction, run_init, run_preset_action, run_stack_action,
-};
+use crate::stack_cmd::{StackAction, run_stack_action};
+use crate::ui;
 
 /// Telpora CLI — secure tunnels, live local Inspector, and Local MCP server.
 #[derive(Debug, Parser)]
-#[command(name = "telpora", version = telpora_client::BUILD_VERSION, about)]
+#[command(
+    name = "telpora",
+    version = telpora_client::BUILD_VERSION,
+    about,
+    styles = crate::ui::clap_styles(),
+)]
 pub struct Cli {
     /// Named profile to use instead of the active default profile.
     #[arg(short, long, global = true)]
@@ -63,30 +69,44 @@ pub enum Command {
     Share(Box<ShareArgs>),
 
     /// Expose a local raw TCP port over a Telpora tunnel.
-    #[command(visible_alias = "share-tcp")]
     Tcp(TcpArgs),
 
     /// Start all tunnels defined in a `telpora.toml` multi-stack project file.
     Up(UpArgs),
 
-    /// Manage multiple saved & file-linked project stacks in `telporad`.
-    Stack {
-        #[command(subcommand)]
-        action: StackAction,
-    },
-
-    /// Browse, save, or delete Official, Workspace, and Local stack presets.
-    Preset {
-        #[command(subcommand)]
-        action: PresetAction,
-    },
-
-    /// Scaffold a `telpora.toml` file from a preset or auto-detect the current folder.
-    Init(InitArgs),
-
     /// List active tunnels managed by `telporad`.
     #[command(visible_alias = "list")]
     Ls,
+
+    /// Attach to an already-running tunnel's live traffic stream (`Ctrl+C` detaches without stopping).
+    Attach {
+        /// Optional tunnel ID, name, subdomain, or URL fragment (auto-selects when only 1 is active).
+        target: Option<String>,
+    },
+
+    /// Open a running tunnel's public URL in your default browser.
+    Open {
+        /// Optional tunnel ID, name, subdomain, or URL fragment (auto-selects when only 1 is active).
+        target: Option<String>,
+    },
+
+    /// Print a running tunnel's primary public URL (ideal for scripts, `curl`, or `pbcopy`).
+    Url {
+        /// Optional tunnel ID, name, subdomain, or URL fragment (auto-selects when only 1 is active).
+        target: Option<String>,
+    },
+
+    /// Replay a captured Inspector request against your local upstream.
+    Replay {
+        /// Optional Inspector entry UUID (defaults to the most recent captured request).
+        entry_id: Option<String>,
+        /// Replay the most recent 5xx server-error request.
+        #[arg(long = "last-5xx")]
+        last_5xx: bool,
+        /// Optional override upstream target (e.g. `127.0.0.1:4000`).
+        #[arg(long)]
+        target: Option<String>,
+    },
 
     /// Stop one tunnel (by ID, name, subdomain, or URL) or `--all`.
     Stop {
@@ -96,9 +116,6 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
-
-    /// Show daemon status, active profile, server capabilities, and authenticated identity.
-    Status,
 
     /// Open (or print) the Local Web Inspector URL.
     Inspect {
@@ -117,23 +134,13 @@ pub enum Command {
         lines: usize,
     },
 
-    /// Authenticate against a Telpora server or cloud workspace via RFC 8628 Device Flow or token.
-    Login(LoginArgs),
+    /// Show unified daemon health, OS service, active profile, identity, and tunnel summary.
+    Status,
 
-    /// Clear stored credentials for the active profile (or `--all`).
-    Logout {
-        /// Clear credentials for every configured profile.
-        #[arg(long)]
-        all: bool,
-    },
-
-    /// Print authenticated identity (`GET /api/v1/whoami`) for the active profile.
-    Whoami,
-
-    /// List or switch Telpora Cloud workspaces for the active connection.
-    Workspace {
+    /// Authenticate and manage credentials (`login`, `logout`, `whoami`, `token`).
+    Auth {
         #[command(subcommand)]
-        action: WorkspaceAction,
+        action: AuthAction,
     },
 
     /// Manage named server/cloud profiles.
@@ -142,10 +149,22 @@ pub enum Command {
         action: ProfileAction,
     },
 
-    /// Manage interactive (`tlp_usr_`/`tlp_srv_`) or isolated MCP (`tlp_mcp_`) Keychain tokens.
-    Token {
+    /// List or switch Telpora Cloud workspaces for the active connection.
+    Workspace {
         #[command(subcommand)]
-        action: TokenAction,
+        action: WorkspaceAction,
+    },
+
+    /// Manage multi-stack projects, scaffolding (`init`), and 3-tier presets (`preset`).
+    Stack {
+        #[command(subcommand)]
+        action: StackAction,
+    },
+
+    /// Manage persistent saved tunnel targets (`ls`, `show`, `start`, `rm`).
+    Target {
+        #[command(subcommand)]
+        action: TargetAction,
     },
 
     /// Manage the always-external `telporad` background daemon & OS background service.
@@ -157,32 +176,13 @@ pub enum Command {
     /// Run the daemon-backed MCP server, expose a stdio MCP server, or manage OOB port overrides.
     Mcp(McpArgs),
 
-    /// Alias for `telpora mcp expose` — wrap a local stdio MCP server and expose it over HTTPS.
-    #[command(name = "mcp-expose")]
-    McpExpose(McpExposeArgs),
-
     /// Configure AI coding clients (Antigravity, Claude, Cursor, Windsurf, VS Code) and Agent Skill.
     Ai {
         #[command(subcommand)]
         action: AiAction,
     },
 
-    /// List dynamic edge regions and measure live RTT latency.
-    Regions,
-
-    /// Inspect, validate, or hot-reload built-in and custom TOML webhook/AI decoders.
-    Decoders {
-        #[command(subcommand)]
-        action: DecodersAction,
-    },
-
-    /// Manage persistent saved tunnel targets (`ls`, `show`, `start`, `rm`).
-    Target {
-        #[command(subcommand)]
-        action: TargetAction,
-    },
-
-    /// Inspect local Telpora configuration paths.
+    /// Manage local configuration, edge regions, custom decoders, and proxy warnings.
     Config {
         #[command(subcommand)]
         action: ConfigAction,
@@ -199,6 +199,25 @@ pub enum Command {
         /// Check for updates without installing.
         #[arg(long)]
         check: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthAction {
+    /// Authenticate against a Telpora server or cloud workspace via OAuth PKCE or token.
+    Login(LoginArgs),
+    /// Clear stored credentials for the active profile (or `--all`).
+    Logout {
+        /// Clear credentials for every configured profile.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Print authenticated identity (`GET /api/v1/whoami`) for the active profile.
+    Whoami,
+    /// Manage interactive (`tlp_usr_`/`tlp_srv_`) or isolated MCP (`tlp_mcp_`) tokens.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
     },
 }
 
@@ -238,6 +257,10 @@ pub struct ShareArgs {
     /// Print a terminal QR code for the public HTTPS URL.
     #[arg(long)]
     pub qr: bool,
+
+    /// Copy the public HTTPS URL to the system clipboard once connected.
+    #[arg(short = 'c', long)]
+    pub copy: bool,
 
     /// Inject permissive CORS headers and handle OPTIONS preflight locally.
     #[arg(long)]
@@ -330,6 +353,94 @@ pub struct ShareArgs {
     /// Explicitly disable directory listing for this run (overrides saved `dir_listing = true`).
     #[arg(long = "no-dir-listing")]
     pub no_dir_listing: bool,
+
+    #[command(flatten)]
+    pub proxy: ProxyCliArgs,
+}
+
+/// CLI proxy behavior flags shared by `telpora share` and `telpora up` (CLI wins over `telpora.toml`, D32).
+#[derive(Debug, Clone, Default, Args)]
+pub struct ProxyCliArgs {
+    /// Local proxy mode: `smart` (default) or `passthrough` (forward bytes verbatim).
+    #[arg(long = "proxy-mode", value_name = "MODE")]
+    pub proxy_mode: Option<String>,
+
+    /// Shorthand for `--proxy-mode passthrough` (forward requests/responses verbatim without rewriting).
+    #[arg(long, conflicts_with = "proxy_mode")]
+    pub passthrough: bool,
+
+    /// Local HTTPS detection for bare hostnames: `auto` (default), `always`, or `never`.
+    /// Explicit `http://` targets are never overridden.
+    #[arg(long = "local-https", value_name = "MODE")]
+    pub local_https: Option<String>,
+
+    /// Explicitly enable same-host Location/Link upgrade and Set-Cookie: Secure.
+    #[arg(long = "rewrite-headers", conflicts_with = "no_rewrite_headers")]
+    pub rewrite_headers: bool,
+
+    /// Explicitly disable same-host Location/Link upgrade and Set-Cookie: Secure.
+    #[arg(long = "no-rewrite-headers")]
+    pub no_rewrite_headers: bool,
+
+    /// Opt-in same-host HTML URL rewrite (WARNING: may break signed URLs such as Laravel URL::signedRoute() and OAuth redirect_uri).
+    #[arg(long = "rewrite-html")]
+    pub rewrite_html: bool,
+
+    /// Opt-in `Content-Security-Policy: upgrade-insecure-requests` header injection (when upstream omits CSP).
+    #[arg(long = "upgrade-insecure")]
+    pub upgrade_insecure: bool,
+
+    /// Suppress mixed-content proxy fix warnings for this run.
+    #[arg(long = "no-warnings")]
+    pub no_warnings: bool,
+}
+
+impl ProxyCliArgs {
+    fn to_override(&self) -> Result<ProxyConfigOverride, String> {
+        let mode = if self.passthrough {
+            Some(ProxyMode::Passthrough)
+        } else if let Some(ref raw) = self.proxy_mode {
+            Some(ProxyMode::parse(raw)?)
+        } else {
+            None
+        };
+        let local_https = match self.local_https.as_deref() {
+            Some(raw) => Some(LocalHttpsMode::parse(raw)?),
+            None => None,
+        };
+        let rewrite_headers = if self.no_rewrite_headers {
+            Some(false)
+        } else if self.rewrite_headers {
+            Some(true)
+        } else {
+            None
+        };
+        Ok(ProxyConfigOverride {
+            mode,
+            local_https,
+            rewrite_headers,
+            rewrite_html: self.rewrite_html.then_some(true),
+            upgrade_insecure: self.upgrade_insecure.then_some(true),
+            warnings: self.no_warnings.then_some(false),
+        })
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WarningAction {
+    /// List persistently dismissed proxy warning keys.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Permanently dismiss a proxy warning key so it never appears again.
+    Dismiss {
+        /// Warning dismissal key printed in the warning banner.
+        key: String,
+    },
+    /// Re-enable a dismissed warning key (or all dismissed warnings if omitted).
+    Reset {
+        /// Specific dismissal key to reset (resets all if omitted).
+        key: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -383,6 +494,9 @@ pub struct UpArgs {
     /// Skip automatic Cloud Offline Inbox replay on connect.
     #[arg(long)]
     pub no_inbox_replay: bool,
+
+    #[command(flatten)]
+    pub proxy: ProxyCliArgs,
 }
 
 #[derive(Debug, Args)]
@@ -525,6 +639,18 @@ pub enum ConfigAction {
         #[arg(long, default_value = "stack", value_parser = ["stack", "preset", "decoder"])]
         kind: String,
     },
+    /// List dynamic edge regions and measure live RTT latency.
+    Regions,
+    /// Inspect, validate, or hot-reload built-in and custom TOML webhook/AI decoders.
+    Decoder {
+        #[command(subcommand)]
+        action: DecodersAction,
+    },
+    /// Manage dismissed proxy warnings (`list`, `dismiss`, `reset`).
+    Warning {
+        #[command(subcommand)]
+        action: WarningAction,
+    },
 }
 
 /// Parses CLI arguments from the process environment and executes the chosen command.
@@ -544,42 +670,47 @@ pub async fn run_with_cli(cli: Cli) -> Result<(), String> {
         }
         Command::Tcp(args) => run_tcp(args, cli.profile.as_deref(), &config_dir, json_out).await,
         Command::Up(args) => run_up(args, cli.profile.as_deref(), &config_dir, json_out).await,
-        Command::Stack { action } => run_stack_action(action, &config_dir, json_out).await,
-        Command::Preset { action } => {
-            run_preset_action(action, cli.profile.as_deref(), &config_dir, json_out).await
-        }
-        Command::Init(args) => run_init(args, cli.profile.as_deref(), &config_dir, json_out).await,
         Command::Ls => run_ls(&config_dir, json_out).await,
+        Command::Attach { target } => run_attach(target, &config_dir, json_out).await,
+        Command::Open { target } => run_open(target, &config_dir, json_out).await,
+        Command::Url { target } => run_url(target, &config_dir, json_out).await,
+        Command::Replay {
+            entry_id,
+            last_5xx,
+            target,
+        } => run_replay(entry_id, last_5xx, target, &config_dir, json_out).await,
         Command::Stop { target, all } => run_stop(&config_dir, target, all, json_out).await,
-        Command::Status => run_status(cli.profile.as_deref(), &config_dir, json_out).await,
         Command::Inspect { print_only } => run_inspect(&config_dir, print_only, json_out).await,
         Command::Logs { follow, lines } => run_logs(&config_dir, follow, lines).await,
-        Command::Login(args) => {
-            run_login(args, cli.profile.as_deref(), &config_dir, json_out).await
-        }
-        Command::Logout { all } => {
-            run_logout(cli.profile.as_deref(), all, &config_dir, json_out).await
-        }
-        Command::Whoami => run_whoami(cli.profile.as_deref(), &config_dir, json_out).await,
-        Command::Workspace { action } => {
-            run_workspace_action(action, cli.profile.as_deref(), &config_dir, json_out).await
-        }
+        Command::Status => run_status(cli.profile.as_deref(), &config_dir, json_out).await,
+        Command::Auth { action } => match action {
+            AuthAction::Login(args) => {
+                run_login(args, cli.profile.as_deref(), &config_dir, json_out).await
+            }
+            AuthAction::Logout { all } => {
+                run_logout(cli.profile.as_deref(), all, &config_dir, json_out).await
+            }
+            AuthAction::Whoami => run_whoami(cli.profile.as_deref(), &config_dir, json_out).await,
+            AuthAction::Token { action } => {
+                run_token_action(action, cli.profile.as_deref(), &config_dir, json_out)
+            }
+        },
         Command::Profile { action } => {
             run_profile_action(action, cli.profile.as_deref(), &config_dir, json_out).await
         }
-        Command::Token { action } => {
-            run_token_action(action, cli.profile.as_deref(), &config_dir, json_out)
+        Command::Workspace { action } => {
+            run_workspace_action(action, cli.profile.as_deref(), &config_dir, json_out).await
         }
+        Command::Stack { action } => {
+            run_stack_action(action, cli.profile.as_deref(), &config_dir, json_out).await
+        }
+        Command::Target { action } => run_target_action(action, &config_dir, json_out).await,
         Command::Daemon { action } => run_daemon_action(action, &config_dir, json_out).await,
         Command::Mcp(args) => run_mcp(args, cli.profile.as_deref(), &config_dir, json_out).await,
-        Command::McpExpose(args) => {
-            run_mcp_expose(args, cli.profile.as_deref(), &config_dir, json_out).await
-        }
         Command::Ai { action } => run_ai_action(action, json_out),
-        Command::Regions => run_regions(cli.profile.as_deref(), &config_dir, json_out).await,
-        Command::Decoders { action } => run_decoders_action(action, &config_dir, json_out).await,
-        Command::Target { action } => run_target_action(action, &config_dir, json_out).await,
-        Command::Config { action } => run_config_action(action, &config_dir, json_out),
+        Command::Config { action } => {
+            run_config_action(action, cli.profile.as_deref(), &config_dir, json_out).await
+        }
         Command::Completion { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "telpora", &mut io::stdout());
@@ -621,7 +752,8 @@ fn resolve_profile<'a>(
             .get(name)
             .ok_or_else(|| format!("profile '{name}' not found")),
         None => store.active().ok_or_else(|| {
-            "no active profile configured — run `telpora login --server <url>` first".to_owned()
+            "no active profile configured — run `telpora auth login --server <url>` first"
+                .to_owned()
         }),
     }
 }
@@ -737,6 +869,7 @@ async fn run_share(
                 override_prevent_cors: args.no_prevent_cors.then_some(false),
                 override_spa: args.no_spa.then_some(false),
                 override_dir_listing: args.no_dir_listing.then_some(false),
+                proxy: args.proxy.to_override()?,
             })
             .await?;
         if save_static && !json_out {
@@ -757,7 +890,8 @@ async fn run_share(
             )
             .await;
         }
-        daemon
+        let spinner = ui::Spinner::start("Opening tunnel...", json_out);
+        let snap = daemon
             .tunnels_start_http(&StartHttpTunnelRequest {
                 profile: profile_override.map(str::to_owned),
                 name: None,
@@ -783,11 +917,24 @@ async fn run_share(
                 saved_target_id: None,
                 secret_updates: telpora_client::targets::TargetSecretUpdates::default(),
                 override_prevent_cors: args.no_prevent_cors.then_some(false),
+                proxy: args.proxy.to_override()?,
             })
-            .await?
+            .await?;
+        spinner.finish_and_clear();
+        snap
     };
 
     print_tunnel_started(&daemon, &snap, args.qr, args.detach, json_out).await?;
+    if args.copy
+        && let Some(url) = snap.public_urls.first()
+    {
+        match ui::copy_to_clipboard(url) {
+            Ok(()) if !json_out => ui::success(&format!("Copied {url} to clipboard.")),
+            Ok(()) => {}
+            Err(err) if !json_out => ui::warn(&format!("Could not copy URL to clipboard: {err}")),
+            Err(_) => {}
+        }
+    }
     if !args.detach {
         stream_foreground_tunnel(&daemon, &snap).await;
     }
@@ -814,6 +961,7 @@ async fn run_tcp(
         )
         .await;
     }
+    let spinner = ui::Spinner::start("Opening TCP tunnel...", json_out);
     let snap = daemon
         .tunnels_start_tcp(&StartTcpTunnelRequest {
             profile: profile_override.map(str::to_owned),
@@ -831,6 +979,7 @@ async fn run_tcp(
             saved_target_id: None,
         })
         .await?;
+    spinner.finish_and_clear();
 
     print_tunnel_started(&daemon, &snap, false, args.detach, json_out).await?;
     if !args.detach {
@@ -879,6 +1028,7 @@ async fn run_up(
             file_path: Some(canonical_file),
             edge_url: None,
             no_inbox_replay: args.no_inbox_replay,
+            proxy_override: args.proxy.to_override()?,
         })
         .await?;
 
@@ -910,33 +1060,247 @@ async fn print_tunnel_started(
         return Ok(());
     }
 
-    println!("Tunnel started ({}, profile: {}):", snap.id, snap.profile);
-    for url in &snap.public_urls {
-        println!("  Forwarding  {url}  ->  {}", snap.local_target);
-    }
-    if let Some(ref insp) = inspector_url {
-        println!("  Inspector   {insp}");
-    }
+    ui::print_tunnel_card(snap, inspector_url.as_deref(), detached);
     if show_qr
         && let Some(url) = snap.public_urls.first()
         && let Ok(qr) = render_qr_terminal(url)
     {
         println!("\n{qr}");
     }
-    if detached {
+    Ok(())
+}
+
+async fn resolve_active_tunnel(
+    daemon: &DaemonClient,
+    target: Option<String>,
+    json_out: bool,
+    cmd_name: &str,
+) -> Result<ManagedTunnelSnapshot, String> {
+    let tunnels = daemon.tunnels_list().await?;
+    if tunnels.is_empty() {
+        return Err("no active tunnels — start one with `telpora share <target>`".to_owned());
+    }
+
+    match target {
+        Some(raw_query) => {
+            let q = raw_query.trim().to_ascii_lowercase();
+            tunnels
+                .into_iter()
+                .find(|t| {
+                    t.id.eq_ignore_ascii_case(&q)
+                        || t.name.eq_ignore_ascii_case(&q)
+                        || t.scope_key.eq_ignore_ascii_case(&q)
+                        || t.public_urls
+                            .iter()
+                            .any(|u| u.to_ascii_lowercase().contains(&q))
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "no active tunnel matched '{raw_query}' (run `telpora ls` to list active tunnels)"
+                    )
+                })
+        }
+        None if tunnels.len() == 1 => Ok(tunnels.into_iter().next().unwrap()),
+        None => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&tunnels).map_err(|e| e.to_string())?
+                );
+            } else {
+                let mut table =
+                    ui::Table::new(&["ID", "Profile", "Kind", "Status", "Target", "Public URL(s)"]);
+                for t in &tunnels {
+                    let urls = if t.public_urls.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        t.public_urls
+                            .iter()
+                            .map(|u| ui::link(u))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    table.add_row(vec![
+                        t.id.clone(),
+                        t.profile.clone(),
+                        t.kind.clone(),
+                        ui::status_badge(&t.status),
+                        t.local_target.clone(),
+                        urls,
+                    ]);
+                }
+                table.print();
+            }
+            Err(format!(
+                "multiple active tunnels — pass a target: `telpora {cmd_name} <id|name|url>`"
+            ))
+        }
+    }
+}
+
+async fn run_attach(
+    target: Option<String>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let Some(daemon) = DaemonClient::try_connect_in(config_dir).await? else {
+        return Err("telporad is not running — no active tunnels to attach to".to_owned());
+    };
+    let snap = resolve_active_tunnel(&daemon, target, json_out, "attach").await?;
+
+    let inspector_url = daemon.health().await.ok().and_then(|h| h.inspector_url);
+    if json_out {
         println!(
-            "Running in background via telporad. Run `telpora stop {}` to close.",
-            snap.id
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "tunnel": snap,
+                "inspector_url": inspector_url,
+                "attached": true,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    ui::print_tunnel_card_attached(&snap, inspector_url.as_deref());
+    stream_tunnel_events(&daemon, &snap, false).await;
+    Ok(())
+}
+
+async fn run_open(target: Option<String>, config_dir: &Path, json_out: bool) -> Result<(), String> {
+    let Some(daemon) = DaemonClient::try_connect_in(config_dir).await? else {
+        return Err("telporad is not running — no active tunnels to open".to_owned());
+    };
+    let snap = resolve_active_tunnel(&daemon, target, json_out, "open").await?;
+    let url = snap
+        .public_urls
+        .first()
+        .ok_or_else(|| format!("tunnel '{}' has no public URL", snap.id))?;
+
+    ui::open_in_browser(url);
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "id": snap.id,
+                "url": url,
+                "opened": true,
+            }))
+            .map_err(|e| e.to_string())?
         );
     } else {
-        println!("Streaming live traffic (Ctrl+C to stop this tunnel)...");
+        ui::success(&format!("Opened {}", ui::link(url)));
+    }
+    Ok(())
+}
+
+async fn run_url(target: Option<String>, config_dir: &Path, json_out: bool) -> Result<(), String> {
+    let Some(daemon) = DaemonClient::try_connect_in(config_dir).await? else {
+        return Err("telporad is not running — no active tunnels".to_owned());
+    };
+    let snap = resolve_active_tunnel(&daemon, target, json_out, "url").await?;
+    let url = snap
+        .public_urls
+        .first()
+        .ok_or_else(|| format!("tunnel '{}' has no public URL", snap.id))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "id": snap.id,
+                "url": url,
+                "urls": snap.public_urls,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{url}");
+    }
+    Ok(())
+}
+
+async fn run_replay(
+    entry_id: Option<String>,
+    last_5xx: bool,
+    target_override: Option<String>,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let Some(daemon) = DaemonClient::try_connect_in(config_dir).await? else {
+        return Err("telporad is not running — no captured traffic to replay".to_owned());
+    };
+
+    let resolved_id = match entry_id {
+        Some(raw) => raw
+            .trim()
+            .parse::<uuid::Uuid>()
+            .map_err(|_| format!("invalid entry UUID '{raw}'"))?,
+        None => {
+            let entries = daemon
+                .inspector_list(&telpora_client::inspector::EntryFilter {
+                    limit: Some(50),
+                    ..Default::default()
+                })
+                .await?;
+            let matched = if last_5xx {
+                entries.into_iter().find(|e| e.status >= 500)
+            } else {
+                entries.into_iter().next()
+            };
+            matched.map(|e| e.id).ok_or_else(|| {
+                if last_5xx {
+                    "no 5xx requests found in recent Inspector history".to_owned()
+                } else {
+                    "no captured requests found in Inspector history".to_owned()
+                }
+            })?
+        }
+    };
+
+    let spinner = ui::Spinner::start("Replaying request...", json_out);
+    let replayed = daemon
+        .inspector_replay(resolved_id, target_override.as_deref())
+        .await?;
+    spinner.finish_and_clear();
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&replayed).map_err(|e| e.to_string())?
+        );
+    } else {
+        ui::success(&format!(
+            "Replayed {} {} (entry {})",
+            replayed.method, replayed.path, resolved_id
+        ));
+        let provider = replayed
+            .decoded_webhook
+            .as_ref()
+            .map(|w| w.provider.as_str());
+        ui::print_request_line(
+            replayed.status,
+            &replayed.method,
+            &replayed.path,
+            replayed.duration_ms,
+            provider,
+        );
     }
     Ok(())
 }
 
 async fn stream_foreground_tunnel(daemon: &DaemonClient, snap: &ManagedTunnelSnapshot) {
+    stream_tunnel_events(daemon, snap, true).await;
+}
+
+async fn stream_tunnel_events(
+    daemon: &DaemonClient,
+    snap: &ManagedTunnelSnapshot,
+    stop_on_ctrl_c: bool,
+) {
     let scope = snap.scope_key.clone();
     let tunnel_id = snap.id.clone();
+    let mut stopped_externally = false;
 
     if let Ok(mut rx) = daemon.subscribe_events().await {
         loop {
@@ -944,20 +1308,69 @@ async fn stream_foreground_tunnel(daemon: &DaemonClient, snap: &ManagedTunnelSna
                 () = telpora_client::shutdown_signal() => break,
                 maybe_evt = rx.recv() => {
                     let Some(evt) = maybe_evt else {
+                        println!();
+                        ui::warn("Lost connection to telporad.");
+                        stopped_externally = true;
                         break;
                     };
-                    if let DaemonEvent::Inspector(InspectorEvent::EntryRecorded { entry }) = evt
-                        && (entry.effective_scope() == scope || entry.route_id == tunnel_id)
-                    {
-                        let provider = entry
-                            .decoded_webhook
-                            .as_ref()
-                            .map(|w| format!(" [{}]", w.provider))
-                            .unwrap_or_default();
-                        println!(
-                            "  {:>3}  {:<6} {}  ({}ms){}",
-                            entry.status, entry.method, entry.path, entry.duration_ms, provider
-                        );
+                    match evt {
+                        DaemonEvent::Inspector(InspectorEvent::EntryRecorded { entry })
+                            if entry.effective_scope() == scope || entry.route_id == tunnel_id =>
+                        {
+                            let provider = entry
+                                .decoded_webhook
+                                .as_ref()
+                                .map(|w| w.provider.as_str());
+                            ui::print_request_line(
+                                entry.status,
+                                &entry.method,
+                                &entry.path,
+                                entry.duration_ms,
+                                provider,
+                            );
+                        }
+                        DaemonEvent::Tunnel(TunnelManagerEvent::ProxyWarning(w))
+                            if w.tunnel_id == tunnel_id || w.tunnel_id.starts_with("stack:") =>
+                        {
+                            ui::print_proxy_warning(
+                                &w.title,
+                                &w.sample_url,
+                                &w.file_hint,
+                                &w.fix_snippet,
+                                &w.dismiss_key,
+                            );
+                        }
+                        DaemonEvent::Tunnel(TunnelManagerEvent::Disconnected { id, reason, .. })
+                            if id == tunnel_id =>
+                        {
+                            println!();
+                            ui::info(&format!("Tunnel {tunnel_id} disconnected ({reason})."));
+                            stopped_externally = true;
+                            break;
+                        }
+                        DaemonEvent::Tunnel(TunnelManagerEvent::Error { id, message, .. })
+                            if id == tunnel_id =>
+                        {
+                            println!();
+                            ui::error(&format!("Tunnel {tunnel_id} closed with error: {message}"));
+                            stopped_externally = true;
+                            break;
+                        }
+                        DaemonEvent::Tunnel(TunnelManagerEvent::Updated { tunnels })
+                            if !tunnels.iter().any(|t| t.id == tunnel_id) =>
+                        {
+                            println!();
+                            ui::info(&format!("Tunnel {tunnel_id} stopped."));
+                            stopped_externally = true;
+                            break;
+                        }
+                        DaemonEvent::Shutdown => {
+                            println!();
+                            ui::warn("Telpora daemon stopped.");
+                            stopped_externally = true;
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -966,8 +1379,18 @@ async fn stream_foreground_tunnel(daemon: &DaemonClient, snap: &ManagedTunnelSna
         telpora_client::shutdown_signal().await;
     }
 
-    let _ = daemon.tunnels_stop(&tunnel_id).await;
-    println!("\nStopped tunnel {tunnel_id}.");
+    if !stopped_externally {
+        if stop_on_ctrl_c {
+            let _ = daemon.tunnels_stop(&tunnel_id).await;
+            println!();
+            ui::success(&format!("Stopped tunnel {tunnel_id}."));
+        } else {
+            println!();
+            ui::info(&format!(
+                "Detached from tunnel {tunnel_id} (still running in background)."
+            ));
+        }
+    }
 }
 
 async fn resolve_fresh_interactive_token(
@@ -1020,6 +1443,11 @@ async fn run_standalone_http(
     };
 
     let host_mode = HostHeaderMode::parse(args.host_header.as_deref());
+    let explicit_host_header = args
+        .host_header
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let proxy_cfg = ProxyConfig::default().apply_override(&args.proxy.to_override()?);
     let req_headers: Vec<(String, String)> = args
         .request_headers
         .iter()
@@ -1030,13 +1458,23 @@ async fn run_standalone_http(
         .iter()
         .map(|h| telpora_client::tunnel::forwarder::parse_header_pair(h))
         .collect::<Result<Vec<_>, _>>()?;
-    let local_target = std::sync::Arc::new(LocalTarget::parse_with_options(
+    let mut parsed_local = LocalTarget::parse_with_proxy(
         &effective_target,
         host_mode.clone(),
+        explicit_host_header,
         req_headers,
         resp_headers,
         args.prevent_cors,
-    )?);
+        proxy_cfg.clone(),
+    )?;
+    parsed_local.probe_local_https_if_auto().await;
+    if parsed_local.local_https_detected {
+        println!("Sharing {} (local HTTPS detected)", parsed_local.base_url());
+    }
+    if let Some(ref fallback) = parsed_local.local_https_fallback_reason {
+        eprintln!("Warning: {fallback}");
+    }
+    let local_target = std::sync::Arc::new(parsed_local);
     let local_display = local_target.base_url();
     let target_addr = local_target.connect_addr();
 
@@ -1081,6 +1519,11 @@ async fn run_standalone_http(
             scope_key: "http_0".to_owned(),
             default_target: std::sync::Arc::clone(&local_target),
             path_routes,
+            tunnel_id: "http_0".to_owned(),
+            cwd: std::env::current_dir()
+                .ok()
+                .map(|d| d.display().to_string()),
+            warning_sink: None,
         },
     );
     let handle = telpora_client::tunnel::connect_with_routing(
@@ -1133,18 +1576,30 @@ async fn run_standalone_http(
     loop {
         tokio::select! {
             () = telpora_client::shutdown_signal() => break,
-            Ok(ev) = events.recv() => {
-                if let TunnelEvent::Connected(grant) = ev {
-                    for route in &grant.routes {
-                        if let Some(ref host) = route.host {
-                            let url = format!("https://{host}");
-                            println!("Forwarding  {url}  ->  {local_display}");
-                            if args.qr && !printed_qr && let Ok(qr) = render_qr_terminal(&url) {
-                                printed_qr = true;
-                                println!("\n{qr}");
+            ev = events.recv() => {
+                match ev {
+                    Ok(TunnelEvent::Connected(grant)) => {
+                        for route in &grant.routes {
+                            if let Some(ref host) = route.host {
+                                let url = format!("https://{host}");
+                                println!("Forwarding  {url}  ->  {local_display}");
+                                if args.qr && !printed_qr && let Ok(qr) = render_qr_terminal(&url) {
+                                    printed_qr = true;
+                                    println!("\n{qr}");
+                                }
                             }
                         }
                     }
+                    Ok(TunnelEvent::Shutdown(reason)) => {
+                        println!("\nTunnel disconnected ({reason}).");
+                        break;
+                    }
+                    Ok(TunnelEvent::Rejected(rej)) => {
+                        eprintln!("\nTunnel rejected ({:?}): {}", rej.code, rej.message);
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 }
             }
         }
@@ -1229,16 +1684,28 @@ async fn run_standalone_tcp(
     loop {
         tokio::select! {
             () = telpora_client::shutdown_signal() => break,
-            Ok(ev) = events.recv() => {
-                if let TunnelEvent::Connected(grant) = ev {
-                    for route in &grant.routes {
-                        if let Some(port) = route.port {
-                            println!(
-                                "Forwarding  tcp://{}:{port}  ->  {target_addr}",
-                                route.host.as_deref().unwrap_or(&edge_host)
-                            );
+            ev = events.recv() => {
+                match ev {
+                    Ok(TunnelEvent::Connected(grant)) => {
+                        for route in &grant.routes {
+                            if let Some(port) = route.port {
+                                println!(
+                                    "Forwarding  tcp://{}:{port}  ->  {target_addr}",
+                                    route.host.as_deref().unwrap_or(&edge_host)
+                                );
+                            }
                         }
                     }
+                    Ok(TunnelEvent::Shutdown(reason)) => {
+                        println!("\nTunnel disconnected ({reason}).");
+                        break;
+                    }
+                    Ok(TunnelEvent::Rejected(rej)) => {
+                        eprintln!("\nTunnel rejected ({:?}): {}", rej.code, rej.message);
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 }
             }
         }
@@ -1621,6 +2088,7 @@ async fn run_status(
     config_dir: &Path,
     json_out: bool,
 ) -> Result<(), String> {
+    let svc = telpora_client::daemon::service::service_status().ok();
     let daemon_health = match DaemonClient::try_connect_in(config_dir).await? {
         Some(client) => client.health().await.ok(),
         None => None,
@@ -1654,7 +2122,9 @@ async fn run_status(
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
+                "running": daemon_health.is_some(),
                 "daemon": daemon_health,
+                "service": svc,
                 "profile": profile,
                 "capabilities": caps,
                 "whoami": whoami,
@@ -1664,40 +2134,99 @@ async fn run_status(
         return Ok(());
     }
 
+    println!("{}", ui::brand_header("status"));
     match daemon_health {
-        Some(h) => println!(
-            "Daemon:      running (pid {}, {} active tunnel(s), inspector: {})",
-            h.pid,
-            h.active_tunnels,
-            h.inspector_url.as_deref().unwrap_or("disabled")
-        ),
-        None => println!("Daemon:      stopped (run `telpora daemon start`)"),
+        Some(h) => {
+            println!(
+                "{}",
+                ui::kv(
+                    "Daemon",
+                    &format!(
+                        "{} (pid {}, uptime {}s)",
+                        ui::status_badge("running"),
+                        h.pid,
+                        h.uptime_secs
+                    )
+                )
+            );
+            println!(
+                "{}",
+                ui::kv(
+                    "Tunnels",
+                    &format!("{} active / {} total", h.active_tunnels, h.total_tunnels)
+                )
+            );
+            let insp = h
+                .inspector_url
+                .as_deref()
+                .map(ui::link)
+                .unwrap_or_else(|| "disabled".to_owned());
+            println!("{}", ui::kv("Inspector", &insp));
+            println!("{}", ui::kv("Log file", &h.log_path));
+        }
+        None => {
+            println!(
+                "{}",
+                ui::kv(
+                    "Daemon",
+                    &format!(
+                        "{} (run `telpora daemon start`)",
+                        ui::status_badge("stopped")
+                    )
+                )
+            );
+        }
+    }
+
+    if let Some(s) = svc {
+        println!(
+            "{}",
+            ui::kv(
+                "OS service",
+                &format!(
+                    "{} ({})",
+                    if s.installed {
+                        "installed"
+                    } else {
+                        "not installed"
+                    },
+                    s.platform
+                )
+            )
+        );
     }
 
     if let Some(p) = profile {
-        println!("Profile:     {} ({:?})", p.name, p.edition);
-        println!("Server:      {}", p.server_url);
+        println!(
+            "{}",
+            ui::kv("Profile", &format!("{} ({:?})", p.name, p.edition))
+        );
+        println!("{}", ui::kv("Server", &ui::link(&p.server_url)));
         if let Some(c) = caps {
             println!(
-                "Protocol:    v{} (reachable, min CLI {})",
-                c.protocol_version, c.min_cli_version
+                "{}",
+                ui::kv(
+                    "Protocol",
+                    &format!(
+                        "v{} (reachable, min CLI {})",
+                        c.protocol_version, c.min_cli_version
+                    )
+                )
             );
         } else {
-            println!("Server:      unreachable");
+            println!("{}", ui::kv("Reachable", &ui::status_badge("offline")));
         }
         if let Some(w) = whoami {
-            println!(
-                "Identity:    {}",
-                if !w.email.is_empty() {
-                    w.email
-                } else {
-                    w.workspace_slug
-                        .unwrap_or_else(|| format!("{:?}", w.token_prefix))
-                }
-            );
+            let ident = if !w.email.is_empty() {
+                w.email
+            } else {
+                w.workspace_slug
+                    .unwrap_or_else(|| format!("{:?}", w.token_prefix))
+            };
+            println!("{}", ui::kv("Identity", &ident));
         }
     } else {
-        println!("Profile:     (none configured)");
+        println!("{}", ui::kv("Profile", "(none — run `telpora auth login`)"));
     }
     Ok(())
 }
@@ -2100,12 +2629,16 @@ async fn run_target_action(
     }
 }
 
-fn run_config_action(
+async fn run_config_action(
     action: ConfigAction,
+    profile_override: Option<&str>,
     config_dir: &Path,
     json_out: bool,
 ) -> Result<(), String> {
     match action {
+        ConfigAction::Regions => run_regions(profile_override, config_dir, json_out).await,
+        ConfigAction::Decoder { action } => run_decoders_action(action, config_dir, json_out).await,
+        ConfigAction::Warning { action } => run_warning_action(action, config_dir, json_out).await,
         ConfigAction::Path => {
             let paths = json!({
                 "config_dir": config_dir.display().to_string(),
@@ -2217,6 +2750,59 @@ fn run_config_action(
             }
         }
     }
+}
+
+async fn run_warning_action(
+    action: WarningAction,
+    config_dir: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let daemon = DaemonClient::ensure_running_in(config_dir, None).await?;
+    match action {
+        WarningAction::List => {
+            let keys = daemon.list_dismissed_warnings().await?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "dismissed": keys }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else if keys.is_empty() {
+                println!("No dismissed proxy warnings.");
+            } else {
+                for key in keys {
+                    println!("  {key}");
+                }
+            }
+        }
+        WarningAction::Dismiss { key } => {
+            daemon.dismiss_warning(&key).await?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "dismissed": key }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Dismissed warning '{key}'. It will not be shown again.");
+            }
+        }
+        WarningAction::Reset { key } => {
+            daemon.reset_dismissed_warnings(key.as_deref()).await?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "reset": key }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else if let Some(k) = key {
+                println!("Reset dismissed warning '{k}'.");
+            } else {
+                println!("Reset all dismissed proxy warnings.");
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn run_update(check_only: bool, json_out: bool) -> Result<(), String> {
