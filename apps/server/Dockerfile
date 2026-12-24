@@ -53,8 +53,8 @@ LABEL org.opencontainers.image.title="Telpora Server" \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata libcap2-bin \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 10001 telpora \
-    && useradd --system --uid 10001 --gid telpora --home-dir /data --shell /usr/sbin/nologin telpora \
+    && groupadd --gid 10001 telpora \
+    && useradd --no-create-home --no-log-init --uid 10001 --gid telpora --home-dir /data --shell /usr/sbin/nologin telpora \
     && mkdir -p /data \
     && chown -R telpora:telpora /data
 

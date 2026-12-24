@@ -15,8 +15,8 @@ use ipnet::IpNet;
 use rustls::ServerConfig;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls_acme::AcmeConfig;
 use rustls_acme::caches::DirCache;
+use rustls_acme::{AcmeConfig, UseChallenge};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -226,16 +226,19 @@ pub fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Certified
     Ok(CertifiedKey::new(certs, signing_key))
 }
 
-/// Builds the `rustls-acme` state for `tls_mode = "auto"` (supports both HTTP-01 & TLS-ALPN-01).
+/// Builds the `rustls-acme` state for `tls_mode = "auto"`.
+/// Uses `UseChallenge::Http01` when port 80 is bound, falling back to `UseChallenge::TlsAlpn01`.
 pub fn build_acme_state(
     config: &Config,
     domains: Vec<String>,
+    challenge_type: UseChallenge,
 ) -> Result<rustls_acme::AcmeState<std::io::Error, std::io::Error>, Error> {
     let cache_dir = config.acme_cache_dir();
     std::fs::create_dir_all(&cache_dir)?;
 
     let mut acme = AcmeConfig::new(domains)
         .cache(DirCache::new(cache_dir))
+        .challenge_type(challenge_type)
         .directory_lets_encrypt(config.acme_production);
 
     if let Some(email) = &config.acme_email {

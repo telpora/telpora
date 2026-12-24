@@ -21,12 +21,12 @@ use crate::detect::site::{
     scan_parked_subdirs, site_name_from_domain,
 };
 
-fn flock_config_paths(home: &Path) -> Vec<PathBuf> {
+fn flock_config_paths(_home: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        paths.push(home.join("Library/Application Support/Flock/config.json"));
-        paths.push(home.join(".config/flock/config.json"));
+        paths.push(_home.join("Library/Application Support/Flock/config.json"));
+        paths.push(_home.join(".config/flock/config.json"));
     }
     #[cfg(target_os = "windows")]
     {
@@ -39,11 +39,11 @@ fn flock_config_paths(home: &Path) -> Vec<PathBuf> {
         let data = std::env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share"));
+            .unwrap_or_else(|| _home.join(".local/share"));
         let cfg = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
+            .unwrap_or_else(|| _home.join(".config"));
         paths.push(data.join("flock/config.json"));
         paths.push(cfg.join("flock/config.json"));
     }

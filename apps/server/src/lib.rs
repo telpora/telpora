@@ -18,14 +18,16 @@ use axum::Json;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use futures_util::StreamExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
 use hyper_util::service::TowerToHyperService;
+use rustls_acme::UseChallenge;
 use serde::Serialize;
 use telpora_edge::{DefaultFallback, DefaultTcpGuard, Memory, Pool, Proxy, Tcp};
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use tokio_util::sync::CancellationToken;
 use tower::Service;
 use tracing::{error, info, warn};
@@ -294,8 +296,35 @@ impl App {
                     }
                 }
 
-                let mut state = build_acme_state(&self.config, domains)?;
-                let tls_cfg = state.default_rustls_config();
+                // Bind HTTP-01 listener on port 80 first so challenge selection reflects reality:
+                // HTTP-01 is primary when port 80 is bound; TLS-ALPN-01 is fallback otherwise.
+                let http_listener = match self.config.http_bind {
+                    Some(http_addr) => match TcpListener::bind(http_addr).await {
+                        Ok(l) => Some((http_addr, l)),
+                        Err(err) => {
+                            warn!(addr = %http_addr, error = %err, "failed to bind HTTP-01 listener (falling back to TLS-ALPN-01)");
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let challenge_type = if http_listener.is_some() {
+                    UseChallenge::Http01
+                } else {
+                    UseChallenge::TlsAlpn01
+                };
+                let challenge_label = match challenge_type {
+                    UseChallenge::Http01 => "http-01",
+                    UseChallenge::TlsAlpn01 => "tls-alpn-01",
+                };
+
+                let mut state = build_acme_state(&self.config, domains, challenge_type)?;
+                let default_tls_cfg = {
+                    let mut cfg = (*state.default_rustls_config()).clone();
+                    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                    Arc::new(cfg)
+                };
+                let challenge_tls_cfg = state.challenge_rustls_config();
                 let http01_service = state.http01_challenge_tower_service();
 
                 // Drive ACME certificate renewals in the background.
@@ -315,36 +344,100 @@ impl App {
                     }
                 });
 
-                // Optional HTTP-01 challenge listener on port 80.
-                if let Some(http_addr) = self.config.http_bind {
-                    match TcpListener::bind(http_addr).await {
-                        Ok(http_listener) => {
-                            let child = shutdown.child_token();
-                            let challenge_router = Router::new().fallback_service(http01_service);
-                            info!(addr = %http_addr, "listening for ACME HTTP-01 challenges");
-                            tokio::spawn(async move {
-                                let _ = axum::serve(http_listener, challenge_router)
-                                    .with_graceful_shutdown(async move {
-                                        child.cancelled().await;
-                                    })
-                                    .await;
-                            });
-                        }
-                        Err(err) => {
-                            warn!(addr = %http_addr, error = %err, "failed to bind HTTP-01 listener (falling back to TLS-ALPN-01 only)");
-                        }
-                    }
+                // Serve /healthz directly (no HTTPS redirect) and ACME HTTP-01 challenges on port 80.
+                if let Some((http_addr, http_listener)) = http_listener {
+                    let child = shutdown.child_token();
+                    let challenge_router = Router::new()
+                        .route("/healthz", get(api::healthz))
+                        .fallback_service(http01_service);
+                    info!(addr = %http_addr, "listening for ACME HTTP-01 challenges and /healthz");
+                    tokio::spawn(async move {
+                        let _ = axum::serve(http_listener, challenge_router)
+                            .with_graceful_shutdown(async move {
+                                child.cancelled().await;
+                            })
+                            .await;
+                    });
                 }
 
                 let listener = TcpListener::bind(self.config.bind).await?;
-                info!(addr = %listener.local_addr()?, mode = "auto", "telpora-server listening (ACME TLS)");
-                serve_tls(
+                info!(
+                    addr = %listener.local_addr()?,
+                    mode = "auto",
+                    challenge = challenge_label,
+                    "telpora-server listening (ACME TLS)"
+                );
+                serve_acme_tls(
                     listener,
-                    TlsAcceptor::from(tls_cfg),
+                    default_tls_cfg,
+                    challenge_tls_cfg,
                     self.router(),
                     shutdown,
                 )
                 .await
+            }
+        }
+    }
+}
+
+/// Serves an Axum [`Router`] over ACME TLS, routing `acme-tls/1` ClientHellos to
+/// `challenge_tls_cfg` so TLS-ALPN-01 works when port 80 is unavailable (RFC 8737).
+async fn serve_acme_tls(
+    listener: TcpListener,
+    default_tls_cfg: Arc<rustls::ServerConfig>,
+    challenge_tls_cfg: Arc<rustls::ServerConfig>,
+    router: Router,
+    shutdown: CancellationToken,
+) -> Result<(), Error> {
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            accepted = listener.accept() => {
+                let (tcp_stream, peer) = accepted?;
+                let default_tls_cfg = Arc::clone(&default_tls_cfg);
+                let challenge_tls_cfg = Arc::clone(&challenge_tls_cfg);
+                let mut make_svc = router.clone().into_make_service_with_connect_info::<SocketAddr>();
+                tokio::spawn(async move {
+                    let handshake = match LazyConfigAcceptor::new(
+                        rustls::server::Acceptor::default(),
+                        tcp_stream,
+                    )
+                    .await
+                    {
+                        Ok(h) => h,
+                        Err(err) => {
+                            warn!(%peer, error = %err, "TLS handshake failed");
+                            return;
+                        }
+                    };
+                    if rustls_acme::is_tls_alpn_challenge(&handshake.client_hello()) {
+                        match handshake.into_stream(challenge_tls_cfg).await {
+                            Ok(_challenge_stream) => {
+                                // RFC 8737: close cleanly immediately after TLS-ALPN-01 validation handshake.
+                            }
+                            Err(err) => {
+                                warn!(%peer, error = %err, "ACME TLS-ALPN-01 handshake failed");
+                            }
+                        }
+                        return;
+                    }
+                    let tls_stream = match handshake.into_stream(default_tls_cfg).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(%peer, error = %err, "TLS handshake failed");
+                            return;
+                        }
+                    };
+                    let svc = make_svc.call(peer).await.unwrap_or_else(|e| match e {});
+                    let hyper_svc = TowerToHyperService::new(svc);
+                    let io = TokioIo::new(tls_stream);
+                    if let Err(err) = HyperAutoBuilder::new(TokioExecutor::new())
+                        .serve_connection_with_upgrades(io, hyper_svc)
+                        .await
+                    {
+                        error!(%peer, error = %err, "TLS HTTP connection error");
+                    }
+                });
             }
         }
     }

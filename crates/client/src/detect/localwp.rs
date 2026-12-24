@@ -15,12 +15,12 @@ use crate::detect::site::{
     qualify_domain, read_config_bounded, site_name_from_domain,
 };
 
-fn localwp_dirs(home: &Path) -> Vec<PathBuf> {
+fn localwp_dirs(_home: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        dirs.push(home.join("Library/Application Support/Local"));
-        dirs.push(home.join("Library/Application Support/Local by Flywheel"));
+        dirs.push(_home.join("Library/Application Support/Local"));
+        dirs.push(_home.join("Library/Application Support/Local by Flywheel"));
     }
     #[cfg(target_os = "windows")]
     {
@@ -35,7 +35,7 @@ fn localwp_dirs(home: &Path) -> Vec<PathBuf> {
         let cfg = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
+            .unwrap_or_else(|| _home.join(".config"));
         dirs.push(cfg.join("Local"));
         dirs.push(cfg.join("Local by Flywheel"));
     }

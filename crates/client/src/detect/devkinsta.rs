@@ -16,10 +16,10 @@ use crate::detect::site::{
     read_config_bounded, sanitize_host_for_cert, site_name_from_domain,
 };
 
-fn devkinsta_config_path(home: &Path) -> Option<PathBuf> {
+fn devkinsta_config_path(_home: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        Some(home.join("Library/Application Support/DevKinsta/config.json"))
+        Some(_home.join("Library/Application Support/DevKinsta/config.json"))
     }
     #[cfg(target_os = "windows")]
     {
@@ -31,7 +31,7 @@ fn devkinsta_config_path(home: &Path) -> Option<PathBuf> {
         let cfg = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
+            .unwrap_or_else(|| _home.join(".config"));
         Some(cfg.join("DevKinsta/config.json"))
     }
 }

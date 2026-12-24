@@ -1075,10 +1075,10 @@ impl ReadOrClone for tokio::sync::RwLock<DaemonConn> {
         if let Ok(g) = self.try_read() {
             return g.clone();
         }
-        let endpoint = if let Some(ref sock) = fallback.socket_path {
+        let endpoint = if let Some(ref _sock) = fallback.socket_path {
             #[cfg(unix)]
             {
-                Endpoint::Unix(PathBuf::from(sock))
+                Endpoint::Unix(PathBuf::from(_sock))
             }
             #[cfg(not(unix))]
             {
