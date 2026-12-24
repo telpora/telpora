@@ -530,7 +530,13 @@ async fn proxy_forwards_forwarded_headers_rewrites_local_redirects_cookies_and_w
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while handle.current_grant().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for tunnel grant");
 
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -800,7 +806,13 @@ async fn advanced_breakpoints_response_gzip_stepthrough_oneshot_timeout_binary_a
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while handle.current_grant().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for tunnel grant");
 
     let http = reqwest::Client::new();
     let mut evt_rx = inspector.subscribe_events();

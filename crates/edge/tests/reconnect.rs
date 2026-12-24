@@ -74,12 +74,13 @@ async fn grace_hold_preserves_route_during_disconnect_and_resumes_on_valid_token
 
     // 2. Drop client abruptly -> session enters GraceHold (not immediately released).
     cancel1.cancel();
-    for _ in 0..40 {
-        if pool.is_http_grace_hold("resume.example.test").await {
-            break;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !pool.is_http_grace_hold("resume.example.test").await {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    })
+    .await
+    .expect("session did not enter GraceHold in time");
     assert!(pool.is_http_grace_hold("resume.example.test").await);
 
     let lock = pool
@@ -196,12 +197,13 @@ async fn grace_hold_expiry_releases_route_and_reports_close() {
     cancel.cancel();
 
     // Wait for 1s grace hold to expire and trigger close report.
-    for _ in 0..80 {
-        if !client.closed_reports.lock().await.is_empty() {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client.closed_reports.lock().await.is_empty() {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    })
+    .await
+    .expect("grace hold did not expire in time");
 
     let reports = client.closed_reports.lock().await;
     assert_eq!(reports.len(), 1);
@@ -268,12 +270,13 @@ async fn post_h32_max_session_seconds_expiry_skips_grace_hold_and_rejects_reconn
     .unwrap();
 
     // Wait slightly over 1s for max_session_seconds to fire; it must skip 15s grace-hold immediately.
-    for _ in 0..80 {
-        if !client.closed_reports.lock().await.is_empty() {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client.closed_reports.lock().await.is_empty() {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    })
+    .await
+    .expect("max_session_seconds expiry did not fire in time");
 
     assert_eq!(client.closed_reports.lock().await.len(), 1);
     assert!(

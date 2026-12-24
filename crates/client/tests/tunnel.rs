@@ -324,8 +324,11 @@ async fn force_disconnect_delivers_shutdown_reason_and_never_auto_reconnects() {
 
     assert_eq!(shutdown_reason, "admin_force_disconnect");
 
-    // Wait well past several reconnect backoffs to confirm zero auto-reconnect attempts.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Ensure zero auto-reconnect attempts occur past several reconnect backoffs (fail fast on any event).
+    let unexpected = tokio::time::timeout(Duration::from_millis(250), events.recv()).await;
+    if let Ok(Ok(TunnelEvent::Reconnecting { .. })) = unexpected {
+        panic!("client must NOT enter reconnect loop after force_disconnect");
+    }
     assert_eq!(
         auth_calls.load(Ordering::SeqCst),
         1,
