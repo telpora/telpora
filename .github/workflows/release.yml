@@ -396,7 +396,7 @@ jobs:
         run: |
           mkdir -p /tmp/digests
           touch "/tmp/digests/${DIGEST#sha256:}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: server-digest-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -443,7 +443,7 @@ jobs:
           IMG_DIGEST=$(docker buildx imagetools inspect "ghcr.io/telpora/server:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')
           mkdir -p /tmp/server-meta
           printf '%s\n' "$IMG_DIGEST" > /tmp/server-meta/digest.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: server-image-digest
           path: /tmp/server-meta/digest.txt
