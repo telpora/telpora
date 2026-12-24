@@ -712,8 +712,35 @@ pub async fn run_with_cli(cli: Cli) -> Result<(), String> {
             run_config_action(action, cli.profile.as_deref(), &config_dir, json_out).await
         }
         Command::Completion { shell } => {
+            use std::io::Write;
             let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "telpora", &mut io::stdout());
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut cmd, "telpora", &mut buf);
+            let mut out = String::from_utf8_lossy(&buf).into_owned();
+            match shell {
+                Shell::Bash => {
+                    out.push_str("complete -F _telpora -o bashdefault -o default tp\n");
+                }
+                Shell::Zsh => {
+                    if let Some(rest) = out.strip_prefix("#compdef telpora\n") {
+                        out = format!("#compdef telpora tp\n{rest}");
+                    }
+                    out.push_str("compdef _telpora tp\n");
+                }
+                Shell::Fish => {
+                    out.push_str("complete -c tp -w telpora\n");
+                }
+                Shell::PowerShell => {
+                    let mut tp_buf = Vec::new();
+                    clap_complete::generate(shell, &mut cmd, "tp", &mut tp_buf);
+                    out.push_str(&String::from_utf8_lossy(&tp_buf));
+                }
+                Shell::Elvish => {
+                    out.push_str("set edit:completion:arg-completer[tp] = $edit:completion:arg-completer[telpora]\n");
+                }
+                _ => {}
+            }
+            let _ = io::stdout().write_all(out.as_bytes());
             Ok(())
         }
         Command::Update { check } => run_update(check, json_out).await,

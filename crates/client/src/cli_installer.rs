@@ -288,6 +288,7 @@ pub fn install_cli_from_to_candidates(
 
         match install_single_link(bundled, dest) {
             Ok(()) => {
+                let _ = install_tp_alias(dest);
                 #[cfg(windows)]
                 if let Some(parent) = dest.parent() {
                     ensure_windows_user_path(parent)?;
@@ -333,6 +334,7 @@ pub fn uninstall_cli_from_candidates(
             {
                 fs::remove_file(dest)
                     .map_err(|e| format!("Failed removing {}: {e}", dest.display()))?;
+                let _ = uninstall_tp_alias(dest);
                 return Ok(Some(dest.clone()));
             }
         }
@@ -340,6 +342,7 @@ pub fn uninstall_cli_from_candidates(
         if is_managed_copy(dest) {
             fs::remove_file(dest)
                 .map_err(|e| format!("Failed removing {}: {e}", dest.display()))?;
+            let _ = uninstall_tp_alias(dest);
             if let Some(parent) = dest.parent() {
                 let _ = fs::remove_file(parent.join(MANAGED_MARKER_FILE));
             }
@@ -403,6 +406,84 @@ fn install_single_link(bundled: &Path, dest: &Path) -> Result<(), String> {
     {
         fs::copy(bundled, dest).map_err(|e| e.to_string())?;
         write_managed_marker(dest, dest);
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+const WINDOWS_TP_WRAPPER: &str = "@echo off\r\n\"%~dp0telpora.exe\" %*\r\n";
+
+fn install_tp_alias(dest: &Path) -> Result<(), String> {
+    let Some(parent) = dest.parent() else {
+        return Ok(());
+    };
+    let Some(dest_name) = dest.file_name() else {
+        return Ok(());
+    };
+
+    #[cfg(unix)]
+    {
+        let alias = parent.join("tp");
+        match fs::symlink_metadata(&alias) {
+            Ok(_) => {
+                if let Ok(target) = fs::read_link(&alias)
+                    && (target == Path::new(dest_name) || target == dest)
+                {
+                    let _ = fs::remove_file(&alias);
+                    std::os::unix::fs::symlink(dest_name, &alias).map_err(|e| e.to_string())?;
+                }
+                // Existing non-Telpora `tp` (file or unrelated symlink) is preserved untouched.
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::os::unix::fs::symlink(dest_name, &alias).map_err(|e| e.to_string())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = dest_name;
+        if parent.join("tp.exe").exists() {
+            return Ok(());
+        }
+        let alias = parent.join("tp.cmd");
+        if alias.exists() {
+            return Ok(());
+        }
+        fs::write(&alias, WINDOWS_TP_WRAPPER).map_err(|e| e.to_string())
+    }
+}
+
+fn uninstall_tp_alias(dest: &Path) -> Result<(), String> {
+    let Some(parent) = dest.parent() else {
+        return Ok(());
+    };
+    let Some(dest_name) = dest.file_name() else {
+        return Ok(());
+    };
+
+    #[cfg(unix)]
+    {
+        let alias = parent.join("tp");
+        if let Ok(target) = fs::read_link(&alias)
+            && (target == Path::new(dest_name) || target == dest)
+        {
+            fs::remove_file(&alias).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = dest_name;
+        let alias = parent.join("tp.cmd");
+        if let Ok(raw) = fs::read_to_string(&alias)
+            && raw == WINDOWS_TP_WRAPPER
+        {
+            fs::remove_file(&alias).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 }

@@ -42,7 +42,6 @@ tokio-rustls = "0.26.6"
 tokio-util = { version = "0.7.20", features = ["compat"] }
 toml = "1.2.3"
 tower = "0.5.3"
-tower-http = { version = "0.7.1", features = ["trace", "cors", "limit"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 uuid.workspace = true

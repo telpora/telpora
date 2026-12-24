@@ -616,11 +616,13 @@ jobs:
 
             def install
               bin.install "telpora"
+              bin.install_symlink "telpora" => "tp" unless (bin/"tp").exist?
               generate_completions_from_executable(bin/"telpora", "completion")
             end
 
             test do
               system "#{bin}/telpora", "--version"
+              system "#{bin}/tp", "--version" if (bin/"tp").exist?
             end
           end
           EOF

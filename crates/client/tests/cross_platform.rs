@@ -161,6 +161,37 @@ fn cli_installer_respects_standalone_and_homebrew_symlinks() {
     }
 }
 
+#[test]
+fn cli_installer_creates_tp_alias_conditionally_and_preserves_existing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bundled = tmp.path().join("bundled").join("telpora-bin");
+    std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+    std::fs::write(&bundled, b"telpora-v1").unwrap();
+
+    let bin_dir = tmp.path().join("bin");
+    let target = bin_dir.join("telpora");
+    let alias = if cfg!(unix) {
+        bin_dir.join("tp")
+    } else {
+        bin_dir.join("tp.cmd")
+    };
+
+    // 1. Fresh install creates `tp` alias alongside `telpora`, and uninstall removes it.
+    install_cli_from_to_candidates(&bundled, std::slice::from_ref(&target)).unwrap();
+    assert!(alias.symlink_metadata().is_ok());
+
+    uninstall_cli_from_candidates(&bundled, std::slice::from_ref(&target)).unwrap();
+    assert!(alias.symlink_metadata().is_err());
+
+    // 2. Existing non-Telpora `tp` must never be overwritten or removed.
+    std::fs::write(&alias, b"third-party-tp").unwrap();
+    install_cli_from_to_candidates(&bundled, std::slice::from_ref(&target)).unwrap();
+    assert_eq!(std::fs::read(&alias).unwrap(), b"third-party-tp");
+
+    uninstall_cli_from_candidates(&bundled, std::slice::from_ref(&target)).unwrap();
+    assert_eq!(std::fs::read(&alias).unwrap(), b"third-party-tp");
+}
+
 #[tokio::test]
 async fn static_server_blocks_encoded_and_backslash_traversal_and_resolves_percent_encoded_names() {
     let tmp = tempfile::tempdir().unwrap();
