@@ -118,6 +118,13 @@ const BUILD_VERSION: &str = match option_env!("TELPORA_BUILD_VERSION") {
     _ => env!("CARGO_PKG_VERSION"),
 };
 
+pub async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": BUILD_VERSION,
+    }))
+}
+
 pub async fn capabilities() -> Json<Capabilities> {
     Json(Capabilities {
         edition: Edition::Server,

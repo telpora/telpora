@@ -37,7 +37,8 @@ struct ReleasePayload {
 #[derive(Debug, Deserialize)]
 struct ReleaseAsset {
     name: String,
-    browser_download_url: String,
+    #[serde(alias = "browser_download_url")]
+    url: String,
 }
 
 /// Returns the expected release archive filename for the current OS and CPU architecture.
@@ -471,17 +472,17 @@ pub async fn check_for_update(current_version: &str) -> Result<UpdateCheckResult
         .assets
         .iter()
         .find(|a| a.name == asset_name)
-        .map(|a| a.browser_download_url.clone());
+        .map(|a| a.url.clone());
     let sha256sums_url = release
         .assets
         .iter()
         .find(|a| a.name == "SHA256SUMS.txt" || a.name == "SHA256SUMS")
-        .map(|a| a.browser_download_url.clone());
+        .map(|a| a.url.clone());
     let signature_url = release
         .assets
         .iter()
         .find(|a| a.name == "SHA256SUMS.txt.sig" || a.name == "SHA256SUMS.sig")
-        .map(|a| a.browser_download_url.clone());
+        .map(|a| a.url.clone());
 
     Ok(UpdateCheckResult {
         current_version: current_version.to_owned(),
@@ -540,7 +541,7 @@ pub async fn apply_update(
     let effective_pubkey = pubkey_hex
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| option_env!("TELPORA_UPDATE_PUBKEY").filter(|s| !s.trim().is_empty()));
+        .or_else(|| option_env!("TELPORA_SIGNING_PUBLIC_KEY").filter(|s| !s.trim().is_empty()));
 
     if let Some(pubkey) = effective_pubkey {
         let sig_url = check
@@ -566,7 +567,7 @@ pub async fn apply_update(
         // Explicitly opted into SHA-256-only update verification.
     } else {
         return Err(
-            "refusing unsigned self-update: no Ed25519 release public key configured (set TELPORA_UPDATE_PUBKEY or TELPORA_ALLOW_UNSIGNED_UPDATE=1)"
+            "refusing unsigned self-update: no Ed25519 release public key configured (set TELPORA_SIGNING_PUBLIC_KEY or TELPORA_ALLOW_UNSIGNED_UPDATE=1)"
                 .to_owned(),
         );
     }

@@ -52,6 +52,8 @@ pub fn build_router(state: ApiState, proxy: Proxy<Memory, Bridge, DefaultFallbac
     let proxy_router = proxy.clone().into_router();
 
     let server_api = Router::new()
+        // Lightweight unauthenticated liveness/readiness probe
+        .route("/healthz", get(api::healthz))
         // Public & CLI discovery
         .route("/api/v1/capabilities", get(api::capabilities))
         .route("/api/v1/whoami", get(api::whoami))

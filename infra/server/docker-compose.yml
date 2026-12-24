@@ -1,36 +1,30 @@
+# Telpora Personal Self-Hosted Server — Default Direct Mode (built-in ACME TLS)
+#
+# For reverse-proxy mode (Caddy/Traefik/Nginx), pass `--tls proxy` to the installer
+# or start the optional `proxy` profile with Caddyfile.
+
 services:
-  caddy:
-    image: caddy:2.11-alpine
+  server:
+    image: ${TELPORA_SERVER_IMAGE:-ghcr.io/telpora/server:latest}
+    container_name: telpora-server
     restart: unless-stopped
     ports:
       - "80:80"
       - "443:443"
-      - "443:443/udp"
     environment:
-      TELPORA_BASE_DOMAIN: ${TELPORA_BASE_DOMAIN:?Set TELPORA_BASE_DOMAIN (e.g. tunnel.example.com)}
-      ACME_EMAIL: ${ACME_EMAIL:-admin@example.com}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-
-  server:
-    image: ghcr.io/telpora/server:latest
-    restart: unless-stopped
-    depends_on:
-      - caddy
-    network_mode: "service:caddy"
-    environment:
-      TELPORA_TLS_MODE: proxy
-      TELPORA_BASE_DOMAIN: ${TELPORA_BASE_DOMAIN:?Set TELPORA_BASE_DOMAIN (e.g. tunnel.example.com)}
-      TELPORA_BIND: 127.0.0.1:8080
+      TELPORA_TLS_MODE: ${TELPORA_TLS_MODE:-auto}
+      TELPORA_BASE_DOMAIN: ${TELPORA_BASE_DOMAIN:?Set TELPORA_BASE_DOMAIN}
+      TELPORA_ACME_EMAIL: ${TELPORA_ACME_EMAIL:-}
+      TELPORA_ACME_PRODUCTION: ${TELPORA_ACME_PRODUCTION:-true}
       TELPORA_DATA_DIR: /data
-      TELPORA_PROXY_CIDRS: 127.0.0.1/32,::1/128
-      TELPORA_TOKEN_PEPPER: ${TELPORA_TOKEN_PEPPER:?Set TELPORA_TOKEN_PEPPER}
     volumes:
       - telpora_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/80 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
 volumes:
   telpora_data:
-  caddy_data:
-  caddy_config:

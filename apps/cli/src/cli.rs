@@ -2851,9 +2851,9 @@ async fn run_update(check_only: bool, json_out: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let pubkey = std::env::var("TELPORA_UPDATE_PUBKEY")
+    let pubkey = std::env::var("TELPORA_SIGNING_PUBLIC_KEY")
         .ok()
-        .or_else(|| option_env!("TELPORA_UPDATE_PUBKEY").map(str::to_owned));
+        .or_else(|| option_env!("TELPORA_SIGNING_PUBLIC_KEY").map(str::to_owned));
     let msg = apply_update(&check, pubkey.as_deref()).await?;
     if json_out {
         println!(
