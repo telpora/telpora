@@ -54,8 +54,146 @@ fn post_h8_release_workflow_injects_update_pubkey_and_signs_sha256sums() {
         "scripts/release/sign.py must use Python stdlib only"
     );
     assert!(
+        !sign_py.contains("_ed_mul") && !sign_py.contains("_ed_add"),
+        "scripts/release/sign.py must not contain hand-rolled curve math"
+    );
+    assert!(
+        sign_py.contains("pkeyutl") && sign_py.contains("-rawin"),
+        "scripts/release/sign.py must sign raw .sig via OpenSSL pkeyutl -rawin"
+    );
+    assert!(
         sign_py.contains("os.environ.get(\"TELPORA_SIGNING_PRIVATE_KEY\""),
         "scripts/release/sign.py must read private key from environment variable"
+    );
+}
+
+#[test]
+fn sign_py_raw_sig_verifies_with_ed25519_dalek_and_sshsig_with_stock_ssh_keygen() {
+    use std::process::Command;
+
+    let root = repo_root();
+    let sign_script = root.join("scripts/release/sign.py");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let key_path = tmp.path().join("rel_key");
+    let wrong_key_path = tmp.path().join("wrong_key");
+    let sums_path = tmp.path().join("SHA256SUMS.txt");
+    let signers_path = tmp.path().join("allowed_signers");
+    let sample =
+        b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  telpora.tar.gz\n";
+    std::fs::write(&sums_path, sample).expect("write SHA256SUMS.txt");
+
+    // 1. Fail closed on tag push with missing private key
+    let missing_key = Command::new("python3")
+        .arg(&sign_script)
+        .env_remove("TELPORA_SIGNING_PRIVATE_KEY")
+        .env("IS_TAG_PUSH", "true")
+        .env("SUMS_PATH", &sums_path)
+        .output()
+        .expect("run sign.py missing key");
+    assert!(
+        !missing_key.status.success(),
+        "sign.py must fail closed when IS_TAG_PUSH=true and private key is missing"
+    );
+
+    // 2. Generate throwaway Ed25519 keypairs via stock ssh-keygen
+    let gen_key = Command::new("/usr/bin/ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "release@telpora.com",
+            "-f",
+        ])
+        .arg(&key_path)
+        .status()
+        .expect("ssh-keygen");
+    assert!(gen_key.success());
+    let gen_wrong = Command::new("/usr/bin/ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "release@telpora.com",
+            "-f",
+        ])
+        .arg(&wrong_key_path)
+        .status()
+        .expect("ssh-keygen wrong");
+    assert!(gen_wrong.success());
+
+    let priv_pem = std::fs::read_to_string(&key_path).expect("read priv");
+    let pub_ssh = std::fs::read_to_string(key_path.with_extension("pub")).expect("read pub");
+    let wrong_pub_ssh =
+        std::fs::read_to_string(wrong_key_path.with_extension("pub")).expect("read wrong pub");
+
+    // 3. Fail closed on mismatched public key
+    let mismatch = Command::new("python3")
+        .arg(&sign_script)
+        .env("TELPORA_SIGNING_PRIVATE_KEY", &priv_pem)
+        .env("TELPORA_SIGNING_PUBLIC_KEY", &wrong_pub_ssh)
+        .env("IS_TAG_PUSH", "true")
+        .env("SUMS_PATH", &sums_path)
+        .output()
+        .expect("run sign.py mismatch");
+    assert!(
+        !mismatch.status.success(),
+        "sign.py must fail closed on public-key mismatch"
+    );
+
+    // 4. Sign SHA256SUMS.txt with matching keypair
+    let signed = Command::new("python3")
+        .arg(&sign_script)
+        .env("TELPORA_SIGNING_PRIVATE_KEY", &priv_pem)
+        .env("TELPORA_SIGNING_PUBLIC_KEY", &pub_ssh)
+        .env("IS_TAG_PUSH", "true")
+        .env("SUMS_PATH", &sums_path)
+        .output()
+        .expect("run sign.py valid");
+    assert!(
+        signed.status.success(),
+        "sign.py failed: {}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+
+    // 5. Independent cross-impl check A: Rust ed25519-dalek verifies OpenSSL raw .sig
+    let sig_hex =
+        std::fs::read_to_string(tmp.path().join("SHA256SUMS.txt.sig")).expect("read .sig");
+    let pub_hex = Command::new("python3")
+        .args([
+            "-c",
+            "import base64, os, struct; b=base64.b64decode(os.environ['P'].split()[1]); k=b[struct.unpack('>I', b[:4])[0]+4:]; l=struct.unpack('>I', k[:4])[0]; print(k[4:4+l].hex())",
+        ])
+        .env("P", &pub_ssh)
+        .output()
+        .expect("extract pub hex");
+    assert!(pub_hex.status.success());
+    let pub_hex_str = String::from_utf8(pub_hex.stdout).expect("utf8");
+    assert!(
+        telpora_client::updater::verify_ed25519_hex(sample, sig_hex.trim(), pub_hex_str.trim()),
+        "raw .sig from OpenSSL must verify independently with Rust ed25519-dalek"
+    );
+
+    // 6. Independent cross-impl check B: stock /usr/bin/ssh-keygen verifies .sshsig
+    std::fs::write(&signers_path, format!("release@telpora.com {pub_ssh}"))
+        .expect("allowed_signers");
+    let verify_sshsig = Command::new("/usr/bin/ssh-keygen")
+        .args(["-Y", "verify", "-f"])
+        .arg(&signers_path)
+        .args(["-I", "release@telpora.com", "-n", "telpora-release", "-s"])
+        .arg(tmp.path().join("SHA256SUMS.txt.sshsig"))
+        .stdin(std::fs::File::open(&sums_path).expect("open sums"))
+        .output()
+        .expect("stock ssh-keygen verify");
+    assert!(
+        verify_sshsig.status.success(),
+        ".sshsig must verify with stock /usr/bin/ssh-keygen: {}",
+        String::from_utf8_lossy(&verify_sshsig.stderr)
     );
 }
 
