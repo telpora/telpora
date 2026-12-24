@@ -14,8 +14,8 @@ export type FeatureFlags = Record<string, boolean>;
 export interface Capabilities {
   edition: Edition;
   protocol_version: number;
-  min_cli_version: string;
-  recommended_cli_version: string;
+  minimum_client_version: string;
+  recommended_client_version: string;
   auth_methods: AuthMethod[];
   features: FeatureFlags;
 }

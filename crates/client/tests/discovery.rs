@@ -58,8 +58,8 @@ async fn handle_capabilities() -> Json<Capabilities> {
     Json(Capabilities {
         edition: Edition::Cloud,
         protocol_version: VERSION,
-        min_cli_version: "0.1.0".into(),
-        recommended_cli_version: "0.1.0".into(),
+        minimum_client_version: "0.1.0".into(),
+        recommended_client_version: "0.1.0".into(),
         auth_methods: vec![AuthMethod::Device, AuthMethod::Oauth],
         features,
     })

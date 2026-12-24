@@ -1,0 +1,9 @@
+Third-Party Notices for @telpora/ui
+
+This package includes DataTable components, hooks, filter logic, URL parsers,
+and Base UI primitives adapted from tablecn (https://github.com/sadmann7/tablecn),
+licensed under the MIT License:
+
+  Copyright (c) 2024 Sadman Sakib
+
+See src/table/LICENSE.md for the full MIT License text.

@@ -2208,8 +2208,8 @@ async fn run_status(
                 ui::kv(
                     "Protocol",
                     &format!(
-                        "v{} (reachable, min CLI {})",
-                        c.protocol_version, c.min_cli_version
+                        "v{} (reachable, min client {})",
+                        c.protocol_version, c.minimum_client_version
                     )
                 )
             );

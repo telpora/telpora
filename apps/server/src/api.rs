@@ -122,8 +122,8 @@ pub async fn capabilities() -> Json<Capabilities> {
     Json(Capabilities {
         edition: Edition::Server,
         protocol_version: VERSION,
-        min_cli_version: env!("CARGO_PKG_VERSION").into(),
-        recommended_cli_version: BUILD_VERSION.into(),
+        minimum_client_version: env!("CARGO_PKG_VERSION").into(),
+        recommended_client_version: BUILD_VERSION.into(),
         auth_methods: vec![AuthMethod::Password, AuthMethod::Oauth, AuthMethod::Device],
         features: ApiState::features_map(),
     })

@@ -35,7 +35,7 @@ if [[ -d "$ROOT/apps/edge" ]]; then
 fi
 
 # 3. Strict lowercase filename audit (excluding tool-mandated exceptions)
-ALLOWED_UPPER='^(Cargo\.toml|Cargo\.lock|LICENSE\.md|README\.md|SECURITY\.md|CONTRIBUTING\.md|CODEOWNERS|Dockerfile|Makefile|Caddyfile)$'
+ALLOWED_UPPER='^(Cargo\.toml|Cargo\.lock|LICENSE\.md|NOTICE|README\.md|SECURITY\.md|CONTRIBUTING\.md|CODEOWNERS|Dockerfile|Makefile|Caddyfile)$'
 
 while IFS= read -r path; do
   [[ -z "$path" ]] && continue

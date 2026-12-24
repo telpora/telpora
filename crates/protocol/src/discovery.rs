@@ -71,8 +71,8 @@ impl TokenPrefix {
 pub struct Capabilities {
     pub edition: Edition,
     pub protocol_version: u16,
-    pub min_cli_version: String,
-    pub recommended_cli_version: String,
+    pub minimum_client_version: String,
+    pub recommended_client_version: String,
     pub auth_methods: Vec<AuthMethod>,
     pub features: BTreeMap<String, bool>,
 }
@@ -131,8 +131,8 @@ mod tests {
         let caps = Capabilities {
             edition: Edition::Server,
             protocol_version: crate::VERSION,
-            min_cli_version: "0.1.0".into(),
-            recommended_cli_version: "0.1.0".into(),
+            minimum_client_version: "0.1.0".into(),
+            recommended_client_version: "0.1.0".into(),
             auth_methods: vec![AuthMethod::Password, AuthMethod::Device],
             features: features.clone(),
         };
