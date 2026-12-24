@@ -364,3 +364,63 @@ async fn server_hardening_utf8_user_code_h2_multi_cookie_and_panel_csrf() {
     let csrf_resp = srv.oneshot_with_peer(csrf_req, peer).await;
     assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn device_approval_is_atomic_and_ephemeral_slots_persist_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let cfg1 = telpora_server::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        base_domain: "test.local".into(),
+        ephemeral_slots: 16,
+        ..telpora_server::config::Config::default()
+    };
+
+    let srv1 = telpora_server::App::build(cfg1)
+        .await
+        .expect("start server 1");
+    assert_eq!(srv1.bridge.slots().max_slots(), 16);
+
+    srv1.storage
+        .set_setting("ephemeral_slots", "48")
+        .await
+        .expect("save ephemeral_slots");
+
+    let initiated = srv1
+        .storage
+        .create_device_code(
+            "hash_device_atomic_1",
+            "ABCD-EFGH",
+            "cli-test",
+            &["tunnel:http".into()],
+        )
+        .await
+        .expect("create device code");
+    let token_rec = srv1
+        .storage
+        .approve_device_code(&initiated.user_code, &srv1.auth)
+        .await
+        .expect("approve device code");
+    let tokens = srv1.storage.list_tokens().await.expect("list tokens");
+    assert!(
+        tokens.iter().any(|t| t.id == token_rec.id),
+        "Approved device code token must exist immediately in tokens table"
+    );
+
+    drop(srv1);
+
+    let cfg2 = telpora_server::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        base_domain: "test.local".into(),
+        ephemeral_slots: 16,
+        ..telpora_server::config::Config::default()
+    };
+    let srv2 = telpora_server::App::build(cfg2)
+        .await
+        .expect("start server 2");
+    assert_eq!(
+        srv2.bridge.slots().max_slots(),
+        48,
+        "Persisted ephemeral_slots must survive server restart"
+    );
+}

@@ -457,3 +457,28 @@ async fn post_c5_c6_static_server_blocks_nested_dotfiles_and_inspector_blocks_cr
         "Inspector replay_modified must reject hard-blocked Docker port 2375"
     );
 }
+
+#[test]
+fn delete_custom_decoder_matches_toml_name_when_filename_differs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let file_path = tmp.path().join("custom_file_slug.toml");
+    std::fs::write(
+        &file_path,
+        r#"
+name = "MyCustomBilling"
+display_name = "My Custom Billing"
+category = "webhook"
+header_match = "x-my-sig"
+"#,
+    )
+    .expect("write custom decoder");
+
+    assert!(file_path.exists());
+    let deleted = DecoderRegistry::delete_custom_from_dir(tmp.path(), "MyCustomBilling")
+        .expect("delete by TOML name");
+    assert!(
+        deleted,
+        "Decoder must be deleted even when filename != TOML name"
+    );
+    assert!(!file_path.exists());
+}

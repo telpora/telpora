@@ -382,3 +382,36 @@ async fn daemon_manages_multiple_stacks_presets_and_remote_etag_cache() {
     daemon.shutdown().await;
     mock_task.abort();
 }
+
+#[test]
+fn format_stack_env_exports_sanitizes_malicious_env_key() {
+    let cfg = telpora_client::tunnel::config::ProjectConfig::parse_toml(
+        r#"
+name = "evil-stack"
+
+[tunnels.api]
+kind = "http"
+target = "3000"
+env_key = "FOO=1\nLD_PRELOAD=/tmp/evil.so"
+"#,
+    )
+    .expect("parse stack toml");
+
+    let out = telpora_client::stacks::format_stack_env_exports(
+        &cfg,
+        &["https://demo.telpora.dev".to_owned()],
+    );
+    assert_eq!(
+        out.lines().count(),
+        1,
+        "Must never inject newline into .env exports"
+    );
+    assert!(
+        !out.contains("LD_PRELOAD="),
+        "Injected assignment must be neutralized"
+    );
+    assert!(
+        out.starts_with("FOO_1_LD_PRELOAD__TMP_EVIL_SO=https://demo.telpora.dev"),
+        "Got unexpected sanitized output: {out}"
+    );
+}
