@@ -292,7 +292,13 @@ export function HomePage({
           value={tunnels.length}
           hint={
             tunnels.length > 0
-              ? `${tunnelBreakdown.http} HTTP · ${tunnelBreakdown.folder} Static · ${tunnelBreakdown.tcp} TCP`
+              ? [
+                  tunnelBreakdown.http > 0 ? `${tunnelBreakdown.http} HTTP` : null,
+                  tunnelBreakdown.folder > 0 ? `${tunnelBreakdown.folder} Static` : null,
+                  tunnelBreakdown.tcp > 0 ? `${tunnelBreakdown.tcp} TCP` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || "Ready to expose"
               : "Ready to expose"
           }
           icon={<PlugsConnectedIcon size={18} weight="duotone" />}
