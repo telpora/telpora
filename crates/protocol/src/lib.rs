@@ -26,6 +26,11 @@ pub const VERSION: u16 = 1;
 /// Control WebSocket path on edge servers.
 pub const CONNECT_PATH: &str = "/_telpora/connect";
 
+/// Internal tunnel response header emitted by `telpora-client` on `502 Bad Gateway` when
+/// the local upstream target is unreachable (e.g., connection refused), allowing an edge
+/// `Fallback` handler to distinguish a down local target from an app-generated `502`.
+pub const UPSTREAM_DOWN_HEADER: &str = "x-telpora-upstream-down";
+
 /// Protocol encoding, decoding, and validation errors.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

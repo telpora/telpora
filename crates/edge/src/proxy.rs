@@ -14,8 +14,10 @@ use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, State};
 use axum::http::header::{CONNECTION, CONTENT_LENGTH, HOST, UPGRADE, WWW_AUTHENTICATE};
-use axum::http::{Extensions, HeaderMap, Request, Response, StatusCode, Uri};
+use axum::http::{Extensions, HeaderMap, Method, Request, Response, StatusCode, Uri};
 use axum::routing::get;
+use bytes::Bytes;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use telpora_protocol::{
@@ -29,7 +31,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::client::Client;
-use crate::fallback::{Fallback, OfflineReason};
+use crate::fallback::{Fallback, OfflineReason, UPSTREAM_DOWN_HEADER};
 use crate::policy;
 use crate::pool::{Pool, TunnelStream, server_yamux};
 use crate::store::Store;
@@ -164,6 +166,16 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
             }
         }
 
+        let is_ws = is_websocket_upgrade(&parts.headers);
+        let fallback_buf_limit = if is_ws {
+            None
+        } else {
+            self.fallback
+                .upstream_down_buffer_limit(&host, &parts.method, &parts.headers)
+                .await
+        };
+        let mut fallback_snapshot: Option<(Method, Uri, HeaderMap, Bytes)> = None;
+
         let (forward_body, body_bytes_in): (Body, u64) =
             if let Some(hmac_pol) = binding.route.policy.as_ref().and_then(|p| p.hmac.as_ref()) {
                 let max_bytes = max_payload_bytes.map_or(DEFAULT_MAX_HMAC_BODY_BYTES, |b| {
@@ -177,6 +189,16 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
                         let bytes = collected.to_bytes();
                         if let Err(denied) = policy::check_hmac(&parts.headers, &bytes, hmac_pol) {
                             return policy_denied_response(denied);
+                        }
+                        if let Some(limit) = fallback_buf_limit
+                            && bytes.len() <= limit
+                        {
+                            fallback_snapshot = Some((
+                                parts.method.clone(),
+                                parts.uri.clone(),
+                                parts.headers.clone(),
+                                bytes.clone(),
+                            ));
                         }
                         let len = bytes.len() as u64;
                         let throttled = MeteredRequestBody {
@@ -198,6 +220,76 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
                         );
                     }
                 }
+            } else if let Some(limit) = fallback_buf_limit {
+                let declared_exceeds = parts
+                    .headers
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .is_some_and(|len| len > limit);
+                if declared_exceeds {
+                    let metered_in = MeteredRequestBody {
+                        inner: body,
+                        meter: Arc::clone(&binding.session.meter),
+                        limiter: Arc::clone(&binding.session.limiter),
+                        seen: 0,
+                        limit: max_payload_bytes,
+                        meter_bytes: true,
+                        pending_data: None,
+                        sleep: None,
+                    };
+                    (Body::new(metered_in), 0)
+                } else {
+                    match collect_body_up_to(body, limit).await {
+                        Ok(CollectedBody::Full(bytes)) => {
+                            let len = bytes.len() as u64;
+                            if let Some(max) = max_payload_bytes
+                                && len > max
+                            {
+                                return plain_response(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    "request body exceeds limit",
+                                );
+                            }
+                            fallback_snapshot = Some((
+                                parts.method.clone(),
+                                parts.uri.clone(),
+                                parts.headers.clone(),
+                                bytes.clone(),
+                            ));
+                            let throttled = MeteredRequestBody {
+                                inner: Body::from(bytes),
+                                meter: Arc::clone(&binding.session.meter),
+                                limiter: Arc::clone(&binding.session.limiter),
+                                seen: 0,
+                                limit: None,
+                                meter_bytes: false,
+                                pending_data: None,
+                                sleep: None,
+                            };
+                            (Body::new(throttled), len)
+                        }
+                        Ok(CollectedBody::Exceeded(chained_body)) => {
+                            let metered_in = MeteredRequestBody {
+                                inner: chained_body,
+                                meter: Arc::clone(&binding.session.meter),
+                                limiter: Arc::clone(&binding.session.limiter),
+                                seen: 0,
+                                limit: max_payload_bytes,
+                                meter_bytes: true,
+                                pending_data: None,
+                                sleep: None,
+                            };
+                            (Body::new(metered_in), 0)
+                        }
+                        Err(_) => {
+                            return plain_response(
+                                StatusCode::BAD_REQUEST,
+                                "failed reading request body",
+                            );
+                        }
+                    }
+                }
             } else {
                 let metered_in = MeteredRequestBody {
                     inner: body,
@@ -213,7 +305,6 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
             };
 
         let mut req = Request::from_parts(parts, forward_body);
-        let is_ws = is_websocket_upgrade(req.headers());
         let trace_id = Uuid::new_v4();
         let header = StreamHeader {
             kind: if is_ws {
@@ -282,6 +373,25 @@ impl<S: Store, C: Client, F: Fallback> Proxy<S, C, F> {
                 return plain_response(StatusCode::BAD_GATEWAY, "upstream request failed");
             }
         };
+
+        // If the connected tunnel reported that its local target is unreachable (`502` +
+        // `x-telpora-upstream-down`), hand the buffered request to `Fallback` (e.g. Always-200
+        // offline webhook inbox capture) instead of returning a bare `502` to the sender.
+        if upstream_resp.status() == StatusCode::BAD_GATEWAY
+            && upstream_resp.headers().contains_key(UPSTREAM_DOWN_HEADER)
+            && let Some((saved_method, saved_uri, saved_headers, saved_body)) = fallback_snapshot
+        {
+            let mut fb_req = Request::new(Body::from(saved_body));
+            *fb_req.method_mut() = saved_method;
+            *fb_req.uri_mut() = saved_uri;
+            *fb_req.headers_mut() = saved_headers;
+            fb_req.extensions_mut().insert(ClientIp(client_ip));
+            return self
+                .fallback
+                .handle(&host, fb_req, OfflineReason::UpstreamUnavailable)
+                .await;
+        }
+        upstream_resp.headers_mut().remove(UPSTREAM_DOWN_HEADER);
 
         // Handle WebSocket 101 Switching Protocols bidirectional tunnel.
         if is_ws && upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -909,4 +1019,30 @@ fn policy_denied_response(denied: policy::PolicyDenied) -> Response<Body> {
     builder
         .body(Body::from(denied.message))
         .expect("valid policy denied response")
+}
+
+enum CollectedBody {
+    Full(Bytes),
+    Exceeded(Body),
+}
+
+async fn collect_body_up_to(mut body: Body, limit: usize) -> Result<CollectedBody, axum::Error> {
+    let mut buf = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame?;
+        if let Ok(chunk) = frame.into_data() {
+            if buf.len().saturating_add(chunk.len()) <= limit {
+                buf.extend_from_slice(&chunk);
+            } else {
+                let mut prefix: Vec<Result<Bytes, axum::Error>> = Vec::with_capacity(2);
+                if !buf.is_empty() {
+                    prefix.push(Ok(Bytes::from(buf)));
+                }
+                prefix.push(Ok(chunk));
+                let chained = futures_util::stream::iter(prefix).chain(body.into_data_stream());
+                return Ok(CollectedBody::Exceeded(Body::from_stream(chained)));
+            }
+        }
+    }
+    Ok(CollectedBody::Full(Bytes::from(buf)))
 }

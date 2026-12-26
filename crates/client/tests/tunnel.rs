@@ -335,3 +335,298 @@ async fn force_disconnect_delivers_shutdown_reason_and_never_auto_reconnects() {
         "client must not re-authenticate after server-initiated force_disconnect"
     );
 }
+
+#[tokio::test]
+async fn offline_webhook_inbox_captures_and_decodes_when_local_server_down_and_tunnel_connected() {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+    use http_body_util::BodyExt;
+    use telpora_client::decoder::DecoderRegistry;
+    use telpora_edge::{Fallback, OfflineReason};
+    use tokio::sync::Mutex;
+
+    #[derive(Debug, Clone)]
+    struct StoredWebhook {
+        host: String,
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    struct InboxCapturingFallback {
+        inbox: Arc<Mutex<Vec<StoredWebhook>>>,
+    }
+
+    #[async_trait]
+    impl Fallback for InboxCapturingFallback {
+        async fn handle(
+            &self,
+            host: &str,
+            req: Request<Body>,
+            _reason: OfflineReason,
+        ) -> Response<Body> {
+            let method = req.method().as_str().to_owned();
+            let path = req.uri().path().to_owned();
+            let headers: Vec<(String, String)> = req
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                })
+                .collect();
+            let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+            self.inbox.lock().await.push(StoredWebhook {
+                host: host.to_owned(),
+                method,
+                path,
+                headers,
+                body,
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .header("x-telpora-inbox", "captured")
+                .body(Body::from(r#"{"status":"captured","inbox":true}"#))
+                .unwrap()
+        }
+
+        async fn upstream_down_buffer_limit(
+            &self,
+            host: &str,
+            method: &Method,
+            headers: &HeaderMap,
+        ) -> Option<usize> {
+            if host == "hooks.tlpr.cc"
+                && matches!(
+                    *method,
+                    Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+                )
+                && !headers.contains_key("x-telpora-replay")
+            {
+                Some(1024 * 1024)
+            } else {
+                None
+            }
+        }
+    }
+
+    // Step 1: Custom decoder (header_match = "x-demo-event", event_json_path = "type").
+    let mut decoders = DecoderRegistry::with_builtins();
+    decoders
+        .load_toml_str(
+            r#"
+name = "demo"
+display_name = "Demo"
+category = "webhook"
+header_match = "x-demo-event"
+event_json_path = "type"
+"#,
+        )
+        .unwrap();
+    let inspector = Inspector::with_decoders(64, decoders);
+
+    // Step 2 & 3: Start local server on an ephemeral port (like :3000) with graceful shutdown.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let upstream_app = Router::new().route(
+        "/echo",
+        post(|body: String| async move { format!("ok:{body}") }),
+    );
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    // Start real `telpora-edge` Proxy with InboxCapturingFallback on reserved subdomain `hooks.tlpr.cc`.
+    let grant = Grant {
+        session_id: Uuid::new_v4(),
+        edition: Edition::Cloud,
+        workspace_id: Some(Uuid::new_v4()),
+        reconnect_token: "rc_hooks_test".into(),
+        grace_hold_secs: 15,
+        routes: vec![Route {
+            id: "rt_hooks".into(),
+            kind: RouteKind::Http,
+            host: Some("hooks.tlpr.cc".into()),
+            region: Some("eu-central".into()),
+            port: None,
+            target: upstream_addr.to_string(),
+            policy: None,
+            extra: None,
+        }],
+        limits: Limits::default(),
+        update_notice: None,
+        extra: None,
+    };
+
+    let inbox = Arc::new(Mutex::new(Vec::new()));
+    let ctrl = Arc::new(TestControlClient {
+        expected_token: "tlp_usr_hooks_test".into(),
+        grant: grant.clone(),
+    });
+    let pool = Pool::new("edge-eu-01", Arc::new(Memory::new()));
+    let fallback = Arc::new(InboxCapturingFallback {
+        inbox: Arc::clone(&inbox),
+    });
+    let proxy = Proxy::new(pool, ctrl, fallback);
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr: SocketAddr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(edge_listener, proxy.into_router()).await;
+    });
+
+    // Connect real WSS+Yamux tunnel (kept ON through steps 3 -> 7).
+    let handle = connect(TunnelConfig {
+        edge_ws_url: format!("ws://{edge_addr}{CONNECT_PATH}"),
+        token: "tlp_usr_hooks_test".into(),
+        token_provider: None,
+        workspace_id: None,
+        client_version: "0.9.3".into(),
+        requested_region: Some("eu-central".into()),
+        routes: vec![RouteRequest {
+            id: "rt_hooks".into(),
+            kind: RouteKind::Http,
+            subdomain: Some("hooks".into()),
+            domain: Some("tlpr.cc".into()),
+            port: None,
+            target: upstream_addr.to_string(),
+            policy: None,
+            extra: None,
+        }],
+        reconnect: ReconnectPolicy::default(),
+        inspector: Some(inspector.clone()),
+    })
+    .await
+    .unwrap();
+
+    let http = reqwest::Client::new();
+    let payload = r#"{"type":"demo.created","id":"evt_1"}"#;
+
+    // Step 4: Online POST -> 200, recorded in Traffic, custom decoder parses `demo.created`.
+    let online_resp = http
+        .post(format!("http://{edge_addr}/echo"))
+        .header("host", "hooks.tlpr.cc")
+        .header("content-type", "application/json")
+        .header("x-demo-event", "1")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(online_resp.status(), 200);
+    assert_eq!(online_resp.text().await.unwrap(), format!("ok:{payload}"));
+    assert!(inbox.lock().await.is_empty());
+
+    let entries_online = inspector.list();
+    assert_eq!(entries_online.len(), 1);
+    assert_eq!(entries_online[0].status, 200);
+    assert_eq!(
+        entries_online[0]
+            .decoded_webhook
+            .as_ref()
+            .and_then(|d| d.event_type.as_deref()),
+        Some("demo.created")
+    );
+
+    // Step 5: Stop local server while keeping tunnel ON!
+    let _ = shutdown_tx.send(());
+    let _ = upstream_handle.await;
+
+    // Step 6: Same POST while local server is down -> Always-200 inbox capture, NOT bare 502,
+    // AND recorded in Traffic with custom decoder parsed!
+    let offline_resp = http
+        .post(format!("http://{edge_addr}/echo"))
+        .header("host", "hooks.tlpr.cc")
+        .header("content-type", "application/json")
+        .header("x-demo-event", "1")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offline_resp.status(), 200);
+    assert_eq!(
+        offline_resp
+            .headers()
+            .get("x-telpora-inbox")
+            .and_then(|v| v.to_str().ok()),
+        Some("captured")
+    );
+    assert_eq!(
+        offline_resp.text().await.unwrap(),
+        r#"{"status":"captured","inbox":true}"#
+    );
+
+    // Inbox has the captured webhook with intact headers and body.
+    let stored = inbox.lock().await.clone();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].host, "hooks.tlpr.cc");
+    assert_eq!(stored[0].method, "POST");
+    assert_eq!(stored[0].path, "/echo");
+    assert_eq!(stored[0].body, payload.as_bytes());
+    assert!(
+        stored[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-demo-event") && v == "1")
+    );
+
+    // Traffic ALSO recorded the request AND custom decoder parsed `demo.created`!
+    let entries_offline = inspector.list();
+    assert_eq!(entries_offline.len(), 2);
+    assert_eq!(entries_offline[0].status, 502);
+    assert_eq!(entries_offline[0].path, "/echo");
+    assert_eq!(
+        entries_offline[0]
+            .decoded_webhook
+            .as_ref()
+            .and_then(|d| d.event_type.as_deref()),
+        Some("demo.created")
+    );
+
+    // Step 7: Restart local server on the same port and replay the stored webhook!
+    let restarted_listener = TcpListener::bind(upstream_addr).await.unwrap();
+    let restarted_app = Router::new().route(
+        "/echo",
+        post(|body: String| async move { format!("replayed:{body}") }),
+    );
+    let restarted_handle = tokio::spawn(async move {
+        let _ = axum::serve(restarted_listener, restarted_app).await;
+    });
+
+    let replay_resp = http
+        .post(format!("http://{edge_addr}{}", stored[0].path))
+        .header("host", &stored[0].host)
+        .header("content-type", "application/json")
+        .header("x-demo-event", "1")
+        .header("x-telpora-replay", "1")
+        .body(stored[0].body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), 200);
+    assert_eq!(
+        replay_resp.text().await.unwrap(),
+        format!("replayed:{payload}")
+    );
+    assert_eq!(inbox.lock().await.len(), 1, "replay must not re-capture");
+
+    let entries_replayed = inspector.list();
+    assert_eq!(entries_replayed.len(), 3);
+    assert_eq!(entries_replayed[0].status, 200);
+    assert_eq!(
+        entries_replayed[0]
+            .decoded_webhook
+            .as_ref()
+            .and_then(|d| d.event_type.as_deref()),
+        Some("demo.created")
+    );
+
+    restarted_handle.abort();
+    handle.shutdown();
+}

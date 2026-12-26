@@ -2,7 +2,9 @@
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::{Request, Response, StatusCode};
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+
+pub use telpora_protocol::UPSTREAM_DOWN_HEADER;
 
 /// Reason the requested tunnel route could not be forwarded directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,21 @@ pub enum OfflineReason {
 pub trait Fallback: Send + Sync + 'static {
     async fn handle(&self, host: &str, req: Request<Body>, reason: OfflineReason)
     -> Response<Body>;
+
+    /// Optional hook returning `Some(max_bytes)` when this fallback wants [`crate::Proxy`] to
+    /// buffer small non-WebSocket request bodies (up to `max_bytes`) so it can invoke
+    /// [`Fallback::handle`] with [`OfflineReason::UpstreamUnavailable`] if a connected tunnel
+    /// reports that its local target is unreachable (`502` + `x-telpora-upstream-down: 1`).
+    ///
+    /// Defaults to `None` (zero buffering overhead).
+    async fn upstream_down_buffer_limit(
+        &self,
+        _host: &str,
+        _method: &Method,
+        _headers: &HeaderMap,
+    ) -> Option<usize> {
+        None
+    }
 }
 
 /// Lean default fallback returning plain `404` or `502` responses.

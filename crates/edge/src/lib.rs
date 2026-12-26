@@ -14,7 +14,7 @@ pub mod throttle;
 pub mod transport;
 
 pub use client::Client;
-pub use fallback::{DefaultFallback, Fallback, OfflineReason};
+pub use fallback::{DefaultFallback, Fallback, OfflineReason, UPSTREAM_DOWN_HEADER};
 pub use limits::RuntimeLimits;
 pub use meter::{Meter, MeterSnapshot};
 pub use policy::PolicyDenied;

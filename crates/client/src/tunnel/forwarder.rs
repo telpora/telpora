@@ -930,13 +930,54 @@ async fn forward_http_request(
         Ok(r) => r,
         Err(err) => {
             debug!(url = %url, error = %err, "local upstream connection failed");
-            return simple_response(
-                StatusCode::BAD_GATEWAY,
-                &format!(
-                    "failed connecting to local target {}: {err}",
-                    target.base_url()
-                ),
+            let err_body = format!(
+                "failed connecting to local target {}: {err}",
+                target.base_url()
             );
+            let resp_headers = vec![
+                (
+                    "content-type".to_owned(),
+                    "text/plain; charset=utf-8".to_owned(),
+                ),
+                (
+                    telpora_protocol::UPSTREAM_DOWN_HEADER.to_owned(),
+                    "1".to_owned(),
+                ),
+            ];
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Some(ref insp) = inspector {
+                insp.record(CapturedExchange {
+                    id: Uuid::new_v4(),
+                    trace_id: Some(stream_header.trace_id),
+                    route_id: stream_header.route_id.clone(),
+                    scope_key: table.scope_key.clone(),
+                    kind: TrafficKind::Http,
+                    client_ip: stream_header.client_ip.clone(),
+                    timestamp_unix_ms: now_unix_ms(),
+                    duration_ms,
+                    method,
+                    path: path_and_query,
+                    host: incoming_host,
+                    request_headers: req_headers.clone(),
+                    request_body: req_body,
+                    status: StatusCode::BAD_GATEWAY.as_u16(),
+                    response_headers: resp_headers.clone(),
+                    response_body: err_body.as_bytes().to_vec(),
+                    decoded_webhook: None,
+                    mocked: false,
+                    intercepted,
+                    breakpoint_rule: breakpoint_rule_name,
+                    ws_frames: Vec::new(),
+                    sse_events: Vec::new(),
+                    proxy_rewrites,
+                });
+            }
+            let mut resp = simple_response(StatusCode::BAD_GATEWAY, &err_body);
+            resp.headers_mut().insert(
+                HeaderName::from_static(telpora_protocol::UPSTREAM_DOWN_HEADER),
+                HeaderValue::from_static("1"),
+            );
+            return resp;
         }
     };
 
